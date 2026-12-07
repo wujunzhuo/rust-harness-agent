@@ -4,17 +4,26 @@
 //! `session/update` notifications, execute any tool calls the model
 //! requests, feed results back, and repeat until the model produces a final
 //! answer (or the cancellation / deadline / iteration budget fires).
+//!
+//! Tool calls within one assistant message are independent and run **in
+//! parallel**, each bounded by the per-tool timeout and racing the turn's
+//! cancellation token. Progress is pushed over ACP as standard
+//! `tool_call` / `tool_call_update` session updates, so client SDKs can
+//! render tool activity without any agent-specific protocol.
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use futures::StreamExt;
+use futures::future::join_all;
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 use uuid::Uuid;
 
 use agent_client_protocol::v1::schema::{
-    ContentBlock, ContentChunk, MessageId, SessionId, SessionNotification, SessionUpdate,
-    TextContent,
+    Content, ContentBlock, ContentChunk, Diff, MessageId, SessionId, SessionNotification,
+    SessionUpdate, TextContent, ToolCall, ToolCallContent, ToolCallId, ToolCallLocation,
+    ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind,
 };
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::Client;
@@ -24,7 +33,7 @@ use crate::context::{ChatMessage, ToolCallRequest, trim_context};
 use crate::error::AgentError;
 use crate::llm::{LlmClient, LlmDelta};
 use crate::session::SessionStore;
-use crate::tools::AppContext;
+use crate::tools::{AppContext, ToolResult};
 
 /// Upper bound on LLM round-trips inside one user turn (tool loop budget).
 pub const MAX_TOOL_ITERATIONS: usize = 8;
@@ -194,13 +203,21 @@ pub async fn run_turn(
             )
             .await?;
 
-        for call in &calls {
-            if token.is_cancelled() {
-                return Ok(TurnOutcome::Cancelled);
-            }
-            let result = execute_tool_call(app, call).await;
+        // Independent calls run in parallel; each is bounded by the tool
+        // timeout and races the turn's cancellation. Progress goes out as
+        // ACP `tool_call` / `tool_call_update` notifications.
+        let outcomes =
+            run_tool_calls(cx, app, &session_id, &calls, &token, config.tool_timeout).await;
+        if token.is_cancelled() {
+            return Ok(TurnOutcome::Cancelled);
+        }
+        for (call, outcome) in calls.iter().zip(outcomes) {
+            let text = match outcome {
+                Ok(result) => result.text,
+                Err(message) => format!("error: {message}"),
+            };
             store
-                .append(&session_id.0, ChatMessage::tool(&call.id, &call.name, result))
+                .append(&session_id.0, ChatMessage::tool(&call.id, &call.name, text))
                 .await?;
         }
     }
@@ -209,34 +226,272 @@ pub async fn run_turn(
     Ok(TurnOutcome::MaxTurnRequests)
 }
 
-/// Execute one tool call, rendering the outcome as tool-message content.
-async fn execute_tool_call(app: &AppContext, call: &ToolCallRequest) -> String {
-    let arguments: serde_json::Value =
-        serde_json::from_str(&call.arguments).unwrap_or_else(|_| serde_json::json!({}));
-    match app.tools.get(&call.name) {
-        None => format!("error: unknown tool '{}'", call.name),
-        Some(tool) => match tool.execute(arguments, app).await {
-            Ok(result) => result.text,
-            Err(message) => format!("error: {message}"),
-        },
+/// Largest diff (old/new text) carried in a `tool_call_update`; bigger
+/// results fall back to plain text content.
+const DIFF_MAX_CHARS: usize = 64_000;
+
+/// Longest tool-call title before truncation.
+const TITLE_MAX_CHARS: usize = 80;
+
+/// Run every tool call requested by one assistant message.
+///
+/// Calls within a message are independent, so they run in parallel (see
+/// [`execute_tool_calls`]). Each call is announced up front with a `tool_call`
+/// update (status `in_progress`) and reported as it finishes with a
+/// `tool_call_update` (completed/failed, text or diff content).
+///
+/// A cancelled turn emits no completion updates — the `stopReason` answer is
+/// the cancellation signal — and its results are discarded by the caller.
+async fn run_tool_calls(
+    cx: &ConnectionTo<Client>,
+    app: &AppContext,
+    session_id: &SessionId,
+    calls: &[ToolCallRequest],
+    token: &CancellationToken,
+    timeout: Duration,
+) -> Vec<Result<ToolResult, String>> {
+    for call in calls {
+        send_tool_call_started(cx, app, session_id, call);
+    }
+
+    // The callback owns clones of the connection handle and session id, and
+    // is cloned into each parallel task — no `Sync` bound needed.
+    let notify_cx = cx.clone();
+    let notify_session = session_id.clone();
+    let on_result = move |call: &ToolCallRequest, result: &Result<ToolResult, String>| {
+        send_tool_call_finished(&notify_cx, &notify_session, call, result);
+    };
+    execute_tool_calls(app, calls, token, timeout, on_result).await
+}
+
+/// Fan out independent tool calls in parallel, racing cancellation.
+///
+/// Each call is executed under `timeout` (see [`execute_one`]). `on_result`
+/// is invoked per call as it finishes — unless the turn was cancelled, in
+/// which case no callbacks fire — and is cloned into every task, so it must
+/// be `Clone + Send`.
+async fn execute_tool_calls<F>(
+    app: &AppContext,
+    calls: &[ToolCallRequest],
+    token: &CancellationToken,
+    timeout: Duration,
+    on_result: F,
+) -> Vec<Result<ToolResult, String>>
+where
+    F: Fn(&ToolCallRequest, &Result<ToolResult, String>) + Clone + Send,
+{
+    let futures = calls.iter().map(|call| {
+        let app = app.clone();
+        let call = call.clone();
+        let token = token.clone();
+        let on_result = on_result.clone();
+        async move {
+            let result = if token.is_cancelled() {
+                Err("turn cancelled".to_string())
+            } else {
+                execute_one(&app, &call, timeout).await
+            };
+            if !token.is_cancelled() {
+                on_result(&call, &result);
+            }
+            result
+        }
+    });
+    join_all(futures).await
+}
+
+/// Execute a single tool call under the per-tool timeout.
+///
+/// Timeout expiry (and turn cancellation) drops the `execute` future; for
+/// `bash` that kills the child process via `kill_on_drop`.
+async fn execute_one(
+    app: &AppContext,
+    call: &ToolCallRequest,
+    timeout: Duration,
+) -> Result<ToolResult, String> {
+    let arguments = parse_arguments(&call.arguments)?;
+    let Some(tool) = app.tools.get(&call.name) else {
+        return Err(format!("unknown tool '{}'", call.name));
+    };
+    match tokio::time::timeout(timeout, tool.execute(arguments, app)).await {
+        Ok(result) => result,
+        Err(_) => Err(format!(
+            "tool '{}' timed out after {}s",
+            call.name,
+            timeout.as_secs()
+        )),
     }
 }
 
-/// Send one `agent_message_chunk` update. A failed send means the connection
-/// is dying; log and keep going — the final response will surface it.
+/// Parse accumulated argument fragments. Empty arguments mean "no arguments"
+/// (valid for argument-less tools); anything else must be JSON.
+fn parse_arguments(raw: &str) -> Result<serde_json::Value, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(serde_json::json!({}));
+    }
+    serde_json::from_str(trimmed).map_err(|e| format!("malformed JSON arguments: {e}"))
+}
+
+/// Send one `session/update` announcing a tool call (status `in_progress`).
+fn send_tool_call_started(
+    cx: &ConnectionTo<Client>,
+    app: &AppContext,
+    session_id: &SessionId,
+    call: &ToolCallRequest,
+) {
+    let arguments = parse_arguments(&call.arguments).unwrap_or_default();
+    let locations = arguments
+        .get("path")
+        .and_then(serde_json::Value::as_str)
+        .map(|path| vec![ToolCallLocation::new(app.resolve(path))])
+        .unwrap_or_default();
+    let tool_call = ToolCall::new(
+        ToolCallId::from(call.id.clone()),
+        tool_title(&call.name, &arguments),
+    )
+    .name(call.name.clone())
+    .kind(tool_kind(&call.name))
+    .status(ToolCallStatus::InProgress)
+    .raw_input(arguments)
+    .locations(locations);
+    send_session_update(cx, session_id, SessionUpdate::ToolCall(tool_call));
+}
+
+/// Send one `session/update` reporting a tool call's outcome: `completed`
+/// with text/diff content, or `failed` with the error message.
+fn send_tool_call_finished(
+    cx: &ConnectionTo<Client>,
+    session_id: &SessionId,
+    call: &ToolCallRequest,
+    result: &Result<ToolResult, String>,
+) {
+    let (status, content, raw_output) = match result {
+        Ok(tool_result) => {
+            let content = match &tool_result.file {
+                Some(file) => match &file.diff {
+                    Some((old_text, new_text))
+                        if fits_diff_limit(old_text.as_deref())
+                            && fits_diff_limit(Some(new_text)) =>
+                    {
+                        vec![ToolCallContent::Diff(
+                            Diff::new(file.path.clone(), new_text.clone())
+                                .old_text(old_text.clone()),
+                        )]
+                    }
+                    _ => vec![text_content(&tool_result.text)],
+                },
+                None => vec![text_content(&tool_result.text)],
+            };
+            (
+                ToolCallStatus::Completed,
+                content,
+                Some(serde_json::json!(tool_result.text)),
+            )
+        }
+        Err(message) => (
+            ToolCallStatus::Failed,
+            vec![text_content(&format!("error: {message}"))],
+            None,
+        ),
+    };
+
+    let mut fields = ToolCallUpdateFields::new().status(status).content(content);
+    if let Some(raw_output) = raw_output {
+        fields = fields.raw_output(raw_output);
+    }
+    send_session_update(
+        cx,
+        session_id,
+        SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+            ToolCallId::from(call.id.clone()),
+            fields,
+        )),
+    );
+}
+
+/// Whether a diff snippet is small enough to render (rather than degrade to
+/// plain text).
+fn fits_diff_limit(text: Option<&str>) -> bool {
+    text.is_none_or(|t| t.chars().count() <= DIFF_MAX_CHARS)
+}
+
+/// A tool result rendered as one text content block.
+fn text_content(text: &str) -> ToolCallContent {
+    ToolCallContent::Content(Content::new(ContentBlock::Text(TextContent::new(
+        text,
+    ))))
+}
+
+/// Human-readable title for a tool call, derived from its arguments.
+fn tool_title(name: &str, arguments: &serde_json::Value) -> String {
+    match name {
+        "read" => format!("Read {}", path_arg(arguments)),
+        "write" => format!("Write {}", path_arg(arguments)),
+        "edit" => format!("Edit {}", path_arg(arguments)),
+        "bash" => {
+            let command = arguments
+                .get("command")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("?");
+            truncate_chars(command, TITLE_MAX_CHARS)
+        }
+        _ => format!("Run {name}"),
+    }
+}
+
+/// Map tool names onto ACP `ToolKind`s so clients pick the right icon.
+fn tool_kind(name: &str) -> ToolKind {
+    match name {
+        "read" => ToolKind::Read,
+        "write" | "edit" => ToolKind::Edit,
+        "bash" => ToolKind::Execute,
+        _ => ToolKind::Other,
+    }
+}
+
+fn path_arg(arguments: &serde_json::Value) -> &str {
+    arguments
+        .get("path")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("?")
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        text.to_string()
+    } else {
+        let mut out: String = text.chars().take(max_chars).collect();
+        out.push('…');
+        out
+    }
+}
+
+/// Send one `agent_message_chunk` update.
 fn send_chunk(
     cx: &ConnectionTo<Client>,
     session_id: &SessionId,
     message_id: &MessageId,
     text: &str,
 ) {
-    let notification = SessionNotification::new(
-        session_id.clone(),
+    send_session_update(
+        cx,
+        session_id,
         SessionUpdate::AgentMessageChunk(
             ContentChunk::new(ContentBlock::Text(TextContent::new(text)))
                 .message_id(message_id.clone()),
         ),
     );
+}
+
+/// Send one `session/update`. A failed send means the connection is dying;
+/// log and keep going — the final response will surface it.
+fn send_session_update(
+    cx: &ConnectionTo<Client>,
+    session_id: &SessionId,
+    update: SessionUpdate,
+) {
+    let notification = SessionNotification::new(session_id.clone(), update);
     if let Err(err) = cx.send_notification(notification) {
         warn!(err = ?err, "failed to send session/update notification");
     }
@@ -246,41 +501,193 @@ fn send_chunk(
 mod tests {
     use super::*;
     use crate::tools::ToolRegistry;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
-    fn call(name: &str, arguments: &str) -> ToolCallRequest {
+    fn call(id: &str, name: &str, arguments: &str) -> ToolCallRequest {
         ToolCallRequest {
-            id: "c1".into(),
+            id: id.into(),
             name: name.into(),
             arguments: arguments.into(),
         }
     }
 
-    fn app_with_echo() -> AppContext {
+    fn app_with(tool: impl crate::tools::Tool + 'static) -> AppContext {
         let mut registry = ToolRegistry::new();
-        registry.register(Arc::new(crate::tools::EchoTool));
+        registry.register(Arc::new(tool));
         AppContext::new(std::env::temp_dir(), registry)
     }
 
+    /// Tool that sleeps forever unless the timeout drops it.
+    struct SleepTool;
+
+    #[async_trait::async_trait]
+    impl crate::tools::Tool for SleepTool {
+        fn name(&self) -> &str {
+            "sleep"
+        }
+        fn description(&self) -> &str {
+            "sleeps"
+        }
+        fn input_schema(&self) -> serde_json::Value {
+            serde_json::json!({ "type": "object" })
+        }
+        async fn execute(
+            &self,
+            _args: serde_json::Value,
+            _ctx: &AppContext,
+        ) -> Result<ToolResult, String> {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            Ok(ToolResult::text("done"))
+        }
+    }
+
+    /// Tool that only completes when a sibling call runs alongside it.
+    struct BarrierTool(Arc<tokio::sync::Barrier>);
+
+    #[async_trait::async_trait]
+    impl crate::tools::Tool for BarrierTool {
+        fn name(&self) -> &str {
+            "barrier"
+        }
+        fn description(&self) -> &str {
+            "waits for its sibling call"
+        }
+        fn input_schema(&self) -> serde_json::Value {
+            serde_json::json!({ "type": "object" })
+        }
+        async fn execute(
+            &self,
+            _args: serde_json::Value,
+            _ctx: &AppContext,
+        ) -> Result<ToolResult, String> {
+            tokio::time::timeout(Duration::from_secs(5), self.0.wait())
+                .await
+                .map_err(|_| "barrier never filled: calls did not run in parallel".to_string())?;
+            Ok(ToolResult::text("released"))
+        }
+    }
+
+    // -- execute_one ---------------------------------------------------------
+
     #[tokio::test]
-    async fn known_tool_result_is_rendered_text() {
-        let app = app_with_echo();
-        let result = execute_tool_call(&app, &call("echo", r#"{"message":"hi"}"#)).await;
-        assert_eq!(result, r#"{"echoed":"hi"}"#);
+    async fn known_tool_result_is_returned() {
+        let app = app_with(crate::tools::EchoTool);
+        let result = execute_one(
+            &app,
+            &call("c1", "echo", r#"{"message":"hi"}"#),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("echo should succeed");
+        assert_eq!(result.text, r#"{"echoed":"hi"}"#);
     }
 
     #[tokio::test]
-    async fn unknown_tool_becomes_error_content() {
-        let app = app_with_echo();
-        let result = execute_tool_call(&app, &call("missing", "{}")).await;
-        assert!(result.starts_with("error: unknown tool"));
+    async fn unknown_tool_is_an_error() {
+        let app = app_with(crate::tools::EchoTool);
+        let err = execute_one(&app, &call("c1", "missing", "{}"), Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert!(err.contains("unknown tool"), "{err}");
     }
 
     #[tokio::test]
-    async fn malformed_arguments_do_not_panic() {
-        let app = app_with_echo();
-        // Invalid JSON degrades to `{}`, which echo rejects -> error content.
-        let result = execute_tool_call(&app, &call("echo", "{broken")).await;
-        assert!(result.starts_with("error:"));
+    async fn argument_parsing_rules() {
+        let app = app_with(crate::tools::EchoTool);
+        // Garbage JSON is an error, not a panic.
+        let err = execute_one(&app, &call("c1", "echo", "{broken"), Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert!(err.contains("malformed JSON"), "{err}");
+        // Empty arguments mean `{}` (valid for argument-less tools); echo
+        // then rejects the missing `message`.
+        let err = execute_one(&app, &call("c1", "echo", "  "), Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert!(err.contains("message"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn tool_timeout_fires_promptly() {
+        let app = app_with(SleepTool);
+        let start = std::time::Instant::now();
+        let err = execute_one(&app, &call("c1", "sleep", "{}"), Duration::from_millis(100))
+            .await
+            .unwrap_err();
+        assert!(err.contains("timed out"), "{err}");
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    // -- execute_tool_calls fan-out ------------------------------------------
+
+    #[tokio::test]
+    async fn independent_calls_run_in_parallel() {
+        // Both calls wait on the same 2-party barrier: they only complete if
+        // the loop actually runs them concurrently.
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let app = app_with(BarrierTool(barrier));
+        let calls = vec![
+            call("c1", "barrier", "{}"),
+            call("c2", "barrier", "{}"),
+        ];
+        let token = CancellationToken::new();
+        let outcomes = execute_tool_calls(
+            &app,
+            &calls,
+            &token,
+            Duration::from_secs(10),
+            |_, _| {},
+        )
+        .await;
+        assert!(
+            outcomes.iter().all(|outcome| outcome.is_ok()),
+            "{outcomes:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelled_turn_skips_execution_and_callbacks() {
+        let app = app_with(SleepTool);
+        let calls = vec![call("c1", "sleep", "{}")];
+        let token = CancellationToken::new();
+        token.cancel();
+
+        let fired = Arc::new(AtomicUsize::new(0));
+        let counter = fired.clone();
+        let outcomes = execute_tool_calls(
+            &app,
+            &calls,
+            &token,
+            Duration::from_secs(5),
+            move |_, _| {
+                counter.fetch_add(1, Ordering::SeqCst);
+            },
+        )
+        .await;
+
+        assert!(outcomes.iter().all(|outcome| outcome.is_err()));
+        assert_eq!(
+            fired.load(Ordering::SeqCst),
+            0,
+            "no completion callbacks after cancellation"
+        );
+    }
+
+    // -- title / kind mapping --------------------------------------------------
+
+    #[test]
+    fn titles_and_kinds_follow_the_tool_name() {
+        let args = serde_json::json!({ "path": "src/main.rs", "command": "ls -la" });
+        assert_eq!(tool_title("read", &args), "Read src/main.rs");
+        assert_eq!(tool_title("write", &args), "Write src/main.rs");
+        assert_eq!(tool_title("edit", &args), "Edit src/main.rs");
+        assert_eq!(tool_title("bash", &args), "ls -la");
+        assert_eq!(tool_title("echo", &args), "Run echo");
+        assert_eq!(tool_kind("read"), ToolKind::Read);
+        assert_eq!(tool_kind("write"), ToolKind::Edit);
+        assert_eq!(tool_kind("edit"), ToolKind::Edit);
+        assert_eq!(tool_kind("bash"), ToolKind::Execute);
+        assert_eq!(tool_kind("echo"), ToolKind::Other);
     }
 }

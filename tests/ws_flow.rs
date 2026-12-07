@@ -21,7 +21,8 @@ use tokio::net::TcpListener;
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::{
     CancelNotification, ContentBlock, InitializeRequest, NewSessionRequest, PromptRequest,
-    SessionNotification, SessionUpdate, StopReason, TextContent,
+    SessionNotification, SessionUpdate, StopReason, TextContent, ToolCall, ToolCallContent,
+    ToolCallId, ToolCallStatus, ToolCallUpdate, ToolKind,
 };
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::{Agent, Client, on_receive_notification};
@@ -34,6 +35,14 @@ use harness_agent::config::Config;
 // Mock OpenAI-compatible LLM server
 // ---------------------------------------------------------------------------
 
+/// One tool call inside a scripted response.
+#[derive(Clone)]
+struct ScriptedCall {
+    id: String,
+    name: String,
+    arguments: String,
+}
+
 /// One scripted `POST /chat/completions` response.
 #[derive(Clone)]
 enum Scripted {
@@ -42,11 +51,10 @@ enum Scripted {
         chunks: Vec<String>,
         chunk_delay_ms: u64,
     },
-    /// Stream a single tool call (`echo` by default) with fragmented
-    /// arguments.
+    /// Stream one or more tool calls with fragmented arguments. Multiple
+    /// calls in one response are the parallel-tool-call case.
     ToolCall {
-        name: String,
-        arguments: String,
+        calls: Vec<ScriptedCall>,
         fragment_size: usize,
     },
     /// Answer with an HTTP error status instead of a stream.
@@ -89,12 +97,18 @@ async fn chat_completions(State(mock): State<MockLlm>, body: String) -> Response
             sse_response(events, chunk_delay_ms)
         }
         Some(Scripted::ToolCall {
-            name,
-            arguments,
+            calls,
             fragment_size,
         }) => {
-            let mut events = vec![tool_call_start_event(&name)];
-            events.extend(tool_call_argument_events(&arguments, fragment_size));
+            let mut events = Vec::new();
+            for (index, call) in calls.iter().enumerate() {
+                events.push(tool_call_start_event(index, &call.id, &call.name));
+                events.extend(tool_call_argument_events(
+                    index,
+                    &call.arguments,
+                    fragment_size,
+                ));
+            }
             sse_response(events, 0)
         }
         None => sse_response(vec![text_chunk_event("mock default")], 0),
@@ -110,7 +124,7 @@ fn text_chunk_event(text: &str) -> String {
     )
 }
 
-fn tool_call_start_event(name: &str) -> String {
+fn tool_call_start_event(index: usize, id: &str, name: &str) -> String {
     format!(
         "data: {}\n\n",
         json!({
@@ -118,8 +132,8 @@ fn tool_call_start_event(name: &str) -> String {
                 "index": 0,
                 "delta": {
                     "tool_calls": [{
-                        "index": 0,
-                        "id": "call_1",
+                        "index": index,
+                        "id": id,
                         "type": "function",
                         "function": { "name": name, "arguments": "" }
                     }]
@@ -130,30 +144,34 @@ fn tool_call_start_event(name: &str) -> String {
     )
 }
 
-fn tool_call_argument_events(arguments: &str, fragment_size: usize) -> Vec<String> {
+fn tool_call_argument_events(
+    index: usize,
+    arguments: &str,
+    fragment_size: usize,
+) -> Vec<String> {
     let mut events = Vec::new();
     let mut fragment = String::new();
     for ch in arguments.chars() {
         fragment.push(ch);
         if fragment.chars().count() >= fragment_size {
-            events.push(tool_call_argument_event(&fragment));
+            events.push(tool_call_argument_event(index, &fragment));
             fragment.clear();
         }
     }
     if !fragment.is_empty() {
-        events.push(tool_call_argument_event(&fragment));
+        events.push(tool_call_argument_event(index, &fragment));
     }
     events
 }
 
-fn tool_call_argument_event(arguments_fragment: &str) -> String {
+fn tool_call_argument_event(index: usize, arguments_fragment: &str) -> String {
     format!(
         "data: {}\n\n",
         json!({
             "choices": [{
                 "index": 0,
                 "delta": {
-                    "tool_calls": [{ "index": 0, "function": { "arguments": arguments_fragment } }]
+                    "tool_calls": [{ "index": index, "function": { "arguments": arguments_fragment } }]
                 },
                 "finish_reason": null
             }]
@@ -295,6 +313,38 @@ fn chunks_text(updates: &Updates) -> String {
 
 fn text_block(text: &str) -> ContentBlock {
     ContentBlock::Text(TextContent::new(text))
+}
+
+/// All `tool_call` announcements carrying the given status.
+fn tool_calls_with_status(updates: &Updates, status: ToolCallStatus) -> Vec<ToolCall> {
+    updates
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|notification| match &notification.update {
+            SessionUpdate::ToolCall(tool_call) if tool_call.status == status => {
+                Some(tool_call.clone())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// All `tool_call_update`s targeting one call id.
+fn tool_call_updates(updates: &Updates, tool_call_id: &str) -> Vec<ToolCallUpdate> {
+    updates
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|notification| match &notification.update {
+            SessionUpdate::ToolCallUpdate(update)
+                if update.tool_call_id == ToolCallId::new(tool_call_id.to_string()) =>
+            {
+                Some(update.clone())
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 async fn initialize_and_new_session(
@@ -521,12 +571,15 @@ async fn tool_calls_are_executed_and_fed_back() {
     let env = start_test_env(
         vec![
             Scripted::ToolCall {
-                name: "write".into(),
-                arguments: json!({
-                    "path": "notes/hello.txt",
-                    "content": "hello from tool",
-                })
-                .to_string(),
+                calls: vec![ScriptedCall {
+                    id: "call_1".into(),
+                    name: "write".into(),
+                    arguments: json!({
+                        "path": "notes/hello.txt",
+                        "content": "hello from tool",
+                    })
+                    .to_string(),
+                }],
                 fragment_size: 5,
             },
             Scripted::Text {
@@ -551,6 +604,45 @@ async fn tool_calls_are_executed_and_fed_back() {
                 .unwrap();
             assert_eq!(response.stop_reason, StopReason::EndTurn);
             assert_eq!(chunks_text(&updates), "done via tool");
+
+            // ACP progress reporting: the call is announced as `in_progress`
+            // and completed with a diff, so client SDKs can render it.
+            let started = tool_calls_with_status(&updates, ToolCallStatus::InProgress);
+            assert_eq!(started.len(), 1, "one tool_call announcement");
+            let announced = &started[0];
+            assert_eq!(announced.tool_call_id, ToolCallId::from("call_1"));
+            assert_eq!(announced.name.as_deref(), Some("write"));
+            assert_eq!(announced.kind, ToolKind::Edit);
+            assert_eq!(
+                announced.raw_input.as_ref().unwrap()["path"],
+                json!("notes/hello.txt")
+            );
+            assert!(
+                announced
+                    .locations
+                    .iter()
+                    .any(|loc| loc.path.ends_with("notes/hello.txt")),
+                "locations carry the resolved path: {:?}",
+                announced.locations
+            );
+
+            let updates_for_call = tool_call_updates(&updates, "call_1");
+            assert_eq!(updates_for_call.len(), 1, "one completion update");
+            let completion = &updates_for_call[0];
+            assert_eq!(completion.fields.status, Some(ToolCallStatus::Completed));
+            assert!(
+                completion.fields.content.as_ref().is_some_and(|contents| {
+                    contents.iter().any(|content| match content {
+                        ToolCallContent::Diff(diff) => {
+                            diff.path.ends_with("notes/hello.txt")
+                                && diff.new_text == "hello from tool"
+                        }
+                        _ => false,
+                    })
+                }),
+                "completion carries a diff: {:?}",
+                completion.fields.content
+            );
             Ok(())
         })
     })
@@ -594,6 +686,96 @@ async fn tool_calls_are_executed_and_fed_back() {
             .contains("Created"),
         "tool result should confirm creation, got: {tool_result}"
     );
+
+    let _ = std::fs::remove_dir_all(&workdir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn parallel_tool_calls_are_fanned_out_and_reported() {
+    let workdir = std::env::temp_dir().join(format!("harness-agent-e2e-{}", uuid_like_id()));
+    std::fs::create_dir_all(&workdir).unwrap();
+
+    let env = start_test_env(
+        vec![
+            // Two independent write calls in a single LLM response: the
+            // agent must fan them out in parallel and report both.
+            Scripted::ToolCall {
+                calls: vec![
+                    ScriptedCall {
+                        id: "call_1".into(),
+                        name: "write".into(),
+                        arguments: json!({ "path": "a.txt", "content": "A" }).to_string(),
+                    },
+                    ScriptedCall {
+                        id: "call_2".into(),
+                        name: "write".into(),
+                        arguments: json!({ "path": "b.txt", "content": "B" }).to_string(),
+                    },
+                ],
+                fragment_size: 7,
+            },
+            Scripted::Text {
+                chunks: vec!["both written".into()],
+                chunk_delay_ms: 0,
+            },
+        ],
+        workdir.clone(),
+    )
+    .await;
+
+    connect_collecting(&env.ws_url, |cx, updates| {
+        Box::pin(async move {
+            let (_init, session_id) = initialize_and_new_session(&cx).await;
+            let response = cx
+                .send_request(PromptRequest::new(
+                    session_id.clone(),
+                    vec![text_block("write two files")],
+                ))
+                .block_task()
+                .await
+                .unwrap();
+            assert_eq!(response.stop_reason, StopReason::EndTurn);
+            assert_eq!(chunks_text(&updates), "both written");
+
+            // Both calls announced and completed over ACP.
+            let started = tool_calls_with_status(&updates, ToolCallStatus::InProgress);
+            let mut started_ids: Vec<String> = started
+                .iter()
+                .map(|tool_call| tool_call.tool_call_id.to_string())
+                .collect();
+            started_ids.sort();
+            assert_eq!(started_ids, vec!["call_1", "call_2"]);
+            for id in ["call_1", "call_2"] {
+                let completions = tool_call_updates(&updates, id);
+                assert_eq!(completions.len(), 1, "{id} completed exactly once");
+                assert_eq!(
+                    completions[0].fields.status,
+                    Some(ToolCallStatus::Completed)
+                );
+            }
+            Ok(())
+        })
+    })
+    .await;
+
+    // Both files landed in the workdir.
+    assert_eq!(std::fs::read_to_string(workdir.join("a.txt")).unwrap(), "A");
+    assert_eq!(std::fs::read_to_string(workdir.join("b.txt")).unwrap(), "B");
+
+    // Both results were fed back to the LLM, in call order.
+    let requests = env.mock.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    let messages = requests[1]["messages"].as_array().unwrap();
+    let tool_results: Vec<_> = messages
+        .iter()
+        .filter(|message| message["role"] == "tool")
+        .collect();
+    assert_eq!(tool_results.len(), 2);
+    let ids: Vec<&str> = tool_results
+        .iter()
+        .map(|message| message["tool_call_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, vec!["call_1", "call_2"]);
 
     let _ = std::fs::remove_dir_all(&workdir);
 }

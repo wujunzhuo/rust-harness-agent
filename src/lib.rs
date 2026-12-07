@@ -5,5 +5,7 @@
 //!
 //! Modules are added incrementally; see the git history for the build-up.
 
+pub mod config;
 pub mod context;
+pub mod error;
 pub mod session;

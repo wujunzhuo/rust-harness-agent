@@ -4,3 +4,6 @@
 //! over WebSocket (via `agent-client-protocol` + `agent-client-protocol-http`).
 //!
 //! Modules are added incrementally; see the git history for the build-up.
+
+pub mod context;
+pub mod session;

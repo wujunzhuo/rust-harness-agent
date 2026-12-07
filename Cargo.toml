@@ -2,7 +2,6 @@
 name = "harness-agent"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.88"
 description = "A minimal server-side agent speaking ACP (Agent Client Protocol) v1 over WebSocket"
 license = "MIT"
 
@@ -35,3 +34,5 @@ tokio = { version = "1", features = [
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4"] }
+# Provides tokio_util::sync::CancellationToken used to interrupt in-flight turns.
+tokio-util = "0.7"

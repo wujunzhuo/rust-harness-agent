@@ -8,9 +8,10 @@
 //! |                     | capabilities false, `authMethods: []`                 |
 //! | `session/new`       | creates an in-memory session, returns its id          |
 //! | `session/prompt`    | runs one turn off the dispatch loop, streams          |
-//! |                     | `agent_message_chunk` updates, answers with a         |
-//! |                     | `stopReason` (`end_turn` / `cancelled` /              |
-//! |                     | `max_turn_requests`) or a mapped JSON-RPC error       |
+//! |                     | `agent_message_chunk` + `tool_call`/`tool_call_update`|
+//! |                     | updates, answers with a `stopReason` (`end_turn` /   |
+//! |                     | `cancelled` / `max_turn_requests`) or a mapped        |
+//! |                     | JSON-RPC error                                       |
 //! | `session/cancel`    | fires the in-flight turn's cancellation token         |
 //!
 //! Everything else (`session/load`, MCP tools, permissions, ...) is simply

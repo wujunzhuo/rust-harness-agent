@@ -158,10 +158,13 @@ impl ToolRegistry {
     }
 
     /// Registry preloaded with the built-in tools (`read`, `write`, `edit`,
-    /// `bash`).
+    /// `bash` — see [`crate::builtin`]).
     pub fn with_builtins() -> Self {
         let mut registry = Self::new();
-        registry.register(Arc::new(EchoTool));
+        registry.register(Arc::new(crate::builtin::ReadTool));
+        registry.register(Arc::new(crate::builtin::WriteTool));
+        registry.register(Arc::new(crate::builtin::EditTool));
+        registry.register(Arc::new(crate::builtin::BashTool));
         registry
     }
 

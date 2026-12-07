@@ -70,7 +70,10 @@ impl Config {
             },
             system_prompt: env_str(
                 "SYSTEM_PROMPT",
-                "You are a helpful assistant. Be concise.",
+                "You are a coding agent running on a server. You have tools \
+                 to read, write and edit files and to run bash commands in \
+                 the working directory; use them to accomplish tasks and \
+                 verify your work. Be concise.",
             ),
         }
     }

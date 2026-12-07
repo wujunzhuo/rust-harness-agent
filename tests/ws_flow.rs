@@ -200,9 +200,9 @@ struct TestEnv {
     mock: MockLlm,
 }
 
-async fn start_test_env(script: Vec<Scripted>) -> TestEnv {
+async fn start_test_env(script: Vec<Scripted>, workdir: std::path::PathBuf) -> TestEnv {
     let (llm_base_url, mock) = start_mock_llm(script).await;
-    let ws_url = start_acp_server(llm_base_url).await;
+    let ws_url = start_acp_server(llm_base_url, workdir).await;
     TestEnv { ws_url, mock }
 }
 
@@ -222,10 +222,10 @@ async fn start_mock_llm(script: Vec<Scripted>) -> (String, MockLlm) {
     (format!("http://{addr}/v1"), mock)
 }
 
-async fn start_acp_server(llm_base_url: String) -> String {
+async fn start_acp_server(llm_base_url: String, workdir: std::path::PathBuf) -> String {
     let config = Config {
         bind_addr: "127.0.0.1:0".into(),
-        workdir: std::env::temp_dir(),
+        workdir,
         llm_base_url,
         llm_api_key: "test-key".into(),
         llm_model: "mock-model".into(),
@@ -322,7 +322,7 @@ async fn initialize_and_new_session(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn initialize_advertises_minimal_capabilities() {
-    let env = start_test_env(vec![]).await;
+    let env = start_test_env(vec![], std::env::temp_dir()).await;
     connect_collecting(&env.ws_url, |cx, _updates| {
         Box::pin(async move {
             let init = cx
@@ -373,7 +373,7 @@ async fn prompt_streams_chunks_and_keeps_multi_turn_history() {
             chunks: vec!["second turn ok".into()],
             chunk_delay_ms: 0,
         },
-    ])
+    ], std::env::temp_dir())
     .await;
 
     connect_collecting(&env.ws_url, |cx, updates| {
@@ -426,10 +426,13 @@ async fn prompt_streams_chunks_and_keeps_multi_turn_history() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancel_interrupts_stream_and_reports_cancelled() {
     // 30 chunks at 150ms apart: plenty of time to cancel mid-stream.
-    let env = start_test_env(vec![Scripted::Text {
-        chunks: (0..30).map(|i| format!("chunk-{i} ")).collect(),
-        chunk_delay_ms: 150,
-    }])
+    let env = start_test_env(
+        vec![Scripted::Text {
+            chunks: (0..30).map(|i| format!("chunk-{i} ")).collect(),
+            chunk_delay_ms: 150,
+        }],
+        std::env::temp_dir(),
+    )
     .await;
 
     connect_collecting(&env.ws_url, |cx, _updates| {
@@ -475,10 +478,13 @@ async fn cancel_interrupts_stream_and_reports_cancelled() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rate_limit_maps_to_identifiable_jsonrpc_error() {
-    let env = start_test_env(vec![Scripted::Status {
-        code: 429,
-        retry_after_secs: Some(2),
-    }])
+    let env = start_test_env(
+        vec![Scripted::Status {
+            code: 429,
+            retry_after_secs: Some(2),
+        }],
+        std::env::temp_dir(),
+    )
     .await;
 
     connect_collecting(&env.ws_url, |cx, _updates| {
@@ -506,17 +512,30 @@ async fn rate_limit_maps_to_identifiable_jsonrpc_error() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tool_calls_are_executed_and_fed_back() {
-    let env = start_test_env(vec![
-        Scripted::ToolCall {
-            name: "echo".into(),
-            arguments: r#"{"message":"tool-hello"}"#.into(),
-            fragment_size: 5,
-        },
-        Scripted::Text {
-            chunks: vec!["done via tool".into()],
-            chunk_delay_ms: 0,
-        },
-    ])
+    // The built-in `write` tool runs server-side; relative paths resolve
+    // against the app workdir, which this test pins to a fresh temp dir.
+    let workdir = std::env::temp_dir().join(format!("harness-agent-e2e-{}", uuid_like_id()));
+    std::fs::create_dir_all(&workdir).unwrap();
+    let target = workdir.join("notes").join("hello.txt");
+
+    let env = start_test_env(
+        vec![
+            Scripted::ToolCall {
+                name: "write".into(),
+                arguments: json!({
+                    "path": "notes/hello.txt",
+                    "content": "hello from tool",
+                })
+                .to_string(),
+                fragment_size: 5,
+            },
+            Scripted::Text {
+                chunks: vec!["done via tool".into()],
+                chunk_delay_ms: 0,
+            },
+        ],
+        workdir.clone(),
+    )
     .await;
 
     connect_collecting(&env.ws_url, |cx, updates| {
@@ -525,7 +544,7 @@ async fn tool_calls_are_executed_and_fed_back() {
             let response = cx
                 .send_request(PromptRequest::new(
                     session_id.clone(),
-                    vec![text_block("use the echo tool")],
+                    vec![text_block("use the write tool")],
                 ))
                 .block_task()
                 .await
@@ -537,13 +556,22 @@ async fn tool_calls_are_executed_and_fed_back() {
     })
     .await;
 
+    // The tool actually ran on the server: the file exists under the workdir.
+    assert_eq!(
+        std::fs::read_to_string(&target).unwrap(),
+        "hello from tool"
+    );
+
     let requests = env.mock.requests.lock().unwrap();
     assert_eq!(requests.len(), 2, "tool call must trigger a second LLM call");
 
-    // First request advertised the echo tool.
+    // First request advertised the four built-in tools.
     let tools = requests[0]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 1);
-    assert_eq!(tools[0]["function"]["name"], json!("echo"));
+    let names: Vec<&str> = tools
+        .iter()
+        .map(|t| t["function"]["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, vec!["bash", "edit", "read", "write"]);
 
     // Second request carried the assistant tool-call + tool result messages.
     let messages = requests[1]["messages"].as_array().unwrap();
@@ -552,7 +580,7 @@ async fn tool_calls_are_executed_and_fed_back() {
         .find(|m| m["role"] == "assistant" && m["tool_calls"].is_array())
         .expect("assistant tool-call message");
     assert_eq!(assistant["tool_calls"][0]["id"], json!("call_1"));
-    assert_eq!(assistant["tool_calls"][0]["function"]["name"], json!("echo"));
+    assert_eq!(assistant["tool_calls"][0]["function"]["name"], json!("write"));
 
     let tool_result = messages
         .iter()
@@ -563,7 +591,19 @@ async fn tool_calls_are_executed_and_fed_back() {
         tool_result["content"]
             .as_str()
             .unwrap()
-            .contains("tool-hello"),
-        "tool result should contain the echoed text, got: {tool_result}"
+            .contains("Created"),
+        "tool result should confirm creation, got: {tool_result}"
     );
+
+    let _ = std::fs::remove_dir_all(&workdir);
+}
+
+/// Short random id for unique temp paths (no tempfile dependency needed).
+fn uuid_like_id() -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    format!("{nanos:x}-{}", std::process::id())
 }

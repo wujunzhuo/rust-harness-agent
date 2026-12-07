@@ -115,7 +115,7 @@ impl LlmClient {
             } else {
                 AgentError::LlmProvider {
                     message: format!("HTTP {status}: {detail}"),
-                    status: u16::try_from(status.as_u16()).ok(),
+                    status: Some(status.as_u16()),
                 }
             });
         }
@@ -223,10 +223,10 @@ fn deltas_from_chunk(chunk: &Value) -> Vec<LlmDelta> {
         let Some(delta) = choice.get("delta") else {
             continue;
         };
-        if let Some(text) = delta.get("content").and_then(Value::as_str) {
-            if !text.is_empty() {
-                deltas.push(LlmDelta::Text(text.to_string()));
-            }
+        if let Some(text) = delta.get("content").and_then(Value::as_str)
+            && !text.is_empty()
+        {
+            deltas.push(LlmDelta::Text(text.to_string()));
         }
         if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
             for call in calls {
@@ -248,13 +248,12 @@ fn deltas_from_chunk(chunk: &Value) -> Vec<LlmDelta> {
                     .get("function")
                     .and_then(|f| f.get("arguments"))
                     .and_then(Value::as_str)
+                    && !args.is_empty()
                 {
-                    if !args.is_empty() {
-                        deltas.push(LlmDelta::ToolCallArguments {
-                            index,
-                            fragment: args.to_string(),
-                        });
-                    }
+                    deltas.push(LlmDelta::ToolCallArguments {
+                        index,
+                        fragment: args.to_string(),
+                    });
                 }
             }
         }
@@ -323,16 +322,15 @@ impl SseState {
                 }
                 Some(Err(err)) => return Some(Err(classify_transport(err))),
                 None => {
-                    // EOF: process a trailing line that lacked a newline.
+                    // EOF: process a trailing line that lacked a newline
+                    // (blank/whitespace-only buffers parse as Ignore).
                     self.finished = true;
                     let rest = std::mem::take(&mut self.buffer);
-                    if !rest.trim().is_empty() {
-                        if let Ok(LineAction::Deltas(deltas)) = process_line(&rest) {
-                            let mut iter = deltas.into_iter();
-                            if let Some(first) = iter.next() {
-                                self.pending = iter;
-                                return Some(Ok(first));
-                            }
+                    if let Ok(LineAction::Deltas(deltas)) = process_line(&rest) {
+                        let mut iter = deltas.into_iter();
+                        if let Some(first) = iter.next() {
+                            self.pending = iter;
+                            return Some(Ok(first));
                         }
                     }
                     return None;

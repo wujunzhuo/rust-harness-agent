@@ -175,20 +175,18 @@ pub fn trim_context(messages: &[ChatMessage], cfg: &ContextConfig) -> Vec<ChatMe
     // Collected newest-first, then reversed at turn level so each turn's
     // internal order survives.
     let mut kept_turns: Vec<&[ChatMessage]> = Vec::new();
-    let mut turns_kept = 0usize;
     let mut budget_used = 0usize;
 
-    for turn in turns.iter().rev() {
-        if turns_kept >= cfg.max_turns {
+    for (idx, turn) in turns.iter().rev().enumerate() {
+        if idx >= cfg.max_turns {
             break;
         }
         let turn_tokens = turn.iter().map(estimate_message_tokens).sum::<usize>();
         // The newest turn is kept unconditionally; older turns must fit.
-        if turns_kept > 0 && budget_used + turn_tokens > cfg.token_budget {
+        if idx > 0 && budget_used + turn_tokens > cfg.token_budget {
             break;
         }
         budget_used += turn_tokens;
-        turns_kept += 1;
         kept_turns.push(turn);
     }
 

@@ -75,6 +75,7 @@ enum StreamEnd {
 /// Partial assistant output from a cancelled or failed turn is *not*
 /// appended to the session history; the user message stays as the last
 /// entry, so the next prompt continues cleanly.
+#[allow(clippy::too_many_arguments)] // internal wiring fn; a context struct would add indirection without value
 pub async fn run_turn(
     cx: &ConnectionTo<Client>,
     store: &SessionStore,

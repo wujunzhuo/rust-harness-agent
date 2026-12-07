@@ -97,15 +97,15 @@ impl From<AgentError> for AcpError {
     fn from(err: AgentError) -> Self {
         let mut data = json!({ "reason": err.reason() });
         match &err {
-            AgentError::RateLimited { retry_after_ms } => {
-                if let Some(ms) = retry_after_ms {
-                    data["retryAfterMs"] = json!(ms);
-                }
+            AgentError::RateLimited {
+                retry_after_ms: Some(ms),
+            } => {
+                data["retryAfterMs"] = json!(ms);
             }
-            AgentError::LlmProvider { status, .. } => {
-                if let Some(status) = status {
-                    data["status"] = json!(status);
-                }
+            AgentError::LlmProvider {
+                status: Some(status), ..
+            } => {
+                data["status"] = json!(status);
             }
             _ => {}
         }

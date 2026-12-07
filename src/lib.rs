@@ -8,4 +8,5 @@
 pub mod config;
 pub mod context;
 pub mod error;
+pub mod llm;
 pub mod session;

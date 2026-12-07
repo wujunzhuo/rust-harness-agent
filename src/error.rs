@@ -37,7 +37,7 @@ pub const CODE_LLM_AUTH: i32 = -32023;
 pub const CODE_TURN_IN_PROGRESS: i32 = -32024;
 
 /// Errors that can occur while serving an ACP request.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum AgentError {
     /// The provider rate-limited us (HTTP 429).
     #[error("LLM provider rate limit exceeded")]

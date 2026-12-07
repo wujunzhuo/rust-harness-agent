@@ -74,7 +74,7 @@ impl LlmClient {
         &self,
         messages: &[ChatMessage],
         tools: &[Value],
-    ) -> Result<impl Stream<Item = Result<LlmDelta, AgentError>> + Send, AgentError> {
+    ) -> Result<Pin<Box<dyn Stream<Item = Result<LlmDelta, AgentError>> + Send>>, AgentError> {
         let mut body = json!({
             "model": self.config.llm_model,
             "messages": openai_messages(messages),
@@ -120,9 +120,10 @@ impl LlmClient {
             });
         }
 
-        Ok(unfold(SseState::new(response.bytes_stream()), |mut state| async move {
-            state.next_item().await.map(|item| (item, state))
-        }))
+        Ok(Box::pin(unfold(
+            SseState::new(response.bytes_stream()),
+            |mut state| async move { state.next_item().await.map(|item| (item, state)) },
+        )))
     }
 }
 

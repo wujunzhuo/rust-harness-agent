@@ -225,10 +225,12 @@ async fn start_mock_llm(script: Vec<Scripted>) -> (String, MockLlm) {
 async fn start_acp_server(llm_base_url: String) -> String {
     let config = Config {
         bind_addr: "127.0.0.1:0".into(),
+        workdir: std::env::temp_dir(),
         llm_base_url,
         llm_api_key: "test-key".into(),
         llm_model: "mock-model".into(),
         llm_timeout: Duration::from_secs(30),
+        tool_timeout: Duration::from_secs(30),
         context: Default::default(),
         system_prompt: "You are a test assistant.".into(),
     };

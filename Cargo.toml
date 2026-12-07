@@ -1,0 +1,37 @@
+[package]
+name = "harness-agent"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "A minimal server-side agent speaking ACP (Agent Client Protocol) v1 over WebSocket"
+license = "MIT"
+
+[dependencies]
+# ACP core protocol types + v1 connection API.
+agent-client-protocol = "5.6"
+# HTTP/SSE + WebSocket transport. `server` exposes AcpHttpServer (axum router);
+# `client` (HttpClient) is used by the integration tests in tests/ws_flow.rs.
+agent-client-protocol-http = { version = "5.6", features = ["server", "client"] }
+# Must match the axum version used by agent-client-protocol-http.
+axum = "0.8"
+futures = "0.3"
+# OpenAI-compatible chat completions client (SSE streaming).
+reqwest = { version = "0.13", default-features = false, features = [
+    "rustls",
+    "json",
+    "stream",
+] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = [
+    "macros",
+    "rt-multi-thread",
+    "net",
+    "sync",
+    "time",
+    "signal",
+] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4"] }

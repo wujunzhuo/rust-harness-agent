@@ -24,7 +24,7 @@ use crate::context::{ChatMessage, ToolCallRequest, trim_context};
 use crate::error::AgentError;
 use crate::llm::{LlmClient, LlmDelta};
 use crate::session::SessionStore;
-use crate::tools::ToolRegistry;
+use crate::tools::AppContext;
 
 /// Upper bound on LLM round-trips inside one user turn (tool loop budget).
 pub const MAX_TOOL_ITERATIONS: usize = 8;
@@ -82,7 +82,7 @@ pub async fn run_turn(
     session_id: &str,
     user_text: &str,
     llm: &LlmClient,
-    tools: &ToolRegistry,
+    app: &AppContext,
     config: &Config,
     token: CancellationToken,
 ) -> Result<TurnOutcome, AgentError> {
@@ -106,7 +106,7 @@ pub async fn run_turn(
         llm_messages.extend(trim_context(&history, &config.context));
 
         // Opening the HTTP stream races cancellation as well.
-        let tool_specs = tools.openai_specs();
+        let tool_specs = app.tools.openai_specs();
         let mut stream = tokio::select! {
             opened = llm.stream_chat(&llm_messages, &tool_specs) => opened?,
             _ = token.cancelled() => return Ok(TurnOutcome::Cancelled),
@@ -198,7 +198,7 @@ pub async fn run_turn(
             if token.is_cancelled() {
                 return Ok(TurnOutcome::Cancelled);
             }
-            let result = execute_tool_call(tools, call);
+            let result = execute_tool_call(app, call).await;
             store
                 .append(&session_id.0, ChatMessage::tool(&call.id, &call.name, result))
                 .await?;
@@ -210,13 +210,13 @@ pub async fn run_turn(
 }
 
 /// Execute one tool call, rendering the outcome as tool-message content.
-fn execute_tool_call(tools: &ToolRegistry, call: &ToolCallRequest) -> String {
+async fn execute_tool_call(app: &AppContext, call: &ToolCallRequest) -> String {
     let arguments: serde_json::Value =
         serde_json::from_str(&call.arguments).unwrap_or_else(|_| serde_json::json!({}));
-    match tools.get(&call.name) {
+    match app.tools.get(&call.name) {
         None => format!("error: unknown tool '{}'", call.name),
-        Some(tool) => match tool.execute(&arguments) {
-            Ok(value) => serde_json::to_string(&value).unwrap_or_else(|_| value.to_string()),
+        Some(tool) => match tool.execute(arguments, app).await {
+            Ok(result) => result.text,
             Err(message) => format!("error: {message}"),
         },
     }
@@ -245,6 +245,8 @@ fn send_chunk(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tools::ToolRegistry;
+    use std::sync::Arc;
 
     fn call(name: &str, arguments: &str) -> ToolCallRequest {
         ToolCallRequest {
@@ -254,25 +256,31 @@ mod tests {
         }
     }
 
-    #[test]
-    fn known_tool_result_is_json() {
-        let tools = ToolRegistry::with_builtins();
-        let result = execute_tool_call(&tools, &call("echo", r#"{"message":"hi"}"#));
+    fn app_with_echo() -> AppContext {
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(crate::tools::EchoTool));
+        AppContext::new(std::env::temp_dir(), registry)
+    }
+
+    #[tokio::test]
+    async fn known_tool_result_is_rendered_text() {
+        let app = app_with_echo();
+        let result = execute_tool_call(&app, &call("echo", r#"{"message":"hi"}"#)).await;
         assert_eq!(result, r#"{"echoed":"hi"}"#);
     }
 
-    #[test]
-    fn unknown_tool_becomes_error_content() {
-        let tools = ToolRegistry::with_builtins();
-        let result = execute_tool_call(&tools, &call("missing", "{}"));
+    #[tokio::test]
+    async fn unknown_tool_becomes_error_content() {
+        let app = app_with_echo();
+        let result = execute_tool_call(&app, &call("missing", "{}")).await;
         assert!(result.starts_with("error: unknown tool"));
     }
 
-    #[test]
-    fn malformed_arguments_do_not_panic() {
-        let tools = ToolRegistry::with_builtins();
+    #[tokio::test]
+    async fn malformed_arguments_do_not_panic() {
+        let app = app_with_echo();
         // Invalid JSON degrades to `{}`, which echo rejects -> error content.
-        let result = execute_tool_call(&tools, &call("echo", "{broken"));
+        let result = execute_tool_call(&app, &call("echo", "{broken")).await;
         assert!(result.starts_with("error:"));
     }
 }

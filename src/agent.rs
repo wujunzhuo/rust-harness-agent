@@ -32,7 +32,7 @@ use crate::config::Config;
 use crate::error::AgentError;
 use crate::llm::LlmClient;
 use crate::session::SessionStore;
-use crate::tools::ToolRegistry;
+use crate::tools::{AppContext, ToolRegistry};
 use crate::turn;
 
 /// Shared state behind every per-connection agent component.
@@ -42,8 +42,6 @@ pub struct AgentState {
     pub store: SessionStore,
     /// LLM provider client.
     pub llm: LlmClient,
-    /// Available tools.
-    pub tools: Arc<ToolRegistry>,
     /// Runtime configuration.
     pub config: Arc<Config>,
 }
@@ -53,20 +51,32 @@ impl AgentState {
         Self {
             store: SessionStore::new(),
             llm: LlmClient::new(&config),
-            tools: Arc::new(ToolRegistry::with_builtins()),
             config: Arc::new(config),
         }
     }
 }
 
-/// Build one ACP v1 agent component.
+/// Build one ACP v1 agent component with the built-in tool set.
 ///
 /// [`agent_client_protocol_http::AcpHttpServer`] calls this once per
-/// connection; all connections share [`AgentState`].
+/// connection: every connection gets its **own** [`AppContext`] and
+/// [`ToolRegistry`] (per-app isolation — registries are never shared), while
+/// [`AgentState`] (sessions, LLM client, config) is shared.
 pub fn build_agent(state: AgentState) -> impl ConnectTo<Client> {
+    let app = AppContext::new(
+        state.config.workdir.clone(),
+        ToolRegistry::with_builtins(),
+    );
+    build_agent_with_app(state, app)
+}
+
+/// Like [`build_agent`], but with a caller-provided app context. Tests and
+/// embedders use this to inject custom tools.
+pub fn build_agent_with_app(state: AgentState, app: AppContext) -> impl ConnectTo<Client> {
     let new_session_state = state.clone();
     let prompt_state = state.clone();
     let cancel_state = state.clone();
+    let prompt_app = app.clone();
 
     Agent.v1()
         .name("harness-agent")
@@ -136,12 +146,14 @@ pub fn build_agent(state: AgentState) -> impl ConnectTo<Client> {
                 let AgentState {
                     store,
                     llm,
-                    tools,
                     config,
                 } = prompt_state.clone();
                 // The task gets its own connection handle; `cx` itself stays
-                // borrowed by the `spawn` call below.
+                // borrowed by the `spawn` call below. `task_app` is a local
+                // copy: the inner `async move` block may not move variables
+                // captured by the outer handler closure.
                 let task_cx = cx.clone();
+                let task_app = prompt_app.clone();
                 let spawned = cx.spawn(async move {
                     let outcome = turn::run_turn(
                         &task_cx,
@@ -149,7 +161,7 @@ pub fn build_agent(state: AgentState) -> impl ConnectTo<Client> {
                         &session_id,
                         &text,
                         &llm,
-                        &tools,
+                        &task_app,
                         &config,
                         token,
                     )

@@ -6,6 +6,8 @@ description = "A minimal server-side agent speaking ACP (Agent Client Protocol) 
 license = "MIT"
 
 [dependencies]
+# Async trait objects for the Tool trait (object-safe async fn).
+async-trait = "0.1"
 # ACP core protocol types + v1 connection API.
 agent-client-protocol = "5.6"
 # HTTP/SSE + WebSocket transport. `server` exposes AcpHttpServer (axum router);

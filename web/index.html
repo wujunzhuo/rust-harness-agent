@@ -68,6 +68,44 @@
                font-size: 13px; max-width: 90%; }
   .stop { display: block; margin-top: 6px; font-size: 11px; color: var(--muted); }
 
+  /* Markdown rendered inside assistant messages --------------------------- */
+  .msg.assistant { white-space: normal; }
+  .msg.assistant > :first-child { margin-top: 0; }
+  .msg.assistant > :last-child { margin-bottom: 0; }
+  .msg.assistant p { margin: 0 0 8px; }
+  .msg.assistant h1, .msg.assistant h2, .msg.assistant h3,
+  .msg.assistant h4, .msg.assistant h5, .msg.assistant h6 {
+    margin: 12px 0 6px; line-height: 1.3;
+  }
+  .msg.assistant h1 { font-size: 1.35em; }
+  .msg.assistant h2 { font-size: 1.22em; }
+  .msg.assistant h3 { font-size: 1.1em; }
+  .msg.assistant ul, .msg.assistant ol { margin: 4px 0 8px; padding-left: 22px; }
+  .msg.assistant li { margin: 2px 0; }
+  .msg.assistant code {
+    background: var(--panel2); padding: 1px 4px; border-radius: 4px;
+    font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-size: .92em;
+  }
+  .msg.assistant pre {
+    margin: 8px 0; padding: 9px 11px; background: #f6f8fa;
+    border: 1px solid var(--border); border-radius: 8px; overflow-x: auto;
+  }
+  .msg.assistant pre code { background: none; padding: 0; font-size: 12px; }
+  .msg.assistant blockquote {
+    margin: 8px 0; padding: 2px 10px; border-left: 3px solid var(--border);
+    color: var(--muted);
+  }
+  .msg.assistant a { color: var(--accent); }
+  .msg.assistant table {
+    border-collapse: collapse; margin: 8px 0; font-size: 13px;
+    display: block; overflow-x: auto; max-width: 100%;
+  }
+  .msg.assistant th, .msg.assistant td {
+    border: 1px solid var(--border); padding: 4px 8px; text-align: left; white-space: nowrap;
+  }
+  .msg.assistant th { background: var(--panel2); }
+  .msg.assistant hr { border: 0; border-top: 1px solid var(--border); margin: 10px 0; }
+
   /* Tool call cards ------------------------------------------------------- */
   .tool {
     align-self: flex-start; max-width: 82%; width: 100%; background: var(--panel);
@@ -145,6 +183,7 @@
     <button id="cancelBtn" class="ghost" disabled>取消</button>
   </div>
 </main>
+<script src="vendor/markdown-it.min.js"></script>
 <script>
 "use strict";
 const $ = (id) => document.getElementById(id);
@@ -156,6 +195,8 @@ let promptRunning = false;
 const pending = new Map();        // request id -> {resolve, reject}
 const toolEls = new Map();        // toolCallId -> DOM element
 let assistantEl = null;           // streaming target for the current turn
+let assistantRaw = "";            // accumulated Markdown for the current turn
+let assistantFrame = null;        // pending requestAnimationFrame id
 
 // ---- persisted connection settings -------------------------------------
 $("wsUrl").value = localStorage.getItem("wsUrl") || "ws://127.0.0.1:8080/acp";
@@ -212,6 +253,43 @@ function addMsg(cls, text) {
   $("chat").appendChild(n);
   if (follow) scrollToBottom();
   return n;
+}
+
+// ---- Markdown rendering (markdown-it) ------------------------------------
+// Vendored official UMD build so the page also works when opened via file://
+// (ES module imports are blocked on file://). `html: false` escapes raw HTML
+// in model output and markdown-it rejects javascript: URLs by default, so
+// rendered replies cannot inject scripts.
+const md = window.markdownit
+  ? window.markdownit({ html: false, linkify: true, breaks: true })
+  : null;
+if (md) {
+  // Open links in a new tab without giving them access to this page.
+  const defaultLinkOpen = md.renderer.rules.link_open
+    || ((tokens, idx, options, env, self) => self.renderToken(tokens, idx, options));
+  md.renderer.rules.link_open = (tokens, idx, options, env, self) => {
+    tokens[idx].attrSet("target", "_blank");
+    tokens[idx].attrSet("rel", "noopener noreferrer");
+    return defaultLinkOpen(tokens, idx, options, env, self);
+  };
+}
+
+function renderAssistant() {
+  if (!assistantEl) return;
+  if (md) assistantEl.innerHTML = md.render(assistantRaw);
+  else assistantEl.textContent = assistantRaw; // vendored script failed to load
+  assistantEl.style.display = "block";
+}
+
+// Coalesce streaming chunks into one render per animation frame.
+function queueAssistantRender() {
+  if (!assistantEl || assistantFrame !== null) return;
+  assistantFrame = requestAnimationFrame(() => {
+    assistantFrame = null;
+    const follow = isNearBottom();
+    renderAssistant();
+    if (follow) scrollToBottom();
+  });
 }
 
 // Render an arbitrary JSON-RPC value as human-readable text.
@@ -312,10 +390,8 @@ function handleUpdate(params) {
       const c = u.content;
       const t = c && c.type === "text" ? c.text : "";
       if (t && assistantEl) {
-        const follow = isNearBottom();
-        assistantEl.textContent += t;
-        assistantEl.style.display = "block"; // reveal on first content
-        if (follow) scrollToBottom();
+        assistantRaw += t;
+        queueAssistantRender();
       }
       break;
     }
@@ -428,6 +504,8 @@ async function send() {
   $("input").value = "";
   addMsg("user", text);
 
+  assistantRaw = "";
+  if (assistantFrame !== null) { cancelAnimationFrame(assistantFrame); assistantFrame = null; }
   assistantEl = el("div", "msg assistant", "");
   assistantEl.style.display = "none"; // revealed when the first chunk arrives
   $("chat").appendChild(assistantEl);
@@ -457,12 +535,15 @@ async function send() {
 
 function finishAssistant(stopReason) {
   if (!assistantEl) return;
+  if (assistantFrame !== null) { cancelAnimationFrame(assistantFrame); assistantFrame = null; }
   const follow = isNearBottom();
-  if (!assistantEl.textContent) {
+  if (assistantRaw) {
+    renderAssistant();
+    if (stopReason && stopReason !== "end_turn") {
+      assistantEl.appendChild(el("span", "stop", `— ${stopReason}`));
+    }
+  } else {
     assistantEl.remove();
-  } else if (stopReason && stopReason !== "end_turn") {
-    const stop = el("span", "stop", `— ${stopReason}`);
-    assistantEl.appendChild(stop);
   }
   if (follow) scrollToBottom();
 }

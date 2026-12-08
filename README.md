@@ -235,11 +235,13 @@ cargo run
 
 ## Web 演示页
 
-`web/index.html` 是一个**独立的纯前端演示页**（零依赖、无构建步骤，与 Rust
-服务端完全隔离，不属于 `src/`）。用浏览器打开后填入 WebSocket 地址（含
-`/acp` 路径）与 app token，点“连接”即可直接对话：流式渲染回复、实时展示
-工具调用（`tool_call` / `tool_call_update`，点击卡片可展开查看输入 /
-输出 / 错误）、支持取消；界面为浅色主题。
+`web/index.html` 是一个**独立的纯前端演示页**（无构建步骤，与 Rust 服务端
+完全隔离，不属于 `src/`）。用浏览器打开后填入 WebSocket 地址（含 `/acp`
+路径）与 app token，点“连接”即可直接对话：流式渲染 **Markdown 回复**、
+实时展示工具调用（`tool_call` / `tool_call_update`，点击卡片可展开查看
+输入 / 输出 / 错误）、支持取消；界面为浅色主题。Markdown 由
+[markdown-it](https://github.com/markdown-it/markdown-it) 渲染，已 vendor 到
+`web/vendor/`（离线可用，`html: false` 保证模型输出不能注入 HTML）。
 
 ```bash
 # 方式一：直接双击打开（file:// 也能连，Origin 为 null 同样被允许）

@@ -35,18 +35,18 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let config = ServerConfig::load(Path::new(DEFAULT_CONFIG_PATH))?;
     // Fail fast: an unreadable or invalid config means no client could ever
     // authenticate, so refuse to start instead of failing per connection.
-    let registry = AppsRegistry::load(&config.config_file)?;
+    let registry = AppsRegistry::load_dir(&config.apps_dir)?;
     let app_ids: Vec<&str> = registry.apps.iter().map(|app| app.id.as_str()).collect();
     tracing::info!(
         bind_addr = %config.bind_addr,
-        config_file = %config.config_file.display(),
+        apps_dir = %config.apps_dir.display(),
         apps = ?app_ids,
         session_ttl_secs = config.session_ttl.as_secs(),
         "harness-agent starting"
     );
 
     let server = ServerCtx {
-        config_file: config.config_file.clone(),
+        apps_dir: config.apps_dir.clone(),
         sessions: SessionRegistry::new(),
         session_ttl: config.session_ttl,
     };

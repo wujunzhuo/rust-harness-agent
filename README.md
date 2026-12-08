@@ -29,26 +29,28 @@
 
 ## 配置
 
-只有一个 YAML 文件。复制示例并修改：
+服务配置一个文件，每个 app 一个文件：
 
 ```bash
 cp config.example.yaml config.yaml
+cp apps.example.yaml apps/local.yaml
 ```
 
-字段含义、默认值都写在 `config.example.yaml` 的注释里。要点：
+字段含义和默认值都写在两个示例文件的注释里。要点：
 
-- `bindAddr`、`sessionTtlSecs`：服务级，启动时读取，修改需重启
-- `apps`：租户列表，每次 `authenticate` 重新读取（热加载）
-- 每个 app 配置自己的 LLM、上下文预算、工具超时、系统提示词；token 和
-  apiKey 内联
+- `config.yaml`：`bindAddr`、`appsDir`、`sessionTtlSecs`，启动时读取
+- `appsDir` 目录下每个 `*.yaml` / `*.yml` 是一个 app，配置自己的 LLM、
+  上下文预算、工具超时、系统提示词；token 和 apiKey 内联
+- app 文件在每次 `authenticate` 时重新读取（热加载）
 
-`config.yaml` 含密钥，已在 `.gitignore` 中忽略。
+`config.yaml` 和 `apps/` 已在 `.gitignore` 中忽略。
 
 ## 运行
 
 ```bash
-cp config.example.yaml config.yaml   # 填 app token 和 LLM 地址
-cargo run                            # 默认 127.0.0.1:8080
+cp config.example.yaml config.yaml       # 设置 appsDir 等
+cp apps.example.yaml apps/local.yaml     # 填 token 和 LLM 地址
+cargo run                                # 默认 127.0.0.1:8080
 ```
 
 客户端连接 `ws://127.0.0.1:8080/acp`，依次 `initialize`、`authenticate`，

@@ -254,18 +254,22 @@ fn app_spec(id: &str, token: &str, base_url: &str) -> Value {
     })
 }
 
-/// Write a config file to a temp path and return its location. JSON is valid
-/// YAML, so the test fixtures can stay compact.
-fn write_apps_file(apps: Vec<Value>) -> PathBuf {
-    let path = std::env::temp_dir().join(format!("harness-agent-apps-{}.json", uuid_like_id()));
-    std::fs::write(&path, json!({ "apps": apps }).to_string()).expect("write config file");
-    path
+/// Write one YAML file per app into a temp directory and return its path.
+/// JSON is valid YAML, so the test fixtures can stay compact.
+fn write_apps_dir(apps: Vec<Value>) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("harness-agent-apps-{}", uuid_like_id()));
+    std::fs::create_dir_all(&dir).expect("create apps dir");
+    for (index, app) in apps.iter().enumerate() {
+        std::fs::write(dir.join(format!("app{index}.yaml")), app.to_string())
+            .expect("write app file");
+    }
+    dir
 }
 
 async fn start_test_env(script: Vec<Scripted>) -> TestEnv {
     let (llm_base_url, mock) = start_mock_llm(script).await;
-    let apps_file = write_apps_file(vec![app_spec("test", TEST_TOKEN, &llm_base_url)]);
-    let ws_url = start_acp_server(apps_file).await;
+    let apps_dir = write_apps_dir(vec![app_spec("test", TEST_TOKEN, &llm_base_url)]);
+    let ws_url = start_acp_server(apps_dir).await;
     TestEnv { ws_url, mock }
 }
 
@@ -286,10 +290,10 @@ async fn start_mock_llm(script: Vec<Scripted>) -> (String, MockLlm) {
 }
 
 /// Start the ACP server (single shared [`ServerCtx`], like main.rs) against
-/// the config file at `config_file`.
-async fn start_acp_server(config_file: PathBuf) -> String {
+/// the app files in `apps_dir`.
+async fn start_acp_server(apps_dir: PathBuf) -> String {
     let server = ServerCtx {
-        config_file,
+        apps_dir,
         sessions: SessionRegistry::new(),
         session_ttl: Duration::from_secs(900),
     };
@@ -884,14 +888,14 @@ async fn large_tool_results_are_externalized_in_the_prompt() {
         },
     ])
     .await;
-    let apps_file = write_apps_file(vec![json!({
+    let apps_dir = write_apps_dir(vec![json!({
         "id": "test",
         "token": TEST_TOKEN,
         "llm": { "baseUrl": llm_base_url, "model": "mock-model", "apiKey": "test-key" },
         "context": { "toolPreviewTokens": 20, "toolExternalizeTokens": 40 },
         "maxToolIterations": 4
     })]);
-    let ws_url = start_acp_server(apps_file).await;
+    let ws_url = start_acp_server(apps_dir).await;
     let env = TestEnv { ws_url, mock };
 
     connect_collecting(&env.ws_url, |cx, _updates| {
@@ -951,7 +955,7 @@ async fn context_compression_summarizes_old_turns_into_a_checkpoint() {
         },
     ])
     .await;
-    let apps_file = write_apps_file(vec![json!({
+    let apps_dir = write_apps_dir(vec![json!({
         "id": "test",
         "token": TEST_TOKEN,
         "llm": { "baseUrl": llm_base_url, "model": "mock-model", "apiKey": "test-key" },
@@ -968,7 +972,7 @@ async fn context_compression_summarizes_old_turns_into_a_checkpoint() {
             "toolExternalizeTokens": 200
         }
     })]);
-    let ws_url = start_acp_server(apps_file).await;
+    let ws_url = start_acp_server(apps_dir).await;
     let env = TestEnv { ws_url, mock };
 
     connect_collecting(&env.ws_url, |cx, _updates| {
@@ -1193,11 +1197,11 @@ async fn sessions_are_isolated_between_apps() {
         chunk_delay_ms: 0,
     }])
     .await;
-    let apps_file = write_apps_file(vec![
+    let apps_dir = write_apps_dir(vec![
         app_spec("app-a", "token-a", &base_url_a),
         app_spec("app-b", "token-b", &base_url_b),
     ]);
-    let ws_url = start_acp_server(apps_file).await;
+    let ws_url = start_acp_server(apps_dir).await;
 
     // App A: create a session and run one turn.
     let session_id: Arc<Mutex<Option<SessionId>>> = Arc::new(Mutex::new(None));

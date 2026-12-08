@@ -45,10 +45,9 @@ pub const AUTH_METHOD_ID: &str = "app-token";
 /// Process-level state shared by every connection's agent component.
 #[derive(Clone)]
 pub struct ServerCtx {
-    /// Path of the single YAML config file. Its `apps` section is re-read on
-    /// every `authenticate`, so operator edits apply to the next connection
-    /// without a restart.
-    pub config_file: PathBuf,
+    /// Directory of per-app YAML files. Re-read on every `authenticate`, so
+    /// operator edits apply to the next connection without a restart.
+    pub apps_dir: PathBuf,
     /// Process-level session registry (app-scoped keys, TTL expiry).
     pub sessions: SessionRegistry,
     /// How long an idle session survives before the GC drops it.
@@ -202,7 +201,7 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
                 // Re-read the config now: hot reload — app edits apply to the
                 // next connection without a restart. (Small file, blocking
                 // read is fine; validated at startup so breakage is loud.)
-                let registry = match AppsRegistry::load(&auth_server.config_file) {
+                let registry = match AppsRegistry::load_dir(&auth_server.apps_dir) {
                     Ok(registry) => registry,
                     Err(err) => {
                         tracing::error!(err = %err, "config load failed during authenticate");

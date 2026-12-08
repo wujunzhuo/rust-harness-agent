@@ -1,13 +1,11 @@
-//! The tenant apps registry, loaded from the `apps` section of the single
-//! YAML config file.
+//! The tenant apps registry, loaded from a directory of YAML files.
 //!
-//! Architecture: one entry per tenant app (id, shared secret, LLM
-//! endpoint/credentials, context limits, iteration budget, system prompt).
-//! The file is re-read on every `authenticate` — the process never caches it,
-//! so operator edits apply to the next connection without a restart. Loading
-//! validates everything up front (unknown fields, duplicate ids/tokens,
-//! empty tokens) and fails loudly. Secrets are inline in the file
-//! (prototype stage); see `config.example.yaml` for the wire format.
+//! One file per app (id, shared secret, LLM endpoint/credentials, context
+//! limits, iteration budget, system prompt). The directory is re-read on
+//! every `authenticate` — nothing is cached, so edits apply to the next
+//! connection without a restart. Loading validates everything up front
+//! (unknown fields, duplicate ids/tokens, empty tokens) and fails loudly.
+//! Secrets are inline in the files; see `apps.example.yaml` for the format.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -41,33 +39,63 @@ pub struct AppsRegistry {
 }
 
 impl AppsRegistry {
-    /// Read, parse and validate the `apps` section of the YAML config file.
+    /// Read every `*.yaml` / `*.yml` file in `dir` as one app and validate
+    /// them together.
     ///
-    /// Fails loudly on: unreadable file, malformed YAML, unknown fields, an
-    /// empty app list, duplicate ids or tokens, and empty or missing tokens.
-    pub fn load(path: &Path) -> Result<Self, AppsError> {
-        let text = std::fs::read_to_string(path).map_err(|source| AppsError::Io {
-            path: path.to_path_buf(),
+    /// Fails loudly on: unreadable directory or file, malformed YAML, unknown
+    /// fields, an empty directory, duplicate ids or tokens, and empty or
+    /// missing tokens.
+    pub fn load_dir(dir: &Path) -> Result<Self, AppsError> {
+        let mut paths: Vec<PathBuf> = Vec::new();
+        for entry in std::fs::read_dir(dir).map_err(|source| AppsError::Io {
+            path: dir.to_path_buf(),
             source,
-        })?;
-        let file: ConfigFileJson =
-            serde_yaml_ng::from_str(&text).map_err(|source| AppsError::Parse {
-                path: path.to_path_buf(),
+        })? {
+            let path = entry
+                .map_err(|source| AppsError::Io {
+                    path: dir.to_path_buf(),
+                    source,
+                })?
+                .path();
+            if !path.is_file() {
+                continue;
+            }
+            let is_yaml = path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext == "yaml" || ext == "yml");
+            if is_yaml {
+                paths.push(path);
+            }
+        }
+        paths.sort();
+
+        let mut entries = Vec::with_capacity(paths.len());
+        for path in paths {
+            let text = std::fs::read_to_string(&path).map_err(|source| AppsError::Io {
+                path: path.clone(),
                 source,
             })?;
-        Self::from_json(file, path)
+            let entry: AppEntryJson =
+                serde_yaml_ng::from_str(&text).map_err(|source| AppsError::Parse {
+                    path: path.clone(),
+                    source,
+                })?;
+            entries.push(entry);
+        }
+        Self::from_entries(entries, dir)
     }
 
-    fn from_json(file: ConfigFileJson, path: &Path) -> Result<Self, AppsError> {
-        if file.apps.is_empty() {
+    fn from_entries(entries: Vec<AppEntryJson>, dir: &Path) -> Result<Self, AppsError> {
+        if entries.is_empty() {
             return Err(AppsError::Empty {
-                path: path.to_path_buf(),
+                path: dir.to_path_buf(),
             });
         }
         let mut ids: HashSet<String> = HashSet::new();
         let mut tokens: HashSet<String> = HashSet::new();
-        let mut apps = Vec::with_capacity(file.apps.len());
-        for entry in file.apps {
+        let mut apps = Vec::with_capacity(entries.len());
+        for entry in entries {
             let app = entry.id.clone();
             if app.is_empty() {
                 return Err(AppsError::Invalid {
@@ -100,20 +128,20 @@ impl AppsRegistry {
     }
 }
 
-/// What went wrong loading the config file's apps section.
+/// What went wrong loading the apps directory.
 #[derive(Debug, thiserror::Error)]
 pub enum AppsError {
-    #[error("cannot read config file {}: {source}", path.display())]
+    #[error("cannot read apps directory or file {}: {source}", path.display())]
     Io {
         path: PathBuf,
         source: std::io::Error,
     },
-    #[error("config file {} is not valid: {source}", path.display())]
+    #[error("app file {} is not valid: {source}", path.display())]
     Parse {
         path: PathBuf,
         source: serde_yaml_ng::Error,
     },
-    #[error("config file {} must list at least one app", path.display())]
+    #[error("apps directory {} does not contain any app files", path.display())]
     Empty { path: PathBuf },
     #[error("duplicate app id '{0}'")]
     DuplicateId(String),
@@ -126,23 +154,6 @@ pub enum AppsError {
 // ---------------------------------------------------------------------------
 // Wire format
 // ---------------------------------------------------------------------------
-
-/// The single YAML config file. Server-level fields are parsed by
-/// [`crate::config::ServerConfig`]; they are accepted (and ignored) here so
-/// both loaders can share the file.
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct ConfigFileJson {
-    // Accepted so one YAML file can hold both server and app settings; the
-    // server fields are consumed by `ServerConfig`.
-    #[allow(dead_code)]
-    #[serde(default)]
-    bind_addr: Option<String>,
-    #[allow(dead_code)]
-    #[serde(default)]
-    session_ttl_secs: Option<u64>,
-    apps: Vec<AppEntryJson>,
-}
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -393,41 +404,42 @@ mod tests {
     }
 
     fn load_from(entries: Vec<Value>) -> Result<AppsRegistry, AppsError> {
-        let text = json!({ "apps": entries }).to_string();
-        let file: ConfigFileJson = serde_yaml_ng::from_str(&text).expect("test config");
-        AppsRegistry::from_json(file, Path::new("test.yaml"))
+        let dir = tempfile::tempdir().unwrap();
+        for (index, entry) in entries.iter().enumerate() {
+            std::fs::write(
+                dir.path().join(format!("app{index}.yaml")),
+                entry.to_string(), // JSON is valid YAML
+            )
+            .unwrap();
+        }
+        AppsRegistry::load_dir(dir.path())
     }
 
     #[test]
-    fn example_config_apps_validate() {
-        let text = include_str!("../config.example.yaml");
-        let file: ConfigFileJson = serde_yaml_ng::from_str(text).expect("example config");
-        let registry =
-            AppsRegistry::from_json(file, Path::new("config.example.yaml")).expect("valid apps");
+    fn example_app_file_validates() {
+        let text = include_str!("../apps.example.yaml");
+        let entry: AppEntryJson = serde_yaml_ng::from_str(text).expect("example app file");
+        let registry = AppsRegistry::from_entries(vec![entry], Path::new("apps.example.yaml"))
+            .expect("valid app");
         assert_eq!(registry.apps.len(), 1);
         assert_eq!(registry.apps[0].id, "local");
     }
 
     #[test]
-    fn yaml_with_server_fields_and_comments_loads() {
+    fn yaml_file_with_comments_loads() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("config.yaml");
         std::fs::write(
-            &path,
+            dir.path().join("local.yaml"),
             r#"
-# server-level settings are ignored by the apps loader
-bindAddr: 127.0.0.1:8080
-sessionTtlSecs: 900
-apps:
-  - id: local   # unique app id
-    token: secret
-    llm:
-      baseUrl: http://127.0.0.1:9/v1
-      model: m
+id: local       # unique app id
+token: secret
+llm:
+  baseUrl: http://127.0.0.1:9/v1
+  model: m
 "#,
         )
         .unwrap();
-        let registry = AppsRegistry::load(&path).unwrap();
+        let registry = AppsRegistry::load_dir(dir.path()).unwrap();
         assert_eq!(registry.apps.len(), 1);
         assert_eq!(registry.apps[0].id, "local");
     }
@@ -568,15 +580,13 @@ apps:
 
     #[test]
     fn unknown_fields_and_bad_yaml_are_parse_errors() {
-        // deny_unknown_fields surfaces during serde parsing (the path
-        // `load()` takes before validation runs).
+        // deny_unknown_fields surfaces during serde parsing.
         let mut entry = entry_json("a", "x");
         entry["typo"] = json!(1);
-        let text = json!({ "apps": [entry] }).to_string();
-        let parsed: Result<ConfigFileJson, _> = serde_yaml_ng::from_str(&text);
+        let parsed: Result<AppEntryJson, _> = serde_yaml_ng::from_str(&entry.to_string());
         assert!(parsed.is_err(), "unknown field must be rejected");
 
-        let broken: Result<ConfigFileJson, _> = serde_yaml_ng::from_str("apps: [unclosed");
+        let broken: Result<AppEntryJson, _> = serde_yaml_ng::from_str("id: [unclosed");
         assert!(broken.is_err());
     }
 

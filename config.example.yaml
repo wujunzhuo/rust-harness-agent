@@ -1,39 +1,12 @@
-# harness-agent configuration. Copy this file to config.yaml and edit.
+# harness-agent server configuration. Copy to config.yaml and edit.
 # YAML comments are allowed; unknown fields are rejected at startup.
-# config.yaml contains secrets and is gitignored.
-
-# ---- server (read once at startup; restart to change) ---------------------
+# config.yaml is gitignored because it may sit next to secret app files.
 
 # HTTP/WebSocket listen address.
 bindAddr: 127.0.0.1:8080
 
+# Directory containing one YAML file per app (see apps.example.yaml).
+appsDir: apps
+
 # Idle session TTL in seconds. The GC sweeps expired sessions every 60s.
 sessionTtlSecs: 900
-
-# ---- apps (re-read on every authenticate; hot reload) ---------------------
-
-apps:
-  - id: local                     # required, unique; namespaces this app's sessions
-    token: dev-token              # required, unique; client sends it in authenticate _meta.token
-    llm:
-      baseUrl: https://api.deepseek.com/v1   # required; requests go to {baseUrl}/chat/completions
-      model: deepseek-chat                   # required
-      apiKey: sk-...                         # optional Bearer token; empty is allowed
-      timeoutSecs: 120                       # overall streaming deadline (default 120)
-    context:
-      modelWindow: 131072         # model context window in tokens (default 32768; 131072 = 128k)
-      maxOutputTokens: 8192       # tokens reserved for the reply (default 4096)
-      safetyMarginTokens: 1024    # headroom below the window (default 512)
-      maxTurns: 64                # max retained user turns (default 64)
-      compressAtRatio: 0.8        # compress when history reaches this fraction of the budget (default 0.8)
-      summaryTargetRatio: 0.6     # target budget fill after compression (default 0.6)
-      summaryMaxTokens: 1024      # generated summary cap (default 1024)
-      toolPreviewTokens: 1024     # preview injected for an externalized tool result (default 1024)
-      toolExternalizeTokens: 2048 # results above this token count are written to disk (default 2048)
-      tokenizer: cl100k_base      # cl100k_base (default) | o200k_base | p50k_base | r50k_base
-      # tokenBudget: 100000       # optional explicit soft history budget
-      # compressAtTokens: 90000   # optional absolute compression trigger (overrides the ratio)
-    maxToolIterations: 32         # LLM/tool round-trips per user turn (default 32)
-    toolTimeoutSecs: 120          # per-tool deadline (default 120)
-    systemPrompt: |               # optional; defaults to the built-in coding-agent prompt
-      You are a coding agent running on a server.

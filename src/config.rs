@@ -1,8 +1,8 @@
 //! Configuration: process-level settings and per-app runtime settings.
 //!
-//! Architecture: [`ServerConfig`] (bind address, config-file path, session
-//! TTL) is read once at startup from a YAML config file. Each tenant app's
-//! runtime settings ([`AppConfig`]) live in the same file's `apps` section
+//! Architecture: [`ServerConfig`] (bind address, apps directory, session TTL)
+//! is read once at startup from `config.yaml`. Each tenant app's runtime
+//! settings ([`AppConfig`]) live in one YAML file per app under that directory
 //! (see [`crate::apps`]) and are re-read on every `authenticate`.
 
 use std::path::{Path, PathBuf};
@@ -15,8 +15,11 @@ use crate::context::ContextConfig;
 /// Built-in system prompt for apps that do not set one.
 pub const DEFAULT_SYSTEM_PROMPT: &str = "You are a coding agent running on a server. You have a single `bash` tool: run shell commands in a temporary working directory to read, write and edit files, run programs, and accomplish tasks; verify your work as you go. Be concise.";
 
-/// Default path of the single YAML config file (relative to the cwd).
+/// Default path of the server config file (relative to the cwd).
 pub const DEFAULT_CONFIG_PATH: &str = "config.yaml";
+
+/// Default directory holding one YAML file per app.
+pub const DEFAULT_APPS_DIR: &str = "apps";
 
 /// Default upper bound on LLM round-trips inside one user turn.
 pub const DEFAULT_MAX_TOOL_ITERATIONS: usize = 32;
@@ -26,17 +29,16 @@ pub const DEFAULT_MAX_TOOL_ITERATIONS: usize = 32;
 pub struct ServerConfig {
     /// Address the HTTP/WebSocket server binds to.
     pub bind_addr: String,
-    /// Path of the single YAML config file. The app list is re-read from this
-    /// file on every `authenticate`.
-    pub config_file: PathBuf,
+    /// Directory holding one YAML file per app. Re-read on every `authenticate`.
+    pub apps_dir: PathBuf,
     /// How long a session survives after its last activity before the GC
     /// drops it.
     pub session_ttl: Duration,
 }
 
 impl ServerConfig {
-    /// Load from `path`. A missing file yields server defaults (the required
-    /// app list is validated separately at startup); a malformed file is a
+    /// Load from `path`. A missing file yields server defaults (the app
+    /// directory is validated separately at startup); a malformed file is a
     /// hard error (fail fast).
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
         let file = match std::fs::read_to_string(path) {
@@ -56,7 +58,7 @@ impl ServerConfig {
         };
         Ok(Self {
             bind_addr: file.bind_addr,
-            config_file: path.to_path_buf(),
+            apps_dir: file.apps_dir,
             session_ttl: Duration::from_secs(file.session_ttl_secs),
         })
     }
@@ -68,27 +70,28 @@ impl ServerConfig {
 struct ServerConfigFile {
     #[serde(default = "default_bind_addr")]
     bind_addr: String,
+    #[serde(default = "default_apps_dir")]
+    apps_dir: PathBuf,
     #[serde(default = "default_session_ttl_secs")]
     session_ttl_secs: u64,
-    /// Validated by [`crate::apps::AppsRegistry`]; accepted here so one YAML
-    /// file carries both server and app settings.
-    #[allow(dead_code)]
-    #[serde(default)]
-    apps: Vec<serde_yaml_ng::Value>,
 }
 
 impl Default for ServerConfigFile {
     fn default() -> Self {
         Self {
             bind_addr: default_bind_addr(),
+            apps_dir: default_apps_dir(),
             session_ttl_secs: default_session_ttl_secs(),
-            apps: Vec::new(),
         }
     }
 }
 
 fn default_bind_addr() -> String {
     "127.0.0.1:8080".to_string()
+}
+
+fn default_apps_dir() -> PathBuf {
+    PathBuf::from(DEFAULT_APPS_DIR)
 }
 
 fn default_session_ttl_secs() -> u64 {
@@ -110,7 +113,7 @@ pub enum ConfigError {
     },
 }
 
-/// Per-app runtime configuration, from one entry of the config file's apps section.
+/// Per-app runtime configuration, from one app YAML file.
 #[derive(Debug, Clone)]
 pub struct AppConfig {
     /// Base URL of an OpenAI-compatible API (without the `/chat/completions`
@@ -154,7 +157,7 @@ mod tests {
         let file = ServerConfigFile::default();
         assert_eq!(file.bind_addr, "127.0.0.1:8080");
         assert_eq!(file.session_ttl_secs, 900);
-        assert!(file.apps.is_empty());
+        assert_eq!(file.apps_dir, PathBuf::from("apps"));
     }
 
     #[test]
@@ -163,11 +166,11 @@ mod tests {
             .expect("missing config file should yield defaults");
         assert_eq!(cfg.bind_addr, "127.0.0.1:8080");
         assert!(cfg.session_ttl.as_secs() > 0);
-        assert_eq!(cfg.config_file, PathBuf::from("/nonexistent/config.yaml"));
+        assert_eq!(cfg.apps_dir, PathBuf::from("apps"));
     }
 
     #[test]
-    fn yaml_config_loads_server_fields_and_accepts_apps() {
+    fn yaml_config_loads_server_fields() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.yaml");
         std::fs::write(
@@ -175,20 +178,15 @@ mod tests {
             r#"
 # server
 bindAddr: 0.0.0.0:9000
+appsDir: tenants
 sessionTtlSecs: 60
-apps:
-  - id: local
-    token: secret
-    llm:
-      baseUrl: http://127.0.0.1:9/v1
-      model: m
 "#,
         )
         .unwrap();
         let cfg = ServerConfig::load(&path).unwrap();
         assert_eq!(cfg.bind_addr, "0.0.0.0:9000");
         assert_eq!(cfg.session_ttl, Duration::from_secs(60));
-        assert_eq!(cfg.config_file, path);
+        assert_eq!(cfg.apps_dir, PathBuf::from("tenants"));
     }
 
     #[test]
@@ -197,14 +195,14 @@ apps:
         let file: ServerConfigFile = serde_yaml_ng::from_str(text).expect("example config");
         assert_eq!(file.bind_addr, "127.0.0.1:8080");
         assert_eq!(file.session_ttl_secs, 900);
-        assert_eq!(file.apps.len(), 1);
+        assert_eq!(file.apps_dir, PathBuf::from("apps"));
     }
 
     #[test]
     fn malformed_yaml_is_a_parse_error() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.yaml");
-        std::fs::write(&path, "apps: [unclosed").unwrap();
+        std::fs::write(&path, "bindAddr: [unclosed").unwrap();
         assert!(matches!(
             ServerConfig::load(&path),
             Err(ConfigError::Parse { .. })

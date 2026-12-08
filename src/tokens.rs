@@ -36,7 +36,7 @@ pub enum TokenizerKind {
 }
 
 impl TokenizerKind {
-    /// Wire name used in the apps file.
+    /// Wire name used in the config file.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Cl100kBase => "cl100k_base",

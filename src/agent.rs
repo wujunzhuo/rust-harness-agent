@@ -3,7 +3,7 @@
 //! Architecture: one agent component per connection, all sharing a
 //! [`ServerCtx`]. A connection starts unbound; `initialize` is reachable
 //! without auth (it advertises the `app-token` method), and `authenticate`
-//! resolves the connection's app from the apps file and fills a per-connection
+//! resolves the connection's app from the config file and fills a per-connection
 //! `Mutex<Option<BoundApp>>` slot. Every session method reads that slot and
 //! answers `auth_required` when it is empty. Sessions live in the process-level
 //! [`SessionRegistry`] (keyed by app), not in the binding, so they survive
@@ -45,9 +45,10 @@ pub const AUTH_METHOD_ID: &str = "app-token";
 /// Process-level state shared by every connection's agent component.
 #[derive(Clone)]
 pub struct ServerCtx {
-    /// Path of the apps JSON file. Re-read on every `authenticate`, so
-    /// operator edits apply to the next connection without a restart.
-    pub apps_file: PathBuf,
+    /// Path of the single YAML config file. Its `apps` section is re-read on
+    /// every `authenticate`, so operator edits apply to the next connection
+    /// without a restart.
+    pub config_file: PathBuf,
     /// Process-level session registry (app-scoped keys, TTL expiry).
     pub sessions: SessionRegistry,
     /// How long an idle session survives before the GC drops it.
@@ -55,7 +56,7 @@ pub struct ServerCtx {
 }
 
 /// Per-app runtime state, built when a connection authenticates (from the
-/// apps file contents at that moment).
+/// config file contents at that moment).
 #[derive(Clone)]
 pub struct AppState {
     /// LLM provider client for this app.
@@ -114,7 +115,7 @@ impl Drop for TurnGuard {
 /// [`agent_client_protocol_http::AcpHttpServer`] calls this once per
 /// connection. The component starts unbound: `initialize` works immediately,
 /// everything else requires a successful `authenticate`, which resolves the
-/// connection's app from the apps file and fills the connection's binding
+/// connection's app from the config file and fills the connection's binding
 /// slot. Each connection gets its **own** [`ToolRegistry`] (per-app isolation
 /// — registries are never shared).
 pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
@@ -198,13 +199,13 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
                     return Ok(());
                 }
 
-                // Re-read the apps file now: hot reload — edits apply to the
+                // Re-read the config now: hot reload — app edits apply to the
                 // next connection without a restart. (Small file, blocking
                 // read is fine; validated at startup so breakage is loud.)
-                let registry = match AppsRegistry::load(&auth_server.apps_file) {
+                let registry = match AppsRegistry::load(&auth_server.config_file) {
                     Ok(registry) => registry,
                     Err(err) => {
-                        tracing::error!(err = %err, "apps file load failed during authenticate");
+                        tracing::error!(err = %err, "config load failed during authenticate");
                         let _ = responder
                             .respond_with_error(AgentError::AppsFile(err.to_string()).into());
                         return Ok(());

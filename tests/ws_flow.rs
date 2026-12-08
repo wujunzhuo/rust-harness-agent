@@ -219,7 +219,7 @@ struct TestEnv {
 /// The test app's shared secret (see [`app_spec`]).
 const TEST_TOKEN: &str = "test-token";
 
-/// One apps-file entry pointing at a mock LLM.
+/// One config entry pointing at a mock LLM.
 fn app_spec(id: &str, token: &str, base_url: &str) -> Value {
     json!({
         "id": id,
@@ -228,10 +228,11 @@ fn app_spec(id: &str, token: &str, base_url: &str) -> Value {
     })
 }
 
-/// Write an apps file to a temp path and return its location.
+/// Write a config file to a temp path and return its location. JSON is valid
+/// YAML, so the test fixtures can stay compact.
 fn write_apps_file(apps: Vec<Value>) -> PathBuf {
     let path = std::env::temp_dir().join(format!("harness-agent-apps-{}.json", uuid_like_id()));
-    std::fs::write(&path, json!({ "apps": apps }).to_string()).expect("write apps file");
+    std::fs::write(&path, json!({ "apps": apps }).to_string()).expect("write config file");
     path
 }
 
@@ -259,10 +260,10 @@ async fn start_mock_llm(script: Vec<Scripted>) -> (String, MockLlm) {
 }
 
 /// Start the ACP server (single shared [`ServerCtx`], like main.rs) against
-/// the apps file at `apps_file`.
-async fn start_acp_server(apps_file: PathBuf) -> String {
+/// the config file at `config_file`.
+async fn start_acp_server(config_file: PathBuf) -> String {
     let server = ServerCtx {
-        apps_file,
+        config_file,
         sessions: SessionRegistry::new(),
         session_ttl: Duration::from_secs(900),
     };

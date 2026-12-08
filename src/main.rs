@@ -4,7 +4,7 @@
 //! at `/acp` (WebSocket + HTTP/SSE) plus `/health`. Every connection
 //! authenticates against one tenant app; server-level settings come from a
 //! JSON config file (see [`harness_agent::config`]) and per-app settings from
-//! the apps file (see [`harness_agent::apps`]). A background task garbage
+//! the config file (see [`harness_agent::apps`]). A background task garbage
 //! collects idle sessions past the configured TTL.
 
 use std::error::Error;
@@ -33,19 +33,20 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .init();
 
     let config = ServerConfig::load(Path::new(DEFAULT_CONFIG_PATH))?;
-    // Fail fast: an unreadable or invalid apps file means no client could
-    // ever authenticate, so refuse to start instead of failing per connection.
-    let registry = AppsRegistry::load(&config.apps_file)?;
+    // Fail fast: an unreadable or invalid config means no client could ever
+    // authenticate, so refuse to start instead of failing per connection.
+    let registry = AppsRegistry::load(&config.config_file)?;
     let app_ids: Vec<&str> = registry.apps.iter().map(|app| app.id.as_str()).collect();
     tracing::info!(
         bind_addr = %config.bind_addr,
+        config_file = %config.config_file.display(),
         apps = ?app_ids,
         session_ttl_secs = config.session_ttl.as_secs(),
         "harness-agent starting"
     );
 
     let server = ServerCtx {
-        apps_file: config.apps_file.clone(),
+        config_file: config.config_file.clone(),
         sessions: SessionRegistry::new(),
         session_ttl: config.session_ttl,
     };

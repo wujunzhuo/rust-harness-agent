@@ -100,7 +100,8 @@ impl SessionRegistry {
     /// Each session owns a temporary working directory (the cwd for its tool
     /// subprocesses); it is removed when the session is dropped or evicted.
     pub async fn create(&self, app_id: &str) -> Result<String, SessionError> {
-        let id = Uuid::new_v4().to_string();
+        // UUID v7 is time-ordered and `.simple()` omits the hyphens.
+        let id = Uuid::now_v7().simple().to_string();
         // Created before taking the lock: a filesystem op should not block
         // the rest of the registry.
         let workdir = tempfile::Builder::new()
@@ -298,6 +299,16 @@ mod tests {
         let b = registry.create(APP).await.unwrap();
         assert_ne!(a, b);
         assert!(registry.history(APP, &a).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn session_ids_are_uuid_v7_without_hyphens() {
+        let registry = SessionRegistry::new();
+        let id = registry.create(APP).await.unwrap();
+        assert_eq!(id.len(), 32, "simple UUID format: {id}");
+        assert!(!id.contains('-'), "{id}");
+        let parsed = uuid::Uuid::try_parse(&id).expect("valid UUID");
+        assert_eq!(parsed.get_version_num(), 7, "{id}");
     }
 
     #[tokio::test]

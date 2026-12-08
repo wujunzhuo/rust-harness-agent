@@ -86,7 +86,7 @@ enum StreamEnd {
 /// entry, so the next prompt continues cleanly.
 ///
 /// All per-app state (LLM client, config, tool registry) travels in `bound`,
-/// resolved from the apps file when the connection authenticated; sessions
+/// resolved from the config file when the connection authenticated; sessions
 /// are addressed by `(bound.app_id, session_id)`. The per-turn [`AppContext`]
 /// (session temp dir + tool registry) is built here from the session.
 pub async fn run_turn(
@@ -151,7 +151,7 @@ pub async fn run_turn(
         let mut tool_calls: BTreeMap<usize, PartialToolCall> = BTreeMap::new();
         // All chunks of one assistant message share this id; a new LLM call
         // (e.g. after tool results) starts a new message.
-        let message_id = MessageId::from(Uuid::new_v4().simple().to_string());
+        let message_id = MessageId::from(Uuid::now_v7().simple().to_string());
 
         let stream_end = loop {
             tokio::select! {
@@ -211,7 +211,7 @@ pub async fn run_turn(
             .into_values()
             .map(|call| ToolCallRequest {
                 id: if call.id.is_empty() {
-                    format!("call_{}", Uuid::new_v4().simple())
+                    format!("call_{}", Uuid::now_v7().simple())
                 } else {
                     call.id
                 },

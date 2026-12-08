@@ -1,4 +1,5 @@
-//! The tenant apps registry, loaded from a JSON file.
+//! The tenant apps registry, loaded from the `apps` section of the single
+//! YAML config file.
 //!
 //! Architecture: one entry per tenant app (id, shared secret, LLM
 //! endpoint/credentials, context limits, iteration budget, system prompt).
@@ -6,7 +7,7 @@
 //! so operator edits apply to the next connection without a restart. Loading
 //! validates everything up front (unknown fields, duplicate ids/tokens,
 //! empty tokens) and fails loudly. Secrets are inline in the file
-//! (prototype stage); see the README for the wire format.
+//! (prototype stage); see `config.example.yaml` for the wire format.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -33,31 +34,31 @@ pub struct LoadedApp {
     pub config: AppConfig,
 }
 
-/// The loaded apps file: every app the server will accept.
+/// The loaded apps registry: every app the server will accept.
 #[derive(Debug, Clone)]
 pub struct AppsRegistry {
     pub apps: Vec<LoadedApp>,
 }
 
 impl AppsRegistry {
-    /// Read, parse and validate the apps file at `path`.
+    /// Read, parse and validate the `apps` section of the YAML config file.
     ///
-    /// Fails loudly on: unreadable file, malformed JSON, unknown fields, an
+    /// Fails loudly on: unreadable file, malformed YAML, unknown fields, an
     /// empty app list, duplicate ids or tokens, and empty or missing tokens.
     pub fn load(path: &Path) -> Result<Self, AppsError> {
         let text = std::fs::read_to_string(path).map_err(|source| AppsError::Io {
             path: path.to_path_buf(),
             source,
         })?;
-        let file: AppsFileJson =
-            serde_json::from_str(&text).map_err(|source| AppsError::Parse {
+        let file: ConfigFileJson =
+            serde_yaml_ng::from_str(&text).map_err(|source| AppsError::Parse {
                 path: path.to_path_buf(),
                 source,
             })?;
         Self::from_json(file, path)
     }
 
-    fn from_json(file: AppsFileJson, path: &Path) -> Result<Self, AppsError> {
+    fn from_json(file: ConfigFileJson, path: &Path) -> Result<Self, AppsError> {
         if file.apps.is_empty() {
             return Err(AppsError::Empty {
                 path: path.to_path_buf(),
@@ -99,20 +100,20 @@ impl AppsRegistry {
     }
 }
 
-/// What went wrong loading the apps file.
+/// What went wrong loading the config file's apps section.
 #[derive(Debug, thiserror::Error)]
 pub enum AppsError {
-    #[error("cannot read apps file {}: {source}", path.display())]
+    #[error("cannot read config file {}: {source}", path.display())]
     Io {
         path: PathBuf,
         source: std::io::Error,
     },
-    #[error("apps file {} is not valid: {source}", path.display())]
+    #[error("config file {} is not valid: {source}", path.display())]
     Parse {
         path: PathBuf,
-        source: serde_json::Error,
+        source: serde_yaml_ng::Error,
     },
-    #[error("apps file {} must list at least one app", path.display())]
+    #[error("config file {} must list at least one app", path.display())]
     Empty { path: PathBuf },
     #[error("duplicate app id '{0}'")]
     DuplicateId(String),
@@ -126,9 +127,20 @@ pub enum AppsError {
 // Wire format
 // ---------------------------------------------------------------------------
 
+/// The single YAML config file. Server-level fields are parsed by
+/// [`crate::config::ServerConfig`]; they are accepted (and ignored) here so
+/// both loaders can share the file.
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct AppsFileJson {
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct ConfigFileJson {
+    // Accepted so one YAML file can hold both server and app settings; the
+    // server fields are consumed by `ServerConfig`.
+    #[allow(dead_code)]
+    #[serde(default)]
+    bind_addr: Option<String>,
+    #[allow(dead_code)]
+    #[serde(default)]
+    session_ttl_secs: Option<u64>,
     apps: Vec<AppEntryJson>,
 }
 
@@ -382,8 +394,42 @@ mod tests {
 
     fn load_from(entries: Vec<Value>) -> Result<AppsRegistry, AppsError> {
         let text = json!({ "apps": entries }).to_string();
-        let file: AppsFileJson = serde_json::from_str(&text).expect("test JSON");
-        AppsRegistry::from_json(file, Path::new("test.json"))
+        let file: ConfigFileJson = serde_yaml_ng::from_str(&text).expect("test config");
+        AppsRegistry::from_json(file, Path::new("test.yaml"))
+    }
+
+    #[test]
+    fn example_config_apps_validate() {
+        let text = include_str!("../config.example.yaml");
+        let file: ConfigFileJson = serde_yaml_ng::from_str(text).expect("example config");
+        let registry =
+            AppsRegistry::from_json(file, Path::new("config.example.yaml")).expect("valid apps");
+        assert_eq!(registry.apps.len(), 1);
+        assert_eq!(registry.apps[0].id, "local");
+    }
+
+    #[test]
+    fn yaml_with_server_fields_and_comments_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        std::fs::write(
+            &path,
+            r#"
+# server-level settings are ignored by the apps loader
+bindAddr: 127.0.0.1:8080
+sessionTtlSecs: 900
+apps:
+  - id: local   # unique app id
+    token: secret
+    llm:
+      baseUrl: http://127.0.0.1:9/v1
+      model: m
+"#,
+        )
+        .unwrap();
+        let registry = AppsRegistry::load(&path).unwrap();
+        assert_eq!(registry.apps.len(), 1);
+        assert_eq!(registry.apps[0].id, "local");
     }
 
     #[test]
@@ -521,16 +567,16 @@ mod tests {
     }
 
     #[test]
-    fn unknown_fields_and_bad_json_are_parse_errors() {
+    fn unknown_fields_and_bad_yaml_are_parse_errors() {
         // deny_unknown_fields surfaces during serde parsing (the path
         // `load()` takes before validation runs).
         let mut entry = entry_json("a", "x");
         entry["typo"] = json!(1);
         let text = json!({ "apps": [entry] }).to_string();
-        let parsed: Result<AppsFileJson, _> = serde_json::from_str(&text);
+        let parsed: Result<ConfigFileJson, _> = serde_yaml_ng::from_str(&text);
         assert!(parsed.is_err(), "unknown field must be rejected");
 
-        let broken: Result<AppsFileJson, _> = serde_json::from_str("{not json");
+        let broken: Result<ConfigFileJson, _> = serde_yaml_ng::from_str("apps: [unclosed");
         assert!(broken.is_err());
     }
 

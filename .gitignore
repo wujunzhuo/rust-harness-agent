@@ -13,5 +13,8 @@
 *.pdb
 
 # Runtime configuration (inline tokens / API keys — never commit real values)
+/config.yaml
+/config.yml
+# Legacy config files (no longer read)
 /config.json
 /apps.json

@@ -19,7 +19,7 @@ const MAX_REF_LEN: usize = 64;
 
 /// A newly generated, unguessable reference id.
 pub fn new_ref() -> String {
-    uuid::Uuid::new_v4().simple().to_string()
+    uuid::Uuid::now_v7().simple().to_string()
 }
 
 /// Reference ids are opaque but restricted to a conservative charset so they

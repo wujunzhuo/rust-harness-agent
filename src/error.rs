@@ -43,8 +43,8 @@ pub enum AgentError {
     /// `authenticate` attempt failed). `detail` is the stable `data.reason`.
     #[error("authentication required ({detail})")]
     Unauthenticated { detail: &'static str },
-    /// The apps file could not be loaded or failed validation.
-    #[error("apps file error: {0}")]
+    /// The config file's apps section could not be loaded or failed validation.
+    #[error("config file error: {0}")]
     AppsFile(String),
     /// A session's temporary working directory could not be created.
     #[error("session workdir error: {0}")]

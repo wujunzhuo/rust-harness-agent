@@ -217,7 +217,7 @@ mod tests {
         fn new(tag: &str) -> Self {
             let dir = std::env::temp_dir().join(format!(
                 "harness-agent-test-{tag}-{}",
-                uuid::Uuid::new_v4().simple()
+                uuid::Uuid::now_v7().simple()
             ));
             std::fs::create_dir_all(&dir).expect("create temp dir");
             Self(dir)

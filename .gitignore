@@ -11,3 +11,7 @@
 
 # MSVC Windows builds of rustc generate these, which store debugging information
 *.pdb
+
+# Runtime configuration (inline tokens / API keys — never commit real values)
+/config.json
+/apps.json

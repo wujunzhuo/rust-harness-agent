@@ -42,9 +42,10 @@ impl AppsRegistry {
     /// Read every `*.yaml` / `*.yml` file in `dir` as one app and validate
     /// them together.
     ///
-    /// Fails loudly on: unreadable directory or file, malformed YAML, unknown
-    /// fields, an empty directory, duplicate ids or tokens, and empty or
-    /// missing tokens.
+    /// Example/template files (hidden, `_`-prefixed, or `*.example.yaml`) are
+    /// skipped. Fails loudly on: unreadable directory or file, malformed YAML,
+    /// unknown fields, an empty directory, duplicate ids or tokens, and empty
+    /// or missing tokens.
     pub fn load_dir(dir: &Path) -> Result<Self, AppsError> {
         let mut paths: Vec<PathBuf> = Vec::new();
         for entry in std::fs::read_dir(dir).map_err(|source| AppsError::Io {
@@ -58,6 +59,20 @@ impl AppsRegistry {
                 })?
                 .path();
             if !path.is_file() {
+                continue;
+            }
+            // Example/template files live alongside real apps but are not
+            // apps themselves.
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("");
+            if name.starts_with('.')
+                || name.starts_with('_')
+                || name.contains(".example.")
+                || name == "example.yaml"
+                || name == "example.yml"
+            {
                 continue;
             }
             let is_yaml = path
@@ -417,9 +432,9 @@ mod tests {
 
     #[test]
     fn example_app_file_validates() {
-        let text = include_str!("../apps.example.yaml");
+        let text = include_str!("../apps/apps.example.yaml");
         let entry: AppEntryJson = serde_yaml_ng::from_str(text).expect("example app file");
-        let registry = AppsRegistry::from_entries(vec![entry], Path::new("apps.example.yaml"))
+        let registry = AppsRegistry::from_entries(vec![entry], Path::new("apps/apps.example.yaml"))
             .expect("valid app");
         assert_eq!(registry.apps.len(), 1);
         assert_eq!(registry.apps[0].id, "local");
@@ -442,6 +457,22 @@ llm:
         let registry = AppsRegistry::load_dir(dir.path()).unwrap();
         assert_eq!(registry.apps.len(), 1);
         assert_eq!(registry.apps[0].id, "local");
+    }
+
+    #[test]
+    fn example_files_are_not_loaded_as_apps() {
+        let dir = tempfile::tempdir().unwrap();
+        let example = include_str!("../apps/apps.example.yaml");
+        for name in [
+            "apps.example.yaml",
+            "example.yaml",
+            "_template.yaml",
+            ".hidden.yaml",
+        ] {
+            std::fs::write(dir.path().join(name), example).unwrap();
+        }
+        let err = AppsRegistry::load_dir(dir.path()).unwrap_err();
+        assert!(matches!(err, AppsError::Empty { .. }), "{err}");
     }
 
     #[test]

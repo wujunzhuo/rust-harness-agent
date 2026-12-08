@@ -1,11 +1,14 @@
 //! End-to-end tests: a real ACP client (WebSocket) drives the agent, which
 //! talks to a mock OpenAI-compatible LLM server.
 //!
-//! Covers: initialize capabilities, session/new, streaming
-//! `agent_message_chunk` updates, multi-turn history, `session/cancel`
-//! interruption, rate-limit error mapping, and the tool-call loop.
+//! Covers: initialize capabilities, the `authenticate` gate, session/new,
+//! streaming `agent_message_chunk` updates, multi-turn history,
+//! `session/cancel` interruption, rate-limit error mapping, the tool-call
+//! loop, and multi-tenancy (per-app isolation, session reuse across
+//! reconnects).
 
 use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -20,16 +23,17 @@ use tokio::net::TcpListener;
 
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::{
-    CancelNotification, ContentBlock, InitializeRequest, NewSessionRequest, PromptRequest,
-    SessionNotification, SessionUpdate, StopReason, TextContent, ToolCall, ToolCallContent,
-    ToolCallId, ToolCallStatus, ToolCallUpdate, ToolKind,
+    AuthenticateRequest, AuthMethod, AuthMethodId, CancelNotification, ContentBlock,
+    InitializeRequest, NewSessionRequest, PromptRequest, SessionId, SessionNotification,
+    SessionUpdate, StopReason, TextContent, ToolCall, ToolCallContent, ToolCallId, ToolCallStatus,
+    ToolCallUpdate, ToolKind,
 };
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::{Agent, Client, on_receive_notification};
 use agent_client_protocol_http::{AcpHttpServer, HttpClient};
 
-use harness_agent::agent::{AgentState, build_agent};
-use harness_agent::config::Config;
+use harness_agent::agent::{ServerCtx, build_agent};
+use harness_agent::session::SessionRegistry;
 
 // ---------------------------------------------------------------------------
 // Mock OpenAI-compatible LLM server
@@ -218,9 +222,30 @@ struct TestEnv {
     mock: MockLlm,
 }
 
-async fn start_test_env(script: Vec<Scripted>, workdir: std::path::PathBuf) -> TestEnv {
+/// The test app's shared secret (see [`app_spec`]).
+const TEST_TOKEN: &str = "test-token";
+
+/// One apps-file entry pointing at a mock LLM.
+fn app_spec(id: &str, token: &str, workdir: &Path, base_url: &str) -> Value {
+    json!({
+        "id": id,
+        "token": token,
+        "workdir": workdir,
+        "llm": { "baseUrl": base_url, "model": "mock-model", "apiKey": "test-key" },
+    })
+}
+
+/// Write an apps file to a temp path and return its location.
+fn write_apps_file(apps: Vec<Value>) -> PathBuf {
+    let path = std::env::temp_dir().join(format!("harness-agent-apps-{}.json", uuid_like_id()));
+    std::fs::write(&path, json!({ "apps": apps }).to_string()).expect("write apps file");
+    path
+}
+
+async fn start_test_env(script: Vec<Scripted>, workdir: PathBuf) -> TestEnv {
     let (llm_base_url, mock) = start_mock_llm(script).await;
-    let ws_url = start_acp_server(llm_base_url, workdir).await;
+    let apps_file = write_apps_file(vec![app_spec("test", TEST_TOKEN, &workdir, &llm_base_url)]);
+    let ws_url = start_acp_server(apps_file).await;
     TestEnv { ws_url, mock }
 }
 
@@ -240,20 +265,16 @@ async fn start_mock_llm(script: Vec<Scripted>) -> (String, MockLlm) {
     (format!("http://{addr}/v1"), mock)
 }
 
-async fn start_acp_server(llm_base_url: String, workdir: std::path::PathBuf) -> String {
-    let config = Config {
-        bind_addr: "127.0.0.1:0".into(),
-        workdir,
-        llm_base_url,
-        llm_api_key: "test-key".into(),
-        llm_model: "mock-model".into(),
-        llm_timeout: Duration::from_secs(30),
-        tool_timeout: Duration::from_secs(30),
-        context: Default::default(),
-        system_prompt: "You are a test assistant.".into(),
+/// Start the ACP server (single shared [`ServerCtx`], like main.rs) against
+/// the apps file at `apps_file`.
+async fn start_acp_server(apps_file: PathBuf) -> String {
+    let server = ServerCtx {
+        apps_file,
+        sessions: SessionRegistry::new(),
+        session_ttl: Duration::from_secs(900),
     };
-    let state = AgentState::new(config);
-    let app = AcpHttpServer::new(move || build_agent(state.clone())).into_router();
+    // Same wiring as main.rs: one agent component per connection.
+    let app = AcpHttpServer::new(move || build_agent(server.clone())).into_router();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -347,23 +368,34 @@ fn tool_call_updates(updates: &Updates, tool_call_id: &str) -> Vec<ToolCallUpdat
         .collect()
 }
 
-async fn initialize_and_new_session(
-    cx: &ConnectionTo<Agent>,
-) -> (
-    Value,
-    agent_client_protocol::v1::schema::SessionId,
-) {
-    let init = cx
-        .send_request(InitializeRequest::new(ProtocolVersion::V1))
+/// An `authenticate` request carrying `token` in `_meta.token`.
+fn authenticate_request(token: &str) -> AuthenticateRequest {
+    let mut meta = serde_json::Map::new();
+    meta.insert("token".to_string(), json!(token));
+    AuthenticateRequest::new(AuthMethodId::new("app-token")).meta(meta)
+}
+
+/// `initialize` + `authenticate`: binds the connection to the test app.
+async fn initialize_and_authenticate(cx: &ConnectionTo<Agent>, token: &str) {
+    cx.send_request(InitializeRequest::new(ProtocolVersion::V1))
         .block_task()
         .await
         .unwrap();
+    cx.send_request(authenticate_request(token))
+        .block_task()
+        .await
+        .unwrap();
+}
+
+/// `initialize` + `authenticate` + `session/new`; returns the new session id.
+async fn authenticate_and_new_session(cx: &ConnectionTo<Agent>, token: &str) -> SessionId {
+    initialize_and_authenticate(cx, token).await;
     let new = cx
         .send_request(NewSessionRequest::new(std::env::temp_dir()))
         .block_task()
         .await
         .unwrap();
-    (serde_json::to_value(&init).unwrap(), new.session_id)
+    new.session_id
 }
 
 // ---------------------------------------------------------------------------
@@ -384,15 +416,38 @@ async fn initialize_advertises_minimal_capabilities() {
             // Protocol version 1.
             assert_eq!(init.protocol_version, ProtocolVersion::V1);
 
-            // loadSession: false, promptCapabilities all false, authMethods: [].
+            // loadSession: false, promptCapabilities all false.
             let caps = &init.agent_capabilities;
             assert!(!caps.load_session, "loadSession must be false");
             assert!(!caps.prompt_capabilities.image);
             assert!(!caps.prompt_capabilities.audio);
             assert!(!caps.prompt_capabilities.embedded_context);
-            assert!(init.auth_methods.is_empty());
 
-            // session/new returns a fresh session id.
+            // Exactly one auth method: the app-token agent method.
+            assert_eq!(init.auth_methods.len(), 1);
+            match &init.auth_methods[0] {
+                AuthMethod::Agent(method) => {
+                    assert_eq!(&*method.id.0, "app-token");
+                    assert_eq!(method.name, "App token");
+                }
+                other => panic!("unexpected auth method: {other:?}"),
+            }
+
+            // session/new is gated until `authenticate`.
+            let error = cx
+                .send_request(NewSessionRequest::new(std::env::temp_dir()))
+                .block_task()
+                .await
+                .unwrap_err();
+            assert_eq!(error.code.value(), -32000);
+            let data = error.data.as_ref().expect("error carries data");
+            assert_eq!(data["reason"], json!("unauthenticated"));
+
+            // After authenticating, session/new returns fresh session ids.
+            cx.send_request(authenticate_request(TEST_TOKEN))
+                .block_task()
+                .await
+                .unwrap();
             let first = cx
                 .send_request(NewSessionRequest::new(std::env::temp_dir()))
                 .block_task()
@@ -428,7 +483,7 @@ async fn prompt_streams_chunks_and_keeps_multi_turn_history() {
 
     connect_collecting(&env.ws_url, |cx, updates| {
         Box::pin(async move {
-            let (_init, session_id) = initialize_and_new_session(&cx).await;
+            let session_id = authenticate_and_new_session(&cx, TEST_TOKEN).await;
 
             // --- Turn 1: streaming + end_turn ---
             updates.lock().unwrap().clear();
@@ -487,7 +542,7 @@ async fn cancel_interrupts_stream_and_reports_cancelled() {
 
     connect_collecting(&env.ws_url, |cx, _updates| {
         Box::pin(async move {
-            let (_init, session_id) = initialize_and_new_session(&cx).await;
+            let session_id = authenticate_and_new_session(&cx, TEST_TOKEN).await;
 
             // Kick the prompt off in a spawned task so this future can send
             // the cancel notification while the turn streams.
@@ -539,7 +594,7 @@ async fn rate_limit_maps_to_identifiable_jsonrpc_error() {
 
     connect_collecting(&env.ws_url, |cx, _updates| {
         Box::pin(async move {
-            let (_init, session_id) = initialize_and_new_session(&cx).await;
+            let session_id = authenticate_and_new_session(&cx, TEST_TOKEN).await;
             let error = cx
                 .send_request(PromptRequest::new(
                     session_id.clone(),
@@ -549,7 +604,7 @@ async fn rate_limit_maps_to_identifiable_jsonrpc_error() {
                 .await
                 .unwrap_err();
 
-            assert_eq!(error.code.value(), harness_agent::error::CODE_RATE_LIMITED);
+            assert_eq!(error.code.value(), -32603);
             let data = error.data.as_ref().expect("error carries data");
             assert_eq!(data["reason"], json!("rate_limited"));
             assert_eq!(data["retryAfterMs"], json!(2000));
@@ -593,7 +648,7 @@ async fn tool_calls_are_executed_and_fed_back() {
 
     connect_collecting(&env.ws_url, |cx, updates| {
         Box::pin(async move {
-            let (_init, session_id) = initialize_and_new_session(&cx).await;
+            let session_id = authenticate_and_new_session(&cx, TEST_TOKEN).await;
             let response = cx
                 .send_request(PromptRequest::new(
                     session_id.clone(),
@@ -725,7 +780,7 @@ async fn parallel_tool_calls_are_fanned_out_and_reported() {
 
     connect_collecting(&env.ws_url, |cx, updates| {
         Box::pin(async move {
-            let (_init, session_id) = initialize_and_new_session(&cx).await;
+            let session_id = authenticate_and_new_session(&cx, TEST_TOKEN).await;
             let response = cx
                 .send_request(PromptRequest::new(
                     session_id.clone(),
@@ -778,6 +833,274 @@ async fn parallel_tool_calls_are_fanned_out_and_reported() {
     assert_eq!(ids, vec!["call_1", "call_2"]);
 
     let _ = std::fs::remove_dir_all(&workdir);
+}
+
+// ---------------------------------------------------------------------------
+// Multi-tenancy: the authenticate gate
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unauthenticated_session_methods_are_rejected() {
+    let env = start_test_env(vec![], std::env::temp_dir()).await;
+    connect_collecting(&env.ws_url, |cx, _updates| {
+        Box::pin(async move {
+            cx.send_request(InitializeRequest::new(ProtocolVersion::V1))
+                .block_task()
+                .await
+                .unwrap();
+
+            // prompt before authenticate: gated.
+            let error = cx
+                .send_request(PromptRequest::new(
+                    SessionId::from("s1".to_string()),
+                    vec![text_block("hi")],
+                ))
+                .block_task()
+                .await
+                .unwrap_err();
+            assert_eq!(error.code.value(), -32000);
+            let data = error.data.as_ref().expect("error carries data");
+            assert_eq!(data["reason"], json!("unauthenticated"));
+
+            // session/cancel before authenticate is a no-op (no turn to
+            // cancel): it must not error the connection.
+            cx.send_notification(CancelNotification::new(SessionId::from("s1".to_string())))
+                .unwrap();
+
+            // The connection still works after authenticating.
+            let session_id = authenticate_and_new_session(&cx, TEST_TOKEN).await;
+            assert!(!session_id.to_string().is_empty());
+
+            Ok(())
+        })
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn authenticate_rejects_bad_tokens() {
+    let env = start_test_env(vec![], std::env::temp_dir()).await;
+    connect_collecting(&env.ws_url, |cx, _updates| {
+        Box::pin(async move {
+            cx.send_request(InitializeRequest::new(ProtocolVersion::V1))
+                .block_task()
+                .await
+                .unwrap();
+
+            // Wrong token.
+            let error = cx
+                .send_request(authenticate_request("wrong-token"))
+                .block_task()
+                .await
+                .unwrap_err();
+            assert_eq!(error.code.value(), -32000);
+            let data = error.data.as_ref().expect("error carries data");
+            assert_eq!(data["reason"], json!("invalid_token"));
+
+            // Missing token (no `_meta`).
+            let error = cx
+                .send_request(AuthenticateRequest::new(AuthMethodId::new("app-token")))
+                .block_task()
+                .await
+                .unwrap_err();
+            let data = error.data.as_ref().expect("error carries data");
+            assert_eq!(data["reason"], json!("missing_token"));
+
+            // Unknown method id.
+            let mut meta = serde_json::Map::new();
+            meta.insert("token".to_string(), json!(TEST_TOKEN));
+            let error = cx
+                .send_request(
+                    AuthenticateRequest::new(AuthMethodId::new("nope")).meta(meta),
+                )
+                .block_task()
+                .await
+                .unwrap_err();
+            let data = error.data.as_ref().expect("error carries data");
+            assert_eq!(data["reason"], json!("unknown_auth_method"));
+
+            // The correct token still works afterwards, and the response
+            // confirms which app the connection bound to.
+            let response = cx
+                .send_request(authenticate_request(TEST_TOKEN))
+                .block_task()
+                .await
+                .unwrap();
+            let value = serde_json::to_value(&response).unwrap();
+            assert_eq!(value["_meta"]["appId"], json!("test"));
+
+            // A second authenticate on the same connection is rejected.
+            let error = cx
+                .send_request(authenticate_request(TEST_TOKEN))
+                .block_task()
+                .await
+                .unwrap_err();
+            let data = error.data.as_ref().expect("error carries data");
+            assert_eq!(data["reason"], json!("already_authenticated"));
+
+            Ok(())
+        })
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sessions_are_isolated_between_apps() {
+    let (base_url_a, mock_a) = start_mock_llm(vec![Scripted::Text {
+        chunks: vec!["a1".into()],
+        chunk_delay_ms: 0,
+    }])
+    .await;
+    let (base_url_b, mock_b) = start_mock_llm(vec![Scripted::Text {
+        chunks: vec!["b1".into()],
+        chunk_delay_ms: 0,
+    }])
+    .await;
+    let apps_file = write_apps_file(vec![
+        app_spec("app-a", "token-a", &std::env::temp_dir(), &base_url_a),
+        app_spec("app-b", "token-b", &std::env::temp_dir(), &base_url_b),
+    ]);
+    let ws_url = start_acp_server(apps_file).await;
+
+    // App A: create a session and run one turn.
+    let session_id: Arc<Mutex<Option<SessionId>>> = Arc::new(Mutex::new(None));
+    let captured = session_id.clone();
+    connect_collecting(&ws_url, move |cx, _updates| {
+        let captured = captured.clone();
+        Box::pin(async move {
+            initialize_and_authenticate(&cx, "token-a").await;
+            let new = cx
+                .send_request(NewSessionRequest::new(std::env::temp_dir()))
+                .block_task()
+                .await
+                .unwrap();
+            *captured.lock().unwrap() = Some(new.session_id.clone());
+            let response = cx
+                .send_request(PromptRequest::new(
+                    new.session_id,
+                    vec![text_block("hello a")],
+                ))
+                .block_task()
+                .await
+                .unwrap();
+            assert_eq!(response.stop_reason, StopReason::EndTurn);
+            Ok(())
+        })
+    })
+    .await;
+    let session_id = session_id.lock().unwrap().clone().expect("captured");
+
+    // App B: the same session id is not found — the (app, session) namespace
+    // makes cross-app access structurally impossible.
+    connect_collecting(&ws_url, move |cx, _updates| {
+        Box::pin(async move {
+            initialize_and_authenticate(&cx, "token-b").await;
+            let error = cx
+                .send_request(PromptRequest::new(
+                    session_id.clone(),
+                    vec![text_block("hello b")],
+                ))
+                .block_task()
+                .await
+                .unwrap_err();
+            assert_eq!(error.code.value(), -32002);
+            let data = error.data.as_ref().expect("error carries data");
+            assert_eq!(data["reason"], json!("session_not_found"));
+
+            // App B's own session works and hits the B mock.
+            let new = cx
+                .send_request(NewSessionRequest::new(std::env::temp_dir()))
+                .block_task()
+                .await
+                .unwrap();
+            let response = cx
+                .send_request(PromptRequest::new(
+                    new.session_id,
+                    vec![text_block("hello b")],
+                ))
+                .block_task()
+                .await
+                .unwrap();
+            assert_eq!(response.stop_reason, StopReason::EndTurn);
+            Ok(())
+        })
+    })
+    .await;
+
+    // Each mock saw exactly its own app's traffic.
+    assert_eq!(mock_a.requests.lock().unwrap().len(), 1);
+    assert_eq!(mock_b.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_survives_reconnect_within_ttl() {
+    let env = start_test_env(
+        vec![
+            Scripted::Text {
+                chunks: vec!["first".into()],
+                chunk_delay_ms: 0,
+            },
+            Scripted::Text {
+                chunks: vec!["second".into()],
+                chunk_delay_ms: 0,
+            },
+        ],
+        std::env::temp_dir(),
+    )
+    .await;
+
+    // Connection 1: create a session, run one turn, disconnect.
+    let session_id: Arc<Mutex<Option<SessionId>>> = Arc::new(Mutex::new(None));
+    let captured = session_id.clone();
+    connect_collecting(&env.ws_url, move |cx, _updates| {
+        let captured = captured.clone();
+        Box::pin(async move {
+            let session_id = authenticate_and_new_session(&cx, TEST_TOKEN).await;
+            *captured.lock().unwrap() = Some(session_id.clone());
+            let response = cx
+                .send_request(PromptRequest::new(
+                    session_id,
+                    vec![text_block("turn one")],
+                ))
+                .block_task()
+                .await
+                .unwrap();
+            assert_eq!(response.stop_reason, StopReason::EndTurn);
+            Ok(())
+        })
+    })
+    .await;
+    // The scenario finished: connection 1 is torn down. The session lives on
+    // in the process-level registry (TTL 900s, no GC in tests).
+
+    // Connection 2: authenticate fresh, reuse the session by id.
+    let session_id = session_id.lock().unwrap().clone().expect("captured");
+    connect_collecting(&env.ws_url, move |cx, _updates| {
+        Box::pin(async move {
+            initialize_and_authenticate(&cx, TEST_TOKEN).await;
+            let response = cx
+                .send_request(PromptRequest::new(
+                    session_id,
+                    vec![text_block("turn two")],
+                ))
+                .block_task()
+                .await
+                .unwrap();
+            assert_eq!(response.stop_reason, StopReason::EndTurn);
+            Ok(())
+        })
+    })
+    .await;
+
+    // The second turn saw the first turn's history.
+    let requests = env.mock.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    let messages = requests[1]["messages"].as_array().unwrap();
+    // system + user1 + assistant1 + user2
+    assert_eq!(messages.len(), 4);
+    assert_eq!(messages[1]["content"], json!("turn one"));
+    assert_eq!(messages[2]["content"], json!("first"));
+    assert_eq!(messages[3]["content"], json!("turn two"));
 }
 
 /// Short random id for unique temp paths (no tempfile dependency needed).

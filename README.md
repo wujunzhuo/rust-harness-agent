@@ -12,8 +12,8 @@
   系统提示词（见[多租户](#多租户appsjson--authenticate)）
 - **Session 是隔离单位**：session 按 `(app_id, session_id)` 复合键存放，
   客户端必须带着之前的 `session_id` 重连才能复用——即使同一个 app，不同连接
-  之间也相互隔离。进程内注册表，**断开连接后保留 15 分钟**（`SESSION_TTL_SECS`），
-  超时后台 GC 丢弃；重启即全丢（v1 不做持久化）
+  之间也相互隔离。进程内注册表，**断开连接后保留 15 分钟**（`config.json` 的
+  `sessionTtlSecs`），超时后台 GC 丢弃；重启即全丢（v1 不做持久化）
 - 每个 session 在内存中维护消息历史（user/assistant/tool），支持多轮连续对话
 - agent loop 在服务端执行：流式调用 OpenAI 兼容 LLM → 流式回推
   `session/update`（`agent_message_chunk`）→ **并行**执行模型请求的工具 →
@@ -76,12 +76,12 @@
   "apps": [
     {
       "id": "acme",
-      "tokenEnv": "ACME_APP_TOKEN",
+      "token": "acme-shared-secret",
       "workdir": "/srv/harness/acme",
       "llm": {
         "baseUrl": "https://api.deepseek.com/v1",
         "model": "deepseek-chat",
-        "apiKeyEnv": "ACME_LLM_API_KEY",
+        "apiKey": "sk-...",
         "timeoutSecs": 120
       },
       "context": { "tokenBudget": 8000, "maxTurns": 16 },
@@ -96,11 +96,11 @@
 | 字段 | 必填 | 说明 |
 |------|------|------|
 | `id` | 是 | app 标识（session 命名空间）；不可重复、不可为空 |
-| `token` / `tokenEnv` | 二选一 | 共享密钥；`tokenEnv`（环境变量名）优先于内联 `token`，且必须存在；最终值为空则拒绝加载 |
+| `token` | 是 | 共享密钥（`authenticate` 时客户端在 `_meta.token` 出示）；非空且唯一，否则拒绝加载 |
 | `workdir` | 是 | 工具工作目录：相对路径解析根、bash 的 cwd；必须已存在且是目录 |
 | `llm.baseUrl` | 是 | OpenAI 兼容 API 根地址（自动拼 `/chat/completions`） |
 | `llm.model` | 是 | 模型名 |
-| `llm.apiKey` / `apiKeyEnv` | 否 | Bearer token；`apiKeyEnv` 优先且必须存在；允许为空（调用时回 `llm_auth` 类错误） |
+| `llm.apiKey` | 否 | Bearer token；允许为空（调用时回 `llm_auth` 类错误） |
 | `llm.timeoutSecs` | 否 | 单次流式 LLM 请求整体截止，默认 `120` |
 | `context.tokenBudget` | 否 | 历史上下文 token 预算，默认 `8000` |
 | `context.maxTurns` | 否 | 最多保留的轮数，默认 `16` |
@@ -110,6 +110,9 @@
 
 字段为 camelCase，**未知字段直接报错**（`deny_unknown_fields`）；空 `apps`
 数组、重复 `id`、重复/空 token、`workdir` 不存在等都会让加载失败。
+
+> **原型阶段提示**：token 与 apiKey 直接内联在文件里（不再支持环境变量引用）。
+> 请自行保管好 `apps.json` 的访问权限；生产环境建议改用密钥管理系统或收紧文件权限。
 
 ## 内置工具（参照 pi 设计）
 
@@ -171,25 +174,42 @@
 
 ## 配置
 
-### 服务级（环境变量，均有默认值）
+配置全部来自**文件**（原型阶段不再读环境变量），分两层：
 
-| 变量 | 默认值 | 说明 |
+### 服务级 `config.json`（可选，缺省即用默认值）
+
+进程启动时从工作目录下的 `config.json` 读取一次；文件不存在则全部用默认值，
+存在但格式错误则**启动失败**（fail fast）。
+
+```json
+{
+  "bindAddr": "127.0.0.1:8080",
+  "appsFile": "apps.json",
+  "sessionTtlSecs": 900
+}
+```
+
+| 字段 | 默认值 | 说明 |
 |------|--------|------|
-| `HARNESS_BIND_ADDR` | `127.0.0.1:8080` | 监听地址 |
-| `HARNESS_APPS_FILE` | `apps.json` | apps 配置文件路径（相对进程 cwd） |
-| `SESSION_TTL_SECS` | `900` | session 空闲保留时长（秒）；GC 每 60s 清扫一次 |
-| `RUST_LOG` | `harness_agent=info,...` | 日志过滤（tracing env-filter 语法） |
+| `bindAddr` | `127.0.0.1:8080` | HTTP/WebSocket 监听地址 |
+| `appsFile` | `apps.json` | apps 文件路径（相对进程 cwd） |
+| `sessionTtlSecs` | `900` | session 空闲保留时长（秒）；GC 每 60s 清扫一次 |
 
-### App 级
+字段为 camelCase，未知字段报错。修改 `bindAddr` / `sessionTtlSecs` 需重启；
+`appsFile` 指向的 apps 文件内容则**每次 `authenticate` 现读**（热加载）。
 
-见上文 [apps.json 格式](#appsjson-格式)。密钥类字段（`tokenEnv` /
-`apiKeyEnv`）指向的环境变量在**加载时**解析（启动校验 + 每次 authenticate
-现读），不存在则加载失败。
+> 日志级别仍走标准的 `RUST_LOG` 环境变量（tracing env-filter 语法），
+> 默认 `harness_agent=info,...`。
+
+### App 级 `apps.json`
+
+见上文 [apps.json 格式](#appsjson-格式)。token 与 apiKey **直接内联**在文件里
+（原型阶段不再支持 `tokenEnv` / `apiKeyEnv` 环境变量引用）。
 
 ## 运行
 
 ```bash
-# 1. 写一个 apps.json（路径可用 HARNESS_APPS_FILE 覆盖）
+# 1. 写 apps.json（必填；密钥直接内联）
 cat > apps.json <<'EOF'
 {
   "apps": [
@@ -200,26 +220,47 @@ cat > apps.json <<'EOF'
       "llm": {
         "baseUrl": "https://api.deepseek.com/v1",
         "model": "deepseek-chat",
-        "apiKeyEnv": "DEEPSEEK_API_KEY"
+        "apiKey": "sk-..."
       }
     }
   ]
 }
 EOF
 
-# 2. 启动（默认监听 127.0.0.1:8080）
-DEEPSEEK_API_KEY=sk-... cargo run
+# 2.（可选）写 config.json 覆盖默认监听地址等；不写则用默认值
+# 3. 启动（默认监听 127.0.0.1:8080）
+cargo run
 ```
 
-客户端连接 `ws://127.0.0.1:8080`（SDK 自动使用 `/acp` 路径），先
-`initialize` 再 `authenticate`（`methodId: "app-token"`，`_meta.token`
-为 app 密钥），然后即可 `session/new` / `session/prompt`。任何 ACP 客户端
-（如 Zed、官方 `HttpClient`）都可以直接接入。
+客户端连接 `ws://127.0.0.1:8080/acp`，先 `initialize` 再 `authenticate`
+（`methodId: "app-token"`，`_meta.token` 为 app 密钥），然后即可
+`session/new` / `session/prompt`。任何 ACP 客户端（如 Zed、官方 `HttpClient`）
+都可以直接接入。
+
+## Web 演示页
+
+`web/index.html` 是一个**独立的纯前端演示页**（零依赖、无构建步骤，与 Rust
+服务端完全隔离，不属于 `src/`）。用浏览器打开后填入 WebSocket 地址（含
+`/acp` 路径）与 app token，点“连接”即可直接对话：流式渲染回复、实时展示
+工具调用（`tool_call` / `tool_call_update`）、支持取消。
+
+```bash
+# 方式一：直接双击打开（file:// 也能连，Origin 为 null 同样被允许）
+open web/index.html          # macOS
+
+# 方式二：起一个静态服务器（可选）
+python3 -m http.server 8000 --directory web
+# 浏览器访问 http://localhost:8000
+```
+
+> 浏览器发起 WebSocket 连接时必定携带 `Origin` 头，而 ACP 服务端默认的 CORS
+> 策略会拒绝带 Origin 的请求。因此 `main.rs` 已为演示开启
+> `CorsOptions::allow_any_origin()`——**仅限原型/演示**，生产环境请改为白名单。
 
 ## 测试
 
 ```bash
-cargo test            # 62 个单元测试 + 10 个端到端测试
+cargo test            # 63 个单元测试 + 10 个端到端测试
 cargo clippy --all-targets
 ```
 
@@ -234,7 +275,7 @@ session 复用。
 
 ```
 src/
-  main.rs     服务入口（axum + AcpHttpServer + session GC，优雅退出）
+  main.rs     服务入口（axum + AcpHttpServer + CORS + session GC，优雅退出）
   agent.rs    ACP v1 handler 接线：authenticate 绑定槽 / ServerCtx / BoundApp / TurnGuard
   apps.rs     apps.json 加载、校验、token 匹配（每次 authenticate 现读）
   turn.rs     agent 轮次循环（流式 + 工具并行 fan-out + 取消/超时竞争 + ACP 工具进度推送）
@@ -243,16 +284,20 @@ src/
   builtin.rs  内置工具：read / write / edit / bash（pi 风格）
   session.rs  进程级 SessionRegistry（(app_id, session_id) 复合键 + TTL 淘汰 + 轮次令牌）
   context.rs  ChatMessage 模型、token 估算、按预算裁剪
-  config.rs   服务级环境变量配置 + AppConfig（app 级运行时配置）
+  config.rs   服务级 config.json 加载 + AppConfig（app 级运行时配置）
   error.rs    AgentError → JSON-RPC 错误映射（标准码 + data.reason）
 tests/
   ws_flow.rs  端到端 WebSocket 协议测试
+web/
+  index.html  独立浏览器演示页（纯前端、零依赖，与 src 完全隔离）
+config.json   服务级配置（可选，运行时生成或手写）
+apps.json     app 注册表（必填，运行时生成或手写）
 ```
 
 ## v1 边界（有意不做）
 
 - 无 session 持久化（`loadSession: false`）：进程重启即丢失，
-  `SessionRegistry` 是未来落盘的挂载点；断线后仅保留 `SESSION_TTL_SECS`（默认 15 分钟）
+  `SessionRegistry` 是未来落盘的挂载点；断线后仅保留 `sessionTtlSecs`（默认 15 分钟）
 - 无上下文压缩/摘要，超预算的旧轮次直接丢弃
 - 每个 session 同时只允许一轮（并发 prompt 回 `turn_in_progress`）；
   **没有** per-app 并发/QPS 限制
@@ -261,4 +306,5 @@ tests/
 - 工具超时为 app 级统一值（`toolTimeoutSecs`），不支持按调用覆盖
 - 认证只有 `app-token` 一种方式（apps.json 静态密钥）；无 token 轮换、
   无 per-app 用量计量
+- CORS 对演示放开为 `allow_any_origin`（浏览器演示页需要）；生产请改白名单
 - 取消或失败的轮次不写入部分 assistant 输出（user 消息保留，下一轮可续）

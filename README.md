@@ -8,7 +8,7 @@
 - 传输：`/acp` 端点，支持 WebSocket 升级（同时支持 HTTP/SSE，`DELETE` 关闭连接），`/health` 健康检查
 - **多租户**：单个 `/acp` 端点服务多个 app；连接经协议原生 `authenticate`
   方法绑定到某个 app（token 在 `apps.json` 中配置，**每次 authenticate 现读**，
-  改文件即热生效）；每个 app 有自己的 LLM、上下文预算、工具超时、工作目录、
+  改文件即热生效）；每个 app 有自己的 LLM、上下文预算、工具超时、
   系统提示词（见[多租户](#多租户appsjson--authenticate)）
 - **Session 是隔离单位**：session 按 `(app_id, session_id)` 复合键存放，
   客户端必须带着之前的 `session_id` 重连才能复用——即使同一个 app，不同连接
@@ -19,10 +19,10 @@
   `session/update`（`agent_message_chunk`）→ **并行**执行模型请求的工具 →
   结果作为 tool 消息回灌继续推理，直到无 tool_calls（上限为 app 级
   `maxToolIterations`，默认 8）
-- 内置 [pi 风格](https://github.com/earendil-works/pi)四工具：`read` / `write` /
-  `edit` / `bash`，服务端直接执行，**无权限审批流程**
+- 内置 `bash` 工具（[pi 风格](https://github.com/earendil-works/pi)通用能力），服务端直接执行，
+  **无权限审批流程**；每个 session 拥有独立的临时工作目录（bash 的 cwd），随 session 销毁
 - 工具进度通过 ACP 标准 `session/update` 的 `tool_call` / `tool_call_update`
-  推送（含状态、标题、kind、diff、locations），客户端 SDK 可直接渲染
+  推送（含状态、标题、kind 与工具输出内容），客户端 SDK 可直接渲染
 - `session/cancel` 通过 `tokio_util::sync::CancellationToken` 中断流式请求与
   在途工具（bash 子进程随之被杀），并以 `stopReason: "cancelled"` 收尾
   （ACP 规范要求取消不报错误）；连接中途断开由 Drop 守卫触发同一取消路径，
@@ -33,8 +33,8 @@
 | 方法 | 行为 |
 |------|------|
 | `initialize` | 返回协议版本 `1`；`agentCapabilities`: `loadSession: false`、`promptCapabilities` 全 `false`（image/audio/embeddedContext）、`authMethods: [app-token]`。**无需认证即可调用**（客户端借此发现认证方式） |
-| `authenticate` | `methodId: "app-token"`，共享密钥放 `_meta.token`；服务端现读 `apps.json` 匹配 token，把连接绑定到该 app 的配置（LLM/上下文/工具/工作目录），响应 `_meta.appId`。每条连接只允许绑定一次 |
-| `session/new` | 在绑定 app 名下创建内存 session，返回 `sessionId`（UUID v4）；忽略 `cwd`/`mcpServers`（工具工作目录为 app 级 `workdir`） |
+| `authenticate` | `methodId: "app-token"`，共享密钥放 `_meta.token`；服务端现读 `apps.json` 匹配 token，把连接绑定到该 app 的配置（LLM/上下文/工具），响应 `_meta.appId`。每条连接只允许绑定一次 |
+| `session/new` | 在绑定 app 名下创建内存 session，返回 `sessionId`（UUID v4）；忽略 `cwd`/`mcpServers`（每个 session 自建临时工作目录作为工具 cwd） |
 | `session/prompt` | 后台任务执行一轮：追加 user 消息 → 按 app 的 token 预算裁剪上下文 → 流式 LLM → 逐分片发送 `agent_message_chunk` → （如有工具调用）并行执行、推送 `tool_call`/`tool_call_update`、结果回灌 → 结束返回 `stopReason`（`end_turn` / `cancelled` / `max_turn_requests`）或映射后的 JSON-RPC 错误 |
 | `session/cancel` | 触发在途轮次的 CancellationToken；流与在途工具被中断，`session/prompt` 回 `stopReason: "cancelled"`。未认证的连接上是 no-op（没有可取消的轮次） |
 | 其他方法 | 未注册，SDK 自动回 `Method not found`（与声明的能力一致） |
@@ -77,7 +77,6 @@
     {
       "id": "acme",
       "token": "acme-shared-secret",
-      "workdir": "/srv/harness/acme",
       "llm": {
         "baseUrl": "https://api.deepseek.com/v1",
         "model": "deepseek-chat",
@@ -97,7 +96,6 @@
 |------|------|------|
 | `id` | 是 | app 标识（session 命名空间）；不可重复、不可为空 |
 | `token` | 是 | 共享密钥（`authenticate` 时客户端在 `_meta.token` 出示）；非空且唯一，否则拒绝加载 |
-| `workdir` | 是 | 工具工作目录：相对路径解析根、bash 的 cwd；必须已存在且是目录 |
 | `llm.baseUrl` | 是 | OpenAI 兼容 API 根地址（自动拼 `/chat/completions`） |
 | `llm.model` | 是 | 模型名 |
 | `llm.apiKey` | 否 | Bearer token；允许为空（调用时回 `llm_auth` 类错误） |
@@ -109,19 +107,18 @@
 | `systemPrompt` | 否 | 系统提示词，默认内置编码 agent 提示词 |
 
 字段为 camelCase，**未知字段直接报错**（`deny_unknown_fields`）；空 `apps`
-数组、重复 `id`、重复/空 token、`workdir` 不存在等都会让加载失败。
+数组、重复 `id`、重复/空 token 等都会让加载失败。
 
 > **原型阶段提示**：token 与 apiKey 直接内联在文件里（不再支持环境变量引用）。
 > 请自行保管好 `apps.json` 的访问权限；生产环境建议改用密钥管理系统或收紧文件权限。
 
-## 内置工具（参照 pi 设计）
+## 内置工具
+
+唯一内置工具为 `bash`，作为通用能力（读写文件、运行程序等都通过它完成）：
 
 | 工具 | 参数（JSON Schema） | 行为 |
 |------|--------------------|------|
-| `read` | `path`（必填）、`offset`、`limit` | 读文本文件，返回带 1-based 行号的内容；行数（默认 2000）/字符（100K）双截断；拒绝目录、二进制与 >10MB 文件 |
-| `write` | `path`、`content`（必填） | 写文件，自动创建父目录；覆盖时保留旧内容用于 diff 渲染 |
-| `edit` | `path`、`old_text`、`new_text`（必填） | 精确替换：`old_text` 必须**恰好匹配一处**（0 处或多处均报错，不盲改） |
-| `bash` | `command`（必填） | `bash -c` 子进程执行，cwd 为 app 的 `workdir`；返回 `exit_code` + 分标签的 stdout/stderr（各 30K 字符截断） |
+| `bash` | `command`（必填） | `bash -c` 子进程执行，cwd 为**该 session 的临时工作目录**；返回 `exit_code` + 分标签的 stdout/stderr（各 30K 字符截断） |
 
 工具循环：
 
@@ -133,18 +130,17 @@
 - 工具失败（未知工具、参数错误、超时、命令非零退出）回灌为 `error: ...`
   文本供模型自我修正，**不算协议错误**，轮次继续
 - 进度推送：调用开始发 `tool_call`（`in_progress`，含 name/kind/title/
-  `raw_input`/`locations`），结束发 `tool_call_update`（`completed`/`failed`，
-  内容按结果渲染为 text 或 **diff**，附 `raw_output`）
+  `raw_input`），结束发 `tool_call_update`（`completed`/`failed`，
+  内容为工具的文本输出，附 `raw_output`）
 
 自定义工具：实现 `tools::Tool`（`name` / `description` / `input_schema` /
 `async execute(args, ctx)`）并注册进 `ToolRegistry`。`ToolRegistry` **按 app
-隔离**——`build_agent` 为每个连接构造独立的注册表与工具上下文，互不影响。
+隔离**——`build_agent` 为每个连接构造独立的注册表，互不影响。
 
 > **安全提示**：工具在服务端以 agent 进程自身权限直接执行，无审批、无沙箱。
-> `bash` 可执行任意命令；`read`/`write`/`edit` 可触达服务端文件系统任意路径
-> （相对路径按 app 的 `workdir` 解析）。仅在内网/受信环境运行，对外暴露请
-> 自行加容器/权限隔离。多租户下各 app 的 `workdir` 只是逻辑隔离，**不是**
-> 安全边界。
+> `bash` 可执行任意命令，cwd 为该 session 的临时目录——但命令仍可触达服务端
+> 文件系统的任意路径（甚至离开临时目录）。仅在内网/受信环境运行，对外暴露请
+> 自行加容器/权限隔离。session 临时目录只是逻辑隔离，**不是**安全边界。
 
 ## 错误映射
 
@@ -163,6 +159,7 @@
 | 其他 LLM 错误（5xx/网络/坏流） | `-32603` internal_error | `llm_error` | `status`（如有 HTTP 状态码） |
 | 该 session 已有轮次在途 | `-32603` internal_error | `turn_in_progress` | — |
 | apps.json 读取/校验失败（authenticate 时） | `-32603` internal_error | `apps_file_error` | `message` |
+| session 临时工作目录创建失败 | `-32603` internal_error | `session_workdir_error` | `message` |
 
 ## 上下文管理（v1）
 
@@ -216,7 +213,6 @@ cat > apps.json <<'EOF'
     {
       "id": "local",
       "token": "dev-token",
-      "workdir": ".",
       "llm": {
         "baseUrl": "https://api.deepseek.com/v1",
         "model": "deepseek-chat",
@@ -260,14 +256,14 @@ python3 -m http.server 8000 --directory web
 ## 测试
 
 ```bash
-cargo test            # 63 个单元测试 + 10 个端到端测试
+cargo test            # 54 个单元测试 + 10 个端到端测试
 cargo clippy --all-targets
 ```
 
 端到端测试（`tests/ws_flow.rs`）不依赖外部网络：起一个 mock OpenAI 兼容 SSE
 服务器作为 LLM 后端，再用真实 ACP 客户端经 WebSocket 驱动 agent，覆盖
 initialize 能力与认证声明、未认证门禁、坏 token/重复绑定、跨 app session
-隔离、流式分片、多轮历史、取消、限流错误映射、工具落盘回灌、
+隔离、流式分片、多轮历史、取消、限流错误映射、工具执行与回灌、
 `tool_call`/`tool_call_update` 推送、多工具并行 fan-out、断线重连后
 session 复用。
 
@@ -281,7 +277,7 @@ src/
   turn.rs     agent 轮次循环（流式 + 工具并行 fan-out + 取消/超时竞争 + ACP 工具进度推送）
   llm.rs      OpenAI 兼容流式客户端（SSE 解析、错误分类）
   tools.rs    Tool trait（name/description/JSON Schema/execute）+ AppContext + 按 app 隔离的 ToolRegistry
-  builtin.rs  内置工具：read / write / edit / bash（pi 风格）
+  builtin.rs  内置工具：bash（pi 风格通用能力）
   session.rs  进程级 SessionRegistry（(app_id, session_id) 复合键 + TTL 淘汰 + 轮次令牌）
   context.rs  ChatMessage 模型、token 估算、按预算裁剪
   config.rs   服务级 config.json 加载 + AppConfig（app 级运行时配置）
@@ -301,8 +297,8 @@ apps.json     app 注册表（必填，运行时生成或手写）
 - 无上下文压缩/摘要，超预算的旧轮次直接丢弃
 - 每个 session 同时只允许一轮（并发 prompt 回 `turn_in_progress`）；
   **没有** per-app 并发/QPS 限制
-- 工具无权限审批、无沙箱：bash 直接子进程执行，文件工具无路径限制
-  （见上文安全提示）；工作目录为 app 级 `workdir`，不随 `session/new` 的 `cwd` 变化
+- 工具无权限审批、无沙箱：bash 直接子进程执行，cwd 为 session 临时目录
+  （命令仍可触达服务端任意路径，见上文安全提示），不随 `session/new` 的 `cwd` 变化
 - 工具超时为 app 级统一值（`toolTimeoutSecs`），不支持按调用覆盖
 - 认证只有 `app-token` 一种方式（apps.json 静态密钥）；无 token 轮换、
   无 per-app 用量计量

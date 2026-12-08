@@ -150,8 +150,10 @@ pub async fn run_turn(
         let mut content = String::new();
         let mut tool_calls: BTreeMap<usize, PartialToolCall> = BTreeMap::new();
         // All chunks of one assistant message share this id; a new LLM call
-        // (e.g. after tool results) starts a new message.
+        // (e.g. after tool results) starts a new message. Reasoning chunks use
+        // their own id so clients can render and collapse them separately.
         let message_id = MessageId::from(Uuid::now_v7().simple().to_string());
+        let thought_id = MessageId::from(Uuid::now_v7().simple().to_string());
 
         let stream_end = loop {
             tokio::select! {
@@ -161,6 +163,9 @@ pub async fn run_turn(
                     None => break StreamEnd::Eof,
                     Some(Err(err)) => break StreamEnd::Failed(err),
                     Some(Ok(delta)) => match delta {
+                        LlmDelta::Reasoning(text) => {
+                            send_thought_chunk(cx, &session_id, &thought_id, &text);
+                        }
                         LlmDelta::Text(text) => {
                             content.push_str(&text);
                             send_chunk(cx, &session_id, &message_id, &text);
@@ -512,6 +517,23 @@ fn send_chunk(
         cx,
         session_id,
         SessionUpdate::AgentMessageChunk(
+            ContentChunk::new(ContentBlock::Text(TextContent::new(text)))
+                .message_id(message_id.clone()),
+        ),
+    );
+}
+
+/// Send one `agent_thought_chunk` update (model reasoning, not final answer).
+fn send_thought_chunk(
+    cx: &ConnectionTo<Client>,
+    session_id: &SessionId,
+    message_id: &MessageId,
+    text: &str,
+) {
+    send_session_update(
+        cx,
+        session_id,
+        SessionUpdate::AgentThoughtChunk(
             ContentChunk::new(ContentBlock::Text(TextContent::new(text)))
                 .message_id(message_id.clone()),
         ),

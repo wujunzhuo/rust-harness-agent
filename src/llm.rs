@@ -28,6 +28,8 @@ use crate::error::AgentError;
 /// One incremental piece of a streamed assistant response.
 #[derive(Debug, Clone, PartialEq)]
 pub enum LlmDelta {
+    /// A fragment of the model's reasoning/thinking output.
+    Reasoning(String),
     /// A fragment of assistant text.
     Text(String),
     /// A new tool call started. `index` disambiguates parallel calls.
@@ -152,7 +154,9 @@ impl LlmClient {
         while let Some(item) = stream.next().await {
             match item? {
                 LlmDelta::Text(chunk) => text.push_str(&chunk),
-                LlmDelta::ToolCallStart { .. } | LlmDelta::ToolCallArguments { .. } => {}
+                LlmDelta::Reasoning(_)
+                | LlmDelta::ToolCallStart { .. }
+                | LlmDelta::ToolCallArguments { .. } => {}
             }
         }
         Ok(text)
@@ -325,6 +329,19 @@ fn deltas_from_chunk(chunk: &Value) -> Vec<LlmDelta> {
         let Some(delta) = choice.get("delta") else {
             continue;
         };
+        // Reasoning fields differ between OpenAI-compatible providers:
+        // DeepSeek/Qwen/vLLM use `reasoning_content`, OpenRouter uses
+        // `reasoning`, some proxies use `thinking`.
+        let reasoning = delta
+            .get("reasoning_content")
+            .and_then(Value::as_str)
+            .or_else(|| delta.get("reasoning").and_then(Value::as_str))
+            .or_else(|| delta.get("thinking").and_then(Value::as_str));
+        if let Some(text) = reasoning
+            && !text.is_empty()
+        {
+            deltas.push(LlmDelta::Reasoning(text.to_string()));
+        }
         if let Some(text) = delta.get("content").and_then(Value::as_str)
             && !text.is_empty()
         {
@@ -450,6 +467,27 @@ mod tests {
         assert_eq!(deltas_from_chunk(&chunk), vec![LlmDelta::Text("hi".into())]);
         // Empty content yields nothing.
         let chunk = json!({"choices": [{"delta": {"content": ""}}]});
+        assert!(deltas_from_chunk(&chunk).is_empty());
+    }
+
+    #[test]
+    fn reasoning_fields_yield_reasoning_deltas() {
+        // DeepSeek/Qwen/vLLM.
+        let chunk = json!({"choices": [{"delta": {"reasoning_content": "think"}}]});
+        assert_eq!(
+            deltas_from_chunk(&chunk),
+            vec![LlmDelta::Reasoning("think".into())]
+        );
+        // OpenRouter and other proxies.
+        for field in ["reasoning", "thinking"] {
+            let chunk = json!({"choices": [{"delta": {field: "hmm"}}]});
+            assert_eq!(
+                deltas_from_chunk(&chunk),
+                vec![LlmDelta::Reasoning("hmm".into())]
+            );
+        }
+        // Empty reasoning is ignored.
+        let chunk = json!({"choices": [{"delta": {"reasoning_content": ""}}]});
         assert!(deltas_from_chunk(&chunk).is_empty());
     }
 

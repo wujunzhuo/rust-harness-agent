@@ -21,7 +21,8 @@
 
 其余方法未注册，SDK 返回 `Method not found`。除 `initialize` / `authenticate`
 外的 session 方法在认证前返回 `auth_required`。工具进度使用标准的
-`tool_call` / `tool_call_update`；取消以 `stopReason: "cancelled"` 收尾。
+`tool_call` / `tool_call_update`；模型推理（`reasoning_content` 等）作为标准
+`agent_thought_chunk` 推送，不写入历史；取消以 `stopReason: "cancelled"` 收尾。
 
 错误只使用标准 JSON-RPC/ACP 码，`data.reason` 给出稳定判别子（如
 `invalid_token`、`timeout`、`turn_in_progress`、`context_overflow`）。
@@ -73,8 +74,8 @@ cargo run                            # 默认 127.0.0.1:8080
 
 ## Web 演示页
 
-`web/index.html` 是独立的纯前端页（无构建步骤），支持流式 Markdown、可展开的
-工具调用卡片和取消。直接打开，或：
+`web/index.html` 是独立的纯前端页（无构建步骤），支持流式 Markdown、可折叠的
+推理过程、可展开/收起的工具调用卡片和取消。直接打开，或：
 
 ```bash
 python3 web/serve.py   # http://localhost:8000，带 /health

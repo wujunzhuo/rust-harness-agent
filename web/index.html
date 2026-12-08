@@ -120,16 +120,27 @@
   .tool .tool-head:hover { background: var(--panel2); }
   .tool .tool-icon { flex: 0 0 auto; }
   .tool .name {
+    flex: 0 1 auto; min-width: 0;
     font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
     font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   }
-  .tool .tool-name-detail { color: var(--muted); font-size: 11.5px; }
+  .tool .tool-name-detail { color: var(--muted); font-size: 11.5px; flex: 0 0 auto; }
+  .tool .tool-summary {
+    flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis;
+    white-space: nowrap; color: var(--muted); font-size: 11.5px;
+  }
+  .tool.expanded .tool-summary { display: none; }
   .tool .badge { font-size: 11px; padding: 1px 7px; border-radius: 10px;
                  border: 1px solid var(--border); flex: 0 0 auto; }
   .badge.in_progress { color: var(--warn); border-color: #e3b341; background: #fffbe6; }
   .badge.completed { color: var(--ok); border-color: #95d5a8; background: #f0fdf4; }
   .badge.failed { color: var(--err); border-color: #ffa39e; background: #fff2f0; }
   .badge.pending { color: var(--muted); }
+  .badge.in_progress, .thought-status.streaming { animation: pulse 1.2s ease-in-out infinite; }
+  @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: .55; } }
+  @media (prefers-reduced-motion: reduce) {
+    .badge.in_progress, .thought-status.streaming { animation: none; }
+  }
   .tool .chev { margin-left: auto; color: var(--muted); font-size: 11px;
                 transition: transform .15s ease; flex: 0 0 auto; }
   .tool.expanded .chev { transform: rotate(90deg); }
@@ -146,6 +157,30 @@
     font-size: 12px; white-space: pre-wrap; word-break: break-word; color: var(--text);
   }
   .tool-section.error pre { background: #fff2f0; border-color: #ffccc7; color: #a8071a; }
+
+  /* Reasoning / thinking block -------------------------------------------- */
+  .thought {
+    align-self: flex-start; max-width: 82%; width: 100%;
+    background: #fbfcfe; border: 1px dashed var(--border); border-radius: 8px;
+    overflow: hidden;
+  }
+  .thought .thought-head {
+    display: flex; align-items: center; gap: 8px; width: 100%; text-align: left;
+    padding: 7px 11px; background: transparent; border: 0; color: var(--muted);
+    font: inherit; font-size: 12.5px; cursor: pointer;
+  }
+  .thought .thought-head:hover { background: var(--panel2); }
+  .thought .thought-title { font-weight: 600; color: var(--text); }
+  .thought .thought-status { font-size: 11px; color: var(--muted); }
+  .thought .chev { margin-left: auto; font-size: 11px; transition: transform .15s ease; }
+  .thought.expanded .chev { transform: rotate(90deg); }
+  .thought .thought-body {
+    display: none; border-top: 1px dashed var(--border);
+    padding: 8px 12px 10px; color: var(--muted); font-size: 12.5px;
+    white-space: pre-wrap; word-break: break-word;
+    max-height: 340px; overflow-y: auto; overscroll-behavior: contain;
+  }
+  .thought.expanded .thought-body { display: block; }
 
   .composer { padding: 12px 16px; border-top: 1px solid var(--border); background: var(--panel);
               display: flex; gap: 8px; align-items: flex-end; }
@@ -194,9 +229,9 @@ let sessionId = null;
 let promptRunning = false;
 const pending = new Map();        // request id -> {resolve, reject}
 const toolEls = new Map();        // toolCallId -> DOM element
-let assistantEl = null;           // streaming target for the current turn
-let assistantRaw = "";            // accumulated Markdown for the current turn
-let assistantFrame = null;        // pending requestAnimationFrame id
+const assistantEls = new Map();   // messageId -> assistant segment (._raw, ._frame)
+const thoughtEls = new Map();     // messageId -> reasoning block
+let lastAssistantEl = null;       // most recent assistant segment (for stop reason)
 
 // ---- persisted connection settings -------------------------------------
 $("wsUrl").value = localStorage.getItem("wsUrl") || "ws://127.0.0.1:8080/acp";
@@ -274,22 +309,80 @@ if (md) {
   };
 }
 
-function renderAssistant() {
-  if (!assistantEl) return;
-  if (md) assistantEl.innerHTML = md.render(assistantRaw);
-  else assistantEl.textContent = assistantRaw; // vendored script failed to load
-  assistantEl.style.display = "block";
+function renderAssistant(seg) {
+  if (!seg) return;
+  if (md) seg.innerHTML = md.render(seg._raw || "");
+  else seg.textContent = seg._raw || ""; // vendored script failed to load
+  seg.style.display = "block";
 }
 
-// Coalesce streaming chunks into one render per animation frame.
-function queueAssistantRender() {
-  if (!assistantEl || assistantFrame !== null) return;
-  assistantFrame = requestAnimationFrame(() => {
-    assistantFrame = null;
+// Coalesce streaming chunks into one render per animation frame, per segment.
+function queueAssistantRender(seg) {
+  if (!seg || seg._frame != null) return;
+  seg._frame = requestAnimationFrame(() => {
+    seg._frame = null;
     const follow = isNearBottom();
-    renderAssistant();
+    renderAssistant(seg);
     if (follow) scrollToBottom();
   });
+}
+
+// ---- reasoning blocks ----------------------------------------------------
+function addThought(messageId) {
+  const follow = isNearBottom();
+  const box = el("div", "thought expanded");
+  const head = el("button", "thought-head");
+  head.type = "button";
+  head.title = "点击展开/收起推理过程";
+  head.setAttribute("aria-expanded", "true");
+  head.appendChild(el("span", "thought-icon", "🧠"));
+  head.appendChild(el("span", "thought-title", "推理过程"));
+  const status = el("span", "thought-status streaming", "思考中…");
+  head.appendChild(status);
+  head.appendChild(el("span", "chev", "▶"));
+  const body = el("div", "thought-body");
+  box.appendChild(head);
+  box.appendChild(body);
+  head.addEventListener("click", () => {
+    box._pinned = true;
+    const expanded = box.classList.toggle("expanded");
+    head.setAttribute("aria-expanded", String(expanded));
+    if (!expanded) markThoughtDone(box);
+  });
+  box._head = head;
+  box._body = body;
+  box._status = status;
+  box._pinned = false;
+  box._messageId = messageId;
+  $("chat").appendChild(box);
+  if (follow) scrollToBottom();
+  return box;
+}
+
+function markThoughtDone(box) {
+  box._status.classList.remove("streaming");
+  if (box._status.textContent === "思考中…") box._status.textContent = "已完成";
+}
+
+// Collapse reasoning blocks when the final answer (or a tool call) starts.
+// Blocks the user manually toggled are left exactly as they set them.
+function collapseThoughts() {
+  for (const box of thoughtEls.values()) {
+    markThoughtDone(box);
+    if (box._pinned) continue;
+    box.classList.remove("expanded");
+    box._head.setAttribute("aria-expanded", "false");
+  }
+}
+
+function finishThoughts() {
+  for (const box of thoughtEls.values()) {
+    markThoughtDone(box);
+    if (!box._pinned) {
+      box.classList.remove("expanded");
+      box._head.setAttribute("aria-expanded", "false");
+    }
+  }
 }
 
 // Render an arbitrary JSON-RPC value as human-readable text.
@@ -324,11 +417,14 @@ function addToolCall(u) {
   const box = el("div", "tool");
   const head = el("button", "tool-head");
   head.type = "button";
+  head.title = "点击展开/收起详情";
   head.setAttribute("aria-expanded", "false");
   head.appendChild(el("span", "tool-icon", "🔧"));
   const title = u.title || u.name || "tool";
   head.appendChild(el("span", "name", title));
   if (u.name && u.name !== title) head.appendChild(el("span", "tool-name-detail", u.name));
+  const summary = el("span", "tool-summary", u.status === "completed" ? "完成" : "运行中…");
+  head.appendChild(summary);
   const badge = el("span", "badge " + (u.status || "pending"), u.status || "pending");
   head.appendChild(badge);
   head.appendChild(el("span", "chev", "▶"));
@@ -349,6 +445,7 @@ function addToolCall(u) {
 
   box._badge = badge;
   box._head = head;
+  box._summary = summary;
   box._sections = sections;
   $("chat").appendChild(box);
   if (follow) scrollToBottom();
@@ -381,21 +478,65 @@ function toolPreview(content) {
   return parts.join("\n");
 }
 
+// First meaningful line, shortened for a collapsed tool card.
+function oneLine(text, max = 90) {
+  const lines = String(text || "")
+    .split("\n")
+    .map((part) => part.trim())
+    .filter(Boolean);
+  const meaningful = lines.find((line) => !/^(exit_code:|stdout:|stderr:)/.test(line));
+  const line = meaningful || lines[0] || "";
+  return line.length > max ? line.slice(0, max) + "…" : line;
+}
+
 // ---- session/update handling --------------------------------------------
 function handleUpdate(params) {
   const u = params && params.update;
   if (!u) return;
   switch (u.sessionUpdate) {
+    case "agent_thought_chunk": {
+      const c = u.content;
+      const t = c && c.type === "text" ? c.text : "";
+      if (!t) break;
+      const key = u.messageId || "thought";
+      const follow = isNearBottom();
+      let box = thoughtEls.get(key);
+      if (!box) {
+        box = addThought(key);
+        thoughtEls.set(key, box);
+      }
+      box._body.textContent += t;
+      box._status.textContent = "思考中…";
+      box._status.classList.add("streaming");
+      if (!box._pinned) {
+        box.classList.add("expanded");
+        box._head.setAttribute("aria-expanded", "true");
+      }
+      if (follow) scrollToBottom();
+      break;
+    }
     case "agent_message_chunk": {
       const c = u.content;
       const t = c && c.type === "text" ? c.text : "";
-      if (t && assistantEl) {
-        assistantRaw += t;
-        queueAssistantRender();
+      if (!t) break;
+      // The final answer started: collapse finished reasoning blocks.
+      collapseThoughts();
+      const key = u.messageId || "assistant";
+      let seg = assistantEls.get(key);
+      if (!seg) {
+        seg = el("div", "msg assistant", "");
+        seg._raw = "";
+        $("chat").appendChild(seg);
+        assistantEls.set(key, seg);
       }
+      seg._raw += t;
+      lastAssistantEl = seg;
+      queueAssistantRender(seg);
       break;
     }
     case "tool_call": {
+      // A tool call ends the current reasoning phase.
+      collapseThoughts();
       const box = addToolCall(u);
       if (u.toolCallId) toolEls.set(u.toolCallId, box);
       if (u.rawInput !== undefined) setSection(box, "input", u.rawInput);
@@ -410,14 +551,19 @@ function handleUpdate(params) {
         box._badge.className = "badge " + u.status;
       }
       const contentText = toolPreview(u.content);
+      const detail = contentText || deepText(u.rawOutput) || stringifyValue(u.rawOutput);
       if (u.status === "failed") {
-        setSection(box, "error", contentText || deepText(u.rawOutput) || "工具执行失败");
+        const errText = contentText || deepText(u.rawOutput) || "工具执行失败";
+        setSection(box, "error", errText);
         setSection(box, "output", "");
+        box._summary.textContent = oneLine(errText) || "失败";
         expandTool(box); // surface the error without an extra click
       } else {
         // rawOutput is the canonical result; fall back to rendered content.
         setSection(box, "output", u.rawOutput !== undefined ? u.rawOutput : contentText);
         setSection(box, "error", "");
+        box._summary.textContent =
+          u.status === "completed" ? (oneLine(detail) || "完成") : "运行中…";
       }
       if (u.rawInput !== undefined) setSection(box, "input", u.rawInput);
       if (follow) scrollToBottom();
@@ -440,6 +586,9 @@ async function connect() {
   if (ws) { try { ws.close(); } catch (_) {} ws = null; }
   $("chat").innerHTML = "";
   toolEls.clear();
+  assistantEls.clear();
+  thoughtEls.clear();
+  lastAssistantEl = null;
   sessionId = null;
   setStatus("连接中…", "pending");
   $("connectBtn").disabled = true;
@@ -487,6 +636,7 @@ async function connect() {
 
   ws.onclose = () => {
     setStatus("已断开", "err");
+    finishThoughts();
     $("sendBtn").disabled = true;
     $("cancelBtn").disabled = true;
     $("connectBtn").disabled = false;
@@ -504,11 +654,12 @@ async function send() {
   $("input").value = "";
   addMsg("user", text);
 
-  assistantRaw = "";
-  if (assistantFrame !== null) { cancelAnimationFrame(assistantFrame); assistantFrame = null; }
-  assistantEl = el("div", "msg assistant", "");
-  assistantEl.style.display = "none"; // revealed when the first chunk arrives
-  $("chat").appendChild(assistantEl);
+  // Segments and cards are created lazily as updates arrive, so reasoning,
+  // tool calls and answers stay in stream order.
+  assistantEls.clear();
+  thoughtEls.clear();
+  toolEls.clear();
+  lastAssistantEl = null;
   scrollToBottom(); // a new turn always jumps to the bottom
 
   promptRunning = true;
@@ -523,10 +674,9 @@ async function send() {
     finishAssistant(res && res.stopReason);
   } catch (e) {
     addMsg("error", "请求失败：" + formatError(e));
-    if (assistantEl && !assistantEl.textContent) assistantEl.remove();
+    finishThoughts();
   } finally {
     promptRunning = false;
-    assistantEl = null;
     $("sendBtn").disabled = false;
     $("cancelBtn").disabled = true;
     $("input").focus();
@@ -534,16 +684,16 @@ async function send() {
 }
 
 function finishAssistant(stopReason) {
-  if (!assistantEl) return;
-  if (assistantFrame !== null) { cancelAnimationFrame(assistantFrame); assistantFrame = null; }
   const follow = isNearBottom();
-  if (assistantRaw) {
-    renderAssistant();
-    if (stopReason && stopReason !== "end_turn") {
-      assistantEl.appendChild(el("span", "stop", `— ${stopReason}`));
-    }
-  } else {
-    assistantEl.remove();
+  // Flush any pending Markdown renders before the turn is declared done.
+  for (const seg of assistantEls.values()) {
+    if (seg._frame != null) { cancelAnimationFrame(seg._frame); seg._frame = null; }
+    if (seg._raw) renderAssistant(seg);
+  }
+  finishThoughts();
+  if (stopReason && stopReason !== "end_turn") {
+    if (lastAssistantEl) lastAssistantEl.appendChild(el("span", "stop", `— ${stopReason}`));
+    else addMsg("system", `— ${stopReason}`);
   }
   if (follow) scrollToBottom();
 }

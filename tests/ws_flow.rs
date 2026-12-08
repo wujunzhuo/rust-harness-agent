@@ -62,6 +62,11 @@ enum Scripted {
         calls: Vec<ScriptedCall>,
         fragment_size: usize,
     },
+    /// Reasoning deltas followed by final text in one response.
+    ReasoningThenText {
+        reasoning: Vec<String>,
+        chunks: Vec<String>,
+    },
     /// Answer with an HTTP error status instead of a stream.
     Status {
         code: u16,
@@ -101,6 +106,14 @@ async fn chat_completions(State(mock): State<MockLlm>, body: String) -> Response
             let events = chunks.iter().map(|c| text_chunk_event(c)).collect();
             sse_response(events, chunk_delay_ms)
         }
+        Some(Scripted::ReasoningThenText { reasoning, chunks }) => {
+            let mut events: Vec<String> = reasoning
+                .iter()
+                .map(|text| reasoning_chunk_event(text))
+                .collect();
+            events.extend(chunks.iter().map(|text| text_chunk_event(text)));
+            sse_response(events, 0)
+        }
         Some(Scripted::ToolCall {
             calls,
             fragment_size,
@@ -125,6 +138,19 @@ fn text_chunk_event(text: &str) -> String {
         "data: {}\n\n",
         json!({
             "choices": [{ "index": 0, "delta": { "content": text }, "finish_reason": null }]
+        })
+    )
+}
+
+fn reasoning_chunk_event(text: &str) -> String {
+    format!(
+        "data: {}\n\n",
+        json!({
+            "choices": [{
+                "index": 0,
+                "delta": { "reasoning_content": text },
+                "finish_reason": null
+            }]
         })
     )
 }
@@ -332,6 +358,22 @@ fn chunks_text(updates: &Updates) -> String {
 
 fn text_block(text: &str) -> ContentBlock {
     ContentBlock::Text(TextContent::new(text))
+}
+
+/// Text of all `agent_thought_chunk` updates received so far.
+fn thoughts_text(updates: &Updates) -> String {
+    updates
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|notification| match &notification.update {
+            SessionUpdate::AgentThoughtChunk(chunk) => match &chunk.content {
+                ContentBlock::Text(text) => Some(text.text.as_str()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
 }
 
 /// All `tool_call` announcements carrying the given status.
@@ -796,6 +838,32 @@ async fn parallel_tool_calls_are_fanned_out_and_reported() {
         .map(|message| message["tool_call_id"].as_str().unwrap())
         .collect();
     assert_eq!(ids, vec!["call_1", "call_2"]);
+}
+
+#[serial]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reasoning_chunks_are_forwarded_as_agent_thoughts() {
+    let env = start_test_env(vec![Scripted::ReasoningThenText {
+        reasoning: vec!["let me ".into(), "think".into()],
+        chunks: vec!["answer".into()],
+    }])
+    .await;
+
+    connect_collecting(&env.ws_url, |cx, updates| {
+        Box::pin(async move {
+            let session_id = authenticate_and_new_session(&cx, TEST_TOKEN).await;
+            let response = cx
+                .send_request(PromptRequest::new(session_id, vec![text_block("go")]))
+                .block_task()
+                .await
+                .unwrap();
+            assert_eq!(response.stop_reason, StopReason::EndTurn);
+            assert_eq!(thoughts_text(&updates), "let me think");
+            assert_eq!(chunks_text(&updates), "answer");
+            Ok(())
+        })
+    })
+    .await;
 }
 
 #[serial]

@@ -12,11 +12,18 @@
 //! Idle sessions expire after a TTL swept by the server's GC task via
 //! [`SessionRegistry::evict_expired`]; a session survives disconnects and can
 //! be reused by reconnecting with its id within the TTL.
+//!
+//! Each session also owns a temporary working directory — the cwd for its
+//! tool subprocesses — created with the session and removed automatically
+//! when the session is dropped or evicted, so it never outlives the
+//! conversation.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use tempfile::TempDir;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -30,6 +37,9 @@ pub enum SessionError {
     NotFound(String),
     #[error("a prompt turn is already in progress for this session")]
     TurnInProgress,
+    /// The per-session temporary working directory could not be created.
+    #[error("cannot create session workdir: {0}")]
+    Workdir(String),
 }
 
 /// Identity of a live prompt turn: a registry-wide increasing id plus its
@@ -58,6 +68,10 @@ struct Session {
     turn: Option<TurnHandle>,
     /// Last activity; the GC evicts sessions idle past the TTL.
     last_seen: Instant,
+    /// Per-session temporary working directory — the cwd for this session's
+    /// tool subprocesses (`bash`). Removed automatically when the session is
+    /// dropped or evicted, so it never outlives the conversation.
+    workdir: TempDir,
 }
 
 #[derive(Debug, Default)]
@@ -79,8 +93,17 @@ impl SessionRegistry {
     }
 
     /// Create a new session under `app_id` and return its id.
-    pub async fn create(&self, app_id: &str) -> String {
+    ///
+    /// Each session owns a temporary working directory (the cwd for its tool
+    /// subprocesses); it is removed when the session is dropped or evicted.
+    pub async fn create(&self, app_id: &str) -> Result<String, SessionError> {
         let id = Uuid::new_v4().to_string();
+        // Created before taking the lock: a filesystem op should not block
+        // the rest of the registry.
+        let workdir = tempfile::Builder::new()
+            .prefix("harness-agent-session-")
+            .tempdir()
+            .map_err(|e| SessionError::Workdir(e.to_string()))?;
         let mut inner = self.inner.lock().await;
         inner.sessions.insert(
             key(app_id, &id),
@@ -88,9 +111,20 @@ impl SessionRegistry {
                 messages: Vec::new(),
                 turn: None,
                 last_seen: Instant::now(),
+                workdir,
             },
         );
-        id
+        Ok(id)
+    }
+
+    /// The session's temporary working directory path, or `None` if the
+    /// session is unknown under `app_id`.
+    pub async fn workdir(&self, app_id: &str, session_id: &str) -> Option<PathBuf> {
+        let inner = self.inner.lock().await;
+        inner
+            .sessions
+            .get(&key(app_id, session_id))
+            .map(|session| session.workdir.path().to_path_buf())
     }
 
     /// Append a message to a session's history (and mark it active).
@@ -224,8 +258,8 @@ mod tests {
     #[tokio::test]
     async fn create_returns_unique_ids() {
         let registry = SessionRegistry::new();
-        let a = registry.create(APP).await;
-        let b = registry.create(APP).await;
+        let a = registry.create(APP).await.unwrap();
+        let b = registry.create(APP).await.unwrap();
         assert_ne!(a, b);
         assert!(registry.history(APP, &a).await.is_some());
     }
@@ -233,7 +267,7 @@ mod tests {
     #[tokio::test]
     async fn append_preserves_order() {
         let registry = SessionRegistry::new();
-        let id = registry.create(APP).await;
+        let id = registry.create(APP).await.unwrap();
         registry.append(APP, &id, ChatMessage::user("q1")).await.unwrap();
         registry
             .append(APP, &id, ChatMessage::assistant("a1"))
@@ -251,7 +285,7 @@ mod tests {
         // The same session id under a different app is a different (unknown)
         // session: cross-app access is structurally impossible.
         let registry = SessionRegistry::new();
-        let id = registry.create("app-a").await;
+        let id = registry.create("app-a").await.unwrap();
         assert!(registry.history("app-b", &id).await.is_none());
         assert_eq!(
             registry
@@ -260,6 +294,23 @@ mod tests {
             Err(SessionError::NotFound(id.clone()))
         );
         assert!(registry.history("app-a", &id).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn session_owns_a_temporary_workdir() {
+        let registry = SessionRegistry::new();
+        let id = registry.create(APP).await.unwrap();
+
+        // The session exposes a real, existing temporary directory.
+        let wd = registry.workdir(APP, &id).await.expect("workdir");
+        assert!(wd.is_dir(), "workdir exists: {wd:?}");
+        // Unknown app/session -> None.
+        assert!(registry.workdir("other-app", &id).await.is_none());
+
+        // Eviction drops the session, which drops its TempDir and removes
+        // the directory from disk.
+        assert_eq!(registry.evict_expired(Duration::ZERO).await, 1);
+        assert!(!wd.exists(), "workdir cleaned up after eviction: {wd:?}");
     }
 
     #[tokio::test]
@@ -279,7 +330,7 @@ mod tests {
     #[tokio::test]
     async fn second_concurrent_turn_is_rejected() {
         let registry = SessionRegistry::new();
-        let id = registry.create(APP).await;
+        let id = registry.create(APP).await.unwrap();
         let first = registry.begin_turn(APP, &id).await.unwrap();
         assert!(!first.token().is_cancelled());
         assert_eq!(
@@ -296,7 +347,7 @@ mod tests {
         // Simulates a turn whose task died without cleanup (connection abort):
         // the token is fired but the slot still references it.
         let registry = SessionRegistry::new();
-        let id = registry.create(APP).await;
+        let id = registry.create(APP).await.unwrap();
         let first = registry.begin_turn(APP, &id).await.unwrap();
         first.token().cancel();
 
@@ -310,7 +361,7 @@ mod tests {
         // Cancel race: turn 1's token fires, turn 2 takes the slot, then
         // turn 1's (still unwinding) end_turn must not clear turn 2.
         let registry = SessionRegistry::new();
-        let id = registry.create(APP).await;
+        let id = registry.create(APP).await.unwrap();
         let first = registry.begin_turn(APP, &id).await.unwrap();
         first.token().cancel();
         let second = registry.begin_turn(APP, &id).await.unwrap();
@@ -329,7 +380,7 @@ mod tests {
     #[tokio::test]
     async fn cancel_fires_inflight_token() {
         let registry = SessionRegistry::new();
-        let id = registry.create(APP).await;
+        let id = registry.create(APP).await.unwrap();
         let turn = registry.begin_turn(APP, &id).await.unwrap();
 
         assert!(registry.cancel(APP, &id).await);
@@ -349,7 +400,7 @@ mod tests {
     #[tokio::test]
     async fn evict_expired_drops_idle_sessions() {
         let registry = SessionRegistry::new();
-        let id = registry.create(APP).await;
+        let id = registry.create(APP).await.unwrap();
         // A zero TTL evicts everything without a live turn.
         assert_eq!(registry.evict_expired(Duration::ZERO).await, 1);
         assert!(registry.history(APP, &id).await.is_none());
@@ -358,8 +409,8 @@ mod tests {
     #[tokio::test]
     async fn evict_expired_keeps_fresh_and_live_turn_sessions() {
         let registry = SessionRegistry::new();
-        let idle = registry.create(APP).await;
-        let busy = registry.create(APP).await;
+        let idle = registry.create(APP).await.unwrap();
+        let busy = registry.create(APP).await.unwrap();
         let turn = registry.begin_turn(APP, &busy).await.unwrap();
 
         // Generous TTL: both sessions are fresh enough to survive.

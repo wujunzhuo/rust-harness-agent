@@ -13,7 +13,7 @@ use serde::Deserialize;
 use crate::context::ContextConfig;
 
 /// Built-in system prompt for apps that do not set one.
-pub const DEFAULT_SYSTEM_PROMPT: &str = "You are a coding agent running on a server. You have tools to read, write and edit files and to run bash commands in the working directory; use them to accomplish tasks and verify your work. Be concise.";
+pub const DEFAULT_SYSTEM_PROMPT: &str = "You are a coding agent running on a server. You have a single `bash` tool: run shell commands in a temporary working directory to read, write and edit files, run programs, and accomplish tasks; verify your work as you go. Be concise.";
 
 /// Default path of the process-level config file (relative to the cwd).
 pub const DEFAULT_CONFIG_PATH: &str = "config.json";
@@ -110,9 +110,6 @@ pub enum ConfigError {
 /// Per-app runtime configuration, from one entry of the apps file.
 #[derive(Debug, Clone)]
 pub struct AppConfig {
-    /// Working directory tools operate in: relative file paths resolve
-    /// against it and `bash` commands run with it as cwd.
-    pub workdir: PathBuf,
     /// Base URL of an OpenAI-compatible API (without the `/chat/completions`
     /// suffix).
     pub llm_base_url: String,
@@ -167,7 +164,6 @@ mod tests {
     #[test]
     fn base_url_trailing_slash_is_normalized() {
         let cfg = AppConfig {
-            workdir: PathBuf::from("/srv/agents/acme"),
             llm_base_url: "https://example.com/v1/".into(),
             llm_api_key: String::new(),
             llm_model: "test-model".into(),

@@ -21,9 +21,9 @@ use tracing::warn;
 use uuid::Uuid;
 
 use agent_client_protocol::v1::schema::{
-    Content, ContentBlock, ContentChunk, Diff, MessageId, SessionId, SessionNotification,
-    SessionUpdate, TextContent, ToolCall, ToolCallContent, ToolCallId, ToolCallLocation,
-    ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind,
+    Content, ContentBlock, ContentChunk, MessageId, SessionId, SessionNotification, SessionUpdate,
+    TextContent, ToolCall, ToolCallContent, ToolCallId, ToolCallStatus, ToolCallUpdate,
+    ToolCallUpdateFields, ToolKind,
 };
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::Client;
@@ -82,9 +82,10 @@ enum StreamEnd {
 /// appended to the session history; the user message stays as the last
 /// entry, so the next prompt continues cleanly.
 ///
-/// All per-app state (LLM client, config, tool context) travels in `bound`,
+/// All per-app state (LLM client, config, tool registry) travels in `bound`,
 /// resolved from the apps file when the connection authenticated; sessions
-/// are addressed by `(bound.app_id, session_id)`.
+/// are addressed by `(bound.app_id, session_id)`. The per-turn [`AppContext`]
+/// (session temp dir + tool registry) is built here from the session.
 pub async fn run_turn(
     cx: &ConnectionTo<Client>,
     sessions: &SessionRegistry,
@@ -97,6 +98,13 @@ pub async fn run_turn(
     sessions
         .append(app_id, session_id, ChatMessage::user(user_text))
         .await?;
+    // Per-turn tool context: this session's temporary working directory plus
+    // the app's tool registry.
+    let workdir = sessions
+        .workdir(app_id, session_id)
+        .await
+        .ok_or_else(|| AgentError::SessionNotFound(session_id.to_string()))?;
+    let ctx = AppContext::new(workdir, bound.tools.clone());
     let session_id = SessionId::from(session_id.to_string());
 
     for _iteration in 0..bound.state.config.max_tool_iterations {
@@ -116,7 +124,7 @@ pub async fn run_turn(
         llm_messages.extend(trim_context(&history, &bound.state.config.context));
 
         // Opening the HTTP stream races cancellation as well.
-        let tool_specs = bound.ctx.tools.openai_specs();
+        let tool_specs = ctx.tools.openai_specs();
         let mut stream = tokio::select! {
             opened = bound.state.llm.stream_chat(&llm_messages, &tool_specs) => opened?,
             _ = token.cancelled() => return Ok(TurnOutcome::Cancelled),
@@ -210,7 +218,7 @@ pub async fn run_turn(
         // ACP `tool_call` / `tool_call_update` notifications.
         let outcomes = run_tool_calls(
             cx,
-            &bound.ctx,
+            &ctx,
             &session_id,
             &calls,
             &token,
@@ -235,10 +243,6 @@ pub async fn run_turn(
     Ok(TurnOutcome::MaxTurnRequests)
 }
 
-/// Largest diff (old/new text) carried in a `tool_call_update`; bigger
-/// results fall back to plain text content.
-const DIFF_MAX_CHARS: usize = 64_000;
-
 /// Longest tool-call title before truncation.
 const TITLE_MAX_CHARS: usize = 80;
 
@@ -260,7 +264,7 @@ async fn run_tool_calls(
     timeout: Duration,
 ) -> Vec<Result<ToolResult, String>> {
     for call in calls {
-        send_tool_call_started(cx, app, session_id, call);
+        send_tool_call_started(cx, session_id, call);
     }
 
     // The callback owns clones of the connection handle and session id, and
@@ -345,16 +349,10 @@ fn parse_arguments(raw: &str) -> Result<serde_json::Value, String> {
 /// Send one `session/update` announcing a tool call (status `in_progress`).
 fn send_tool_call_started(
     cx: &ConnectionTo<Client>,
-    app: &AppContext,
     session_id: &SessionId,
     call: &ToolCallRequest,
 ) {
     let arguments = parse_arguments(&call.arguments).unwrap_or_default();
-    let locations = arguments
-        .get("path")
-        .and_then(serde_json::Value::as_str)
-        .map(|path| vec![ToolCallLocation::new(app.resolve(path))])
-        .unwrap_or_default();
     let tool_call = ToolCall::new(
         ToolCallId::from(call.id.clone()),
         tool_title(&call.name, &arguments),
@@ -362,8 +360,7 @@ fn send_tool_call_started(
     .name(call.name.clone())
     .kind(tool_kind(&call.name))
     .status(ToolCallStatus::InProgress)
-    .raw_input(arguments)
-    .locations(locations);
+    .raw_input(arguments);
     send_session_update(cx, session_id, SessionUpdate::ToolCall(tool_call));
 }
 
@@ -376,28 +373,11 @@ fn send_tool_call_finished(
     result: &Result<ToolResult, String>,
 ) {
     let (status, content, raw_output) = match result {
-        Ok(tool_result) => {
-            let content = match &tool_result.file {
-                Some(file) => match &file.diff {
-                    Some((old_text, new_text))
-                        if fits_diff_limit(old_text.as_deref())
-                            && fits_diff_limit(Some(new_text)) =>
-                    {
-                        vec![ToolCallContent::Diff(
-                            Diff::new(file.path.clone(), new_text.clone())
-                                .old_text(old_text.clone()),
-                        )]
-                    }
-                    _ => vec![text_content(&tool_result.text)],
-                },
-                None => vec![text_content(&tool_result.text)],
-            };
-            (
-                ToolCallStatus::Completed,
-                content,
-                Some(serde_json::json!(tool_result.text)),
-            )
-        }
+        Ok(tool_result) => (
+            ToolCallStatus::Completed,
+            vec![text_content(&tool_result.text)],
+            Some(serde_json::json!(tool_result.text)),
+        ),
         Err(message) => (
             ToolCallStatus::Failed,
             vec![text_content(&format!("error: {message}"))],
@@ -419,12 +399,6 @@ fn send_tool_call_finished(
     );
 }
 
-/// Whether a diff snippet is small enough to render (rather than degrade to
-/// plain text).
-fn fits_diff_limit(text: Option<&str>) -> bool {
-    text.is_none_or(|t| t.chars().count() <= DIFF_MAX_CHARS)
-}
-
 /// A tool result rendered as one text content block.
 fn text_content(text: &str) -> ToolCallContent {
     ToolCallContent::Content(Content::new(ContentBlock::Text(TextContent::new(
@@ -435,9 +409,6 @@ fn text_content(text: &str) -> ToolCallContent {
 /// Human-readable title for a tool call, derived from its arguments.
 fn tool_title(name: &str, arguments: &serde_json::Value) -> String {
     match name {
-        "read" => format!("Read {}", path_arg(arguments)),
-        "write" => format!("Write {}", path_arg(arguments)),
-        "edit" => format!("Edit {}", path_arg(arguments)),
         "bash" => {
             let command = arguments
                 .get("command")
@@ -452,18 +423,9 @@ fn tool_title(name: &str, arguments: &serde_json::Value) -> String {
 /// Map tool names onto ACP `ToolKind`s so clients pick the right icon.
 fn tool_kind(name: &str) -> ToolKind {
     match name {
-        "read" => ToolKind::Read,
-        "write" | "edit" => ToolKind::Edit,
         "bash" => ToolKind::Execute,
         _ => ToolKind::Other,
     }
-}
-
-fn path_arg(arguments: &serde_json::Value) -> &str {
-    arguments
-        .get("path")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("?")
 }
 
 fn truncate_chars(text: &str, max_chars: usize) -> String {
@@ -524,7 +486,7 @@ mod tests {
     fn app_with(tool: impl crate::tools::Tool + 'static) -> AppContext {
         let mut registry = ToolRegistry::new();
         registry.register(Arc::new(tool));
-        AppContext::new(std::env::temp_dir(), registry)
+        AppContext::new(std::env::temp_dir(), Arc::new(registry))
     }
 
     /// Tool that sleeps forever unless the timeout drops it.
@@ -687,15 +649,9 @@ mod tests {
 
     #[test]
     fn titles_and_kinds_follow_the_tool_name() {
-        let args = serde_json::json!({ "path": "src/main.rs", "command": "ls -la" });
-        assert_eq!(tool_title("read", &args), "Read src/main.rs");
-        assert_eq!(tool_title("write", &args), "Write src/main.rs");
-        assert_eq!(tool_title("edit", &args), "Edit src/main.rs");
+        let args = serde_json::json!({ "command": "ls -la" });
         assert_eq!(tool_title("bash", &args), "ls -la");
         assert_eq!(tool_title("echo", &args), "Run echo");
-        assert_eq!(tool_kind("read"), ToolKind::Read);
-        assert_eq!(tool_kind("write"), ToolKind::Edit);
-        assert_eq!(tool_kind("edit"), ToolKind::Edit);
         assert_eq!(tool_kind("bash"), ToolKind::Execute);
         assert_eq!(tool_kind("echo"), ToolKind::Other);
     }

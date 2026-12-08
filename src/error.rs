@@ -46,6 +46,9 @@ pub enum AgentError {
     /// The apps file could not be loaded or failed validation.
     #[error("apps file error: {0}")]
     AppsFile(String),
+    /// A session's temporary working directory could not be created.
+    #[error("session workdir error: {0}")]
+    SessionWorkdir(String),
 }
 
 impl AgentError {
@@ -61,6 +64,7 @@ impl AgentError {
             Self::TurnInProgress => "turn_in_progress",
             Self::Unauthenticated { detail } => detail,
             Self::AppsFile(_) => "apps_file_error",
+            Self::SessionWorkdir(_) => "session_workdir_error",
         }
     }
 
@@ -72,7 +76,8 @@ impl AgentError {
             | Self::LlmAuth
             | Self::LlmProvider { .. }
             | Self::TurnInProgress
-            | Self::AppsFile(_) => ErrorCode::INTERNAL_ERROR,
+            | Self::AppsFile(_)
+            | Self::SessionWorkdir(_) => ErrorCode::INTERNAL_ERROR,
             Self::SessionNotFound(_) => ErrorCode::RESOURCE_NOT_FOUND,
             Self::EmptyPrompt => ErrorCode::INVALID_PARAMS,
             Self::Unauthenticated { .. } => ErrorCode::AUTH_REQUIRED,
@@ -94,7 +99,7 @@ impl From<AgentError> for AcpError {
             } => {
                 data["status"] = json!(status);
             }
-            AgentError::AppsFile(message) => {
+            AgentError::AppsFile(message) | AgentError::SessionWorkdir(message) => {
                 data["message"] = json!(message);
             }
             _ => {}
@@ -108,6 +113,7 @@ impl From<SessionError> for AgentError {
         match err {
             SessionError::NotFound(id) => Self::SessionNotFound(id),
             SessionError::TurnInProgress => Self::TurnInProgress,
+            SessionError::Workdir(msg) => Self::SessionWorkdir(msg),
         }
     }
 }

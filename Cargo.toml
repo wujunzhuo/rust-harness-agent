@@ -9,10 +9,10 @@ license = "MIT"
 # Async trait objects for the Tool trait (object-safe async fn).
 async-trait = "0.1"
 # ACP core protocol types + v1 connection API.
-agent-client-protocol = "5.6"
+agent-client-protocol = "5.7"
 # HTTP/SSE + WebSocket transport. `server` exposes AcpHttpServer (axum router);
 # `client` (HttpClient) is used by the integration tests in tests/ws_flow.rs.
-agent-client-protocol-http = { version = "5.6", features = ["server", "client"] }
+agent-client-protocol-http = { version = "5.7", features = ["server", "client"] }
 # Must match the axum version used by agent-client-protocol-http.
 axum = "0.8"
 bytes = "1"
@@ -41,3 +41,11 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4"] }
 # Provides tokio_util::sync::CancellationToken used to interrupt in-flight turns.
 tokio-util = "0.7"
+# Per-session temporary working directories (cwd for tool subprocesses).
+tempfile = "3"
+
+[dev-dependencies]
+# Serializes the timing-sensitive end-to-end tests in tests/ws_flow.rs, which
+# each spin up a real mock LLM + ACP server; running them in parallel causes
+# CPU contention that makes a few of them flaky.
+serial_test = "3"

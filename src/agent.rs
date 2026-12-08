@@ -35,7 +35,7 @@ use crate::config::AppConfig;
 use crate::error::AgentError;
 use crate::llm::LlmClient;
 use crate::session::SessionRegistry;
-use crate::tools::{AppContext, ToolRegistry};
+use crate::tools::ToolRegistry;
 use crate::turn;
 
 /// The only auth method advertised in `initialize` and expected in
@@ -71,8 +71,9 @@ pub struct BoundApp {
     pub app_id: String,
     /// Per-app LLM client + config.
     pub state: AppState,
-    /// Per-connection tool context (workdir + tool registry).
-    pub ctx: AppContext,
+    /// This app's tool registry, shared across its sessions; the per-turn
+    /// working directory comes from the session, not from here.
+    pub tools: Arc<ToolRegistry>,
 }
 
 impl BoundApp {
@@ -84,7 +85,7 @@ impl BoundApp {
                 llm: LlmClient::new(&config),
                 config: config.clone(),
             },
-            ctx: AppContext::new(config.workdir.clone(), ToolRegistry::with_builtins()),
+            tools: Arc::new(ToolRegistry::with_builtins()),
         }
     }
 }
@@ -114,8 +115,8 @@ impl Drop for TurnGuard {
 /// connection. The component starts unbound: `initialize` works immediately,
 /// everything else requires a successful `authenticate`, which resolves the
 /// connection's app from the apps file and fills the connection's binding
-/// slot. Each connection gets its **own** [`AppContext`] and
-/// [`ToolRegistry`] (per-app isolation — registries are never shared).
+/// slot. Each connection gets its **own** [`ToolRegistry`] (per-app isolation
+/// — registries are never shared).
 pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
     // Per-connection binding slot: empty until `authenticate` succeeds.
     let binding: Arc<Mutex<Option<BoundApp>>> = Arc::new(Mutex::new(None));
@@ -261,7 +262,13 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
                     );
                     return Ok(());
                 };
-                let session_id = new_server.sessions.create(&bound.app_id).await;
+                let session_id = match new_server.sessions.create(&bound.app_id).await {
+                    Ok(session_id) => session_id,
+                    Err(err) => {
+                        let _ = responder.respond_with_error(AgentError::from(err).into());
+                        return Ok(());
+                    }
+                };
                 responder.respond(NewSessionResponse::new(session_id))
             },
             on_receive_request!(),

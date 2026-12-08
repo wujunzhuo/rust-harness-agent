@@ -1,11 +1,11 @@
 //! The tenant apps registry, loaded from a JSON file.
 //!
-//! Architecture: one entry per tenant app (id, shared secret, workdir, LLM
+//! Architecture: one entry per tenant app (id, shared secret, LLM
 //! endpoint/credentials, context limits, iteration budget, system prompt).
 //! The file is re-read on every `authenticate` — the process never caches it,
 //! so operator edits apply to the next connection without a restart. Loading
 //! validates everything up front (unknown fields, duplicate ids/tokens,
-//! missing workdirs) and fails loudly. Secrets are inline in the file
+//! empty tokens) and fails loudly. Secrets are inline in the file
 //! (prototype stage); see the README for the wire format.
 
 use std::collections::HashSet;
@@ -38,8 +38,7 @@ impl AppsRegistry {
     /// Read, parse and validate the apps file at `path`.
     ///
     /// Fails loudly on: unreadable file, malformed JSON, unknown fields, an
-    /// empty app list, duplicate ids or tokens, missing env references and
-    /// workdirs that are not existing directories.
+    /// empty app list, duplicate ids or tokens, and empty or missing tokens.
     pub fn load(path: &Path) -> Result<Self, AppsError> {
         let text = std::fs::read_to_string(path)
             .map_err(|source| AppsError::Io {
@@ -135,7 +134,6 @@ struct AppEntryJson {
     id: String,
     /// Shared secret presented in `authenticate`'s `_meta.token`.
     token: Option<String>,
-    workdir: PathBuf,
     llm: LlmEntryJson,
     #[serde(default)]
     context: ContextEntryJson,
@@ -160,15 +158,6 @@ impl AppEntryJson {
 
     /// Validate the remaining fields and build the runtime config.
     fn into_config(self) -> Result<AppConfig, AppsError> {
-        if !self.workdir.is_dir() {
-            return Err(AppsError::Invalid {
-                app: self.id.clone(),
-                message: format!(
-                    "workdir {} does not exist or is not a directory",
-                    self.workdir.display()
-                ),
-            });
-        }
         if self.llm.base_url.trim().is_empty() {
             return Err(AppsError::Invalid {
                 app: self.id.clone(),
@@ -184,7 +173,6 @@ impl AppEntryJson {
         // Empty API keys are allowed; calls then fail with a mapped auth error.
         let api_key = self.llm.api_key.clone().unwrap_or_default();
         Ok(AppConfig {
-            workdir: self.workdir.clone(),
             llm_base_url: self.llm.base_url.clone(),
             llm_api_key: api_key,
             llm_model: self.llm.model.clone(),
@@ -247,15 +235,10 @@ mod tests {
     use super::*;
     use serde_json::{Value, json};
 
-    fn workdir() -> PathBuf {
-        std::env::temp_dir()
-    }
-
     fn entry_json(id: &str, token: &str) -> Value {
         json!({
             "id": id,
             "token": token,
-            "workdir": workdir(),
             "llm": { "baseUrl": "http://127.0.0.1:9/v1", "model": "m" },
         })
     }
@@ -329,14 +312,6 @@ mod tests {
         entry.as_object_mut().unwrap().remove("token");
         let err = load_from(vec![entry]).unwrap_err();
         assert!(matches!(err, AppsError::BadToken { .. }), "{err}");
-    }
-
-    #[test]
-    fn missing_workdir_is_rejected() {
-        let mut entry = entry_json("a", "x");
-        entry["workdir"] = json!("/nonexistent/path/for/harness-agent-test");
-        let err = load_from(vec![entry]).unwrap_err();
-        assert!(matches!(err, AppsError::Invalid { .. }), "{err}");
     }
 
     #[test]

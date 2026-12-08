@@ -7,100 +7,46 @@
 //!
 //! Each agent instance ("app") owns its own [`ToolRegistry`]: registries are
 //! never global or shared between apps, so two connections cannot influence
-//! each other's tools. [`AppContext`] (working directory + registry) is what
-//! every execution receives.
+//! each other's tools. Every execution receives an [`AppContext`] carrying the
+//! session's temporary working directory and the app's tool registry.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
 
-/// Per-app execution context handed to every tool call.
+/// Per-session execution context handed to every tool call.
 #[derive(Clone)]
 pub struct AppContext {
-    /// Working directory: relative file paths resolve against it and `bash`
-    /// commands run with it as cwd.
+    /// Working directory for tool subprocesses: `bash` commands run with it
+    /// as cwd. This is the session's temporary directory.
     pub workdir: PathBuf,
     /// This app's isolated tool registry.
     pub tools: Arc<ToolRegistry>,
 }
 
 impl AppContext {
-    pub fn new(workdir: impl Into<PathBuf>, tools: ToolRegistry) -> Self {
+    pub fn new(workdir: impl Into<PathBuf>, tools: Arc<ToolRegistry>) -> Self {
         Self {
             workdir: workdir.into(),
-            tools: Arc::new(tools),
-        }
-    }
-
-    /// Resolve a tool-supplied path against the working directory. Absolute
-    /// paths are returned unchanged.
-    pub fn resolve(&self, path: &str) -> PathBuf {
-        let path = Path::new(path);
-        if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            self.workdir.join(path)
+            tools,
         }
     }
 }
 
-/// Outcome of a successful tool call.
+/// Outcome of a successful tool call: text fed back to the model.
 #[derive(Debug, Clone)]
 pub struct ToolResult {
     /// Text fed back to the model as the tool result message.
     pub text: String,
-    /// The file this call touched, if any: drives ACP `locations`
-    /// (follow-along) and diff rendering.
-    pub file: Option<TouchedFile>,
-}
-
-/// A file a tool call read or modified.
-#[derive(Debug, Clone)]
-pub struct TouchedFile {
-    /// Path of the file (resolved against the app workdir).
-    pub path: PathBuf,
-    /// `(old_text, new_text)` snippet pair for diff rendering; `None` for
-    /// read-only touches.
-    pub diff: Option<(Option<String>, String)>,
 }
 
 impl ToolResult {
-    /// A text-only result (e.g. `bash` output).
+    /// A text result (e.g. `bash` output).
     pub fn text(text: impl Into<String>) -> Self {
-        Self {
-            text: text.into(),
-            file: None,
-        }
-    }
-
-    /// A result that touched `path` without changing it (e.g. `read`).
-    pub fn read(path: impl Into<PathBuf>, text: impl Into<String>) -> Self {
-        Self {
-            text: text.into(),
-            file: Some(TouchedFile {
-                path: path.into(),
-                diff: None,
-            }),
-        }
-    }
-
-    /// A result that modified `path`. `diff` is `(old_text, new_text)` for
-    /// rendering; `old_text: None` means the file did not exist before.
-    pub fn modify(
-        path: impl Into<PathBuf>,
-        text: impl Into<String>,
-        diff: (Option<String>, String),
-    ) -> Self {
-        Self {
-            text: text.into(),
-            file: Some(TouchedFile {
-                path: path.into(),
-                diff: Some(diff),
-            }),
-        }
+        Self { text: text.into() }
     }
 }
 
@@ -157,13 +103,10 @@ impl ToolRegistry {
         Self::default()
     }
 
-    /// Registry preloaded with the built-in tools (`read`, `write`, `edit`,
-    /// `bash` — see [`crate::builtin`]).
+    /// Registry preloaded with the built-in tools (`bash` — see
+    /// [`crate::builtin`]).
     pub fn with_builtins() -> Self {
         let mut registry = Self::new();
-        registry.register(Arc::new(crate::builtin::ReadTool));
-        registry.register(Arc::new(crate::builtin::WriteTool));
-        registry.register(Arc::new(crate::builtin::EditTool));
         registry.register(Arc::new(crate::builtin::BashTool));
         registry
     }
@@ -233,7 +176,7 @@ mod tests {
     fn echo_app() -> AppContext {
         let mut registry = ToolRegistry::new();
         registry.register(Arc::new(EchoTool));
-        AppContext::new("/work", registry)
+        AppContext::new("/work", Arc::new(registry))
     }
 
     #[tokio::test]
@@ -245,7 +188,6 @@ mod tests {
             .await
             .expect("echo should succeed");
         assert_eq!(out.text, r#"{"echoed":"hello"}"#);
-        assert!(out.file.is_none());
 
         let err = tool.execute(json!({}), &app).await.unwrap_err();
         assert!(err.contains("message"));
@@ -265,13 +207,5 @@ mod tests {
         );
         assert!(registry.get("echo").is_some());
         assert!(registry.get("missing").is_none());
-    }
-
-    #[test]
-    fn app_context_resolves_paths_against_workdir() {
-        let app = echo_app();
-        assert_eq!(app.resolve("src/main.rs"), PathBuf::from("/work/src/main.rs"));
-        assert_eq!(app.resolve("/etc/hosts"), PathBuf::from("/etc/hosts"));
-        assert_eq!(app.resolve("./a/../b"), PathBuf::from("/work/a/../b"));
     }
 }

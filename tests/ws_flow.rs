@@ -8,7 +8,7 @@
 //! reconnects).
 
 use std::collections::VecDeque;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -25,12 +25,13 @@ use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::{
     AuthenticateRequest, AuthMethod, AuthMethodId, CancelNotification, ContentBlock,
     InitializeRequest, NewSessionRequest, PromptRequest, SessionId, SessionNotification,
-    SessionUpdate, StopReason, TextContent, ToolCall, ToolCallContent, ToolCallId, ToolCallStatus,
+    SessionUpdate, StopReason, TextContent, ToolCall, ToolCallId, ToolCallStatus,
     ToolCallUpdate, ToolKind,
 };
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::{Agent, Client, on_receive_notification};
 use agent_client_protocol_http::{AcpHttpServer, HttpClient};
+use serial_test::serial;
 
 use harness_agent::agent::{ServerCtx, build_agent};
 use harness_agent::session::SessionRegistry;
@@ -226,11 +227,10 @@ struct TestEnv {
 const TEST_TOKEN: &str = "test-token";
 
 /// One apps-file entry pointing at a mock LLM.
-fn app_spec(id: &str, token: &str, workdir: &Path, base_url: &str) -> Value {
+fn app_spec(id: &str, token: &str, base_url: &str) -> Value {
     json!({
         "id": id,
         "token": token,
-        "workdir": workdir,
         "llm": { "baseUrl": base_url, "model": "mock-model", "apiKey": "test-key" },
     })
 }
@@ -242,9 +242,9 @@ fn write_apps_file(apps: Vec<Value>) -> PathBuf {
     path
 }
 
-async fn start_test_env(script: Vec<Scripted>, workdir: PathBuf) -> TestEnv {
+async fn start_test_env(script: Vec<Scripted>) -> TestEnv {
     let (llm_base_url, mock) = start_mock_llm(script).await;
-    let apps_file = write_apps_file(vec![app_spec("test", TEST_TOKEN, &workdir, &llm_base_url)]);
+    let apps_file = write_apps_file(vec![app_spec("test", TEST_TOKEN, &llm_base_url)]);
     let ws_url = start_acp_server(apps_file).await;
     TestEnv { ws_url, mock }
 }
@@ -402,9 +402,10 @@ async fn authenticate_and_new_session(cx: &ConnectionTo<Agent>, token: &str) -> 
 // Tests
 // ---------------------------------------------------------------------------
 
+#[serial]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn initialize_advertises_minimal_capabilities() {
-    let env = start_test_env(vec![], std::env::temp_dir()).await;
+    let env = start_test_env(vec![]).await;
     connect_collecting(&env.ws_url, |cx, _updates| {
         Box::pin(async move {
             let init = cx
@@ -467,6 +468,7 @@ async fn initialize_advertises_minimal_capabilities() {
     .await;
 }
 
+#[serial]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn prompt_streams_chunks_and_keeps_multi_turn_history() {
     let env = start_test_env(vec![
@@ -478,7 +480,7 @@ async fn prompt_streams_chunks_and_keeps_multi_turn_history() {
             chunks: vec!["second turn ok".into()],
             chunk_delay_ms: 0,
         },
-    ], std::env::temp_dir())
+    ])
     .await;
 
     connect_collecting(&env.ws_url, |cx, updates| {
@@ -528,6 +530,7 @@ async fn prompt_streams_chunks_and_keeps_multi_turn_history() {
     assert_eq!(messages[3], json!({ "role": "user", "content": "again" }));
 }
 
+#[serial]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancel_interrupts_stream_and_reports_cancelled() {
     // 30 chunks at 150ms apart: plenty of time to cancel mid-stream.
@@ -536,7 +539,6 @@ async fn cancel_interrupts_stream_and_reports_cancelled() {
             chunks: (0..30).map(|i| format!("chunk-{i} ")).collect(),
             chunk_delay_ms: 150,
         }],
-        std::env::temp_dir(),
     )
     .await;
 
@@ -581,6 +583,7 @@ async fn cancel_interrupts_stream_and_reports_cancelled() {
     .await;
 }
 
+#[serial]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rate_limit_maps_to_identifiable_jsonrpc_error() {
     let env = start_test_env(
@@ -588,7 +591,6 @@ async fn rate_limit_maps_to_identifiable_jsonrpc_error() {
             code: 429,
             retry_after_secs: Some(2),
         }],
-        std::env::temp_dir(),
     )
     .await;
 
@@ -615,35 +617,25 @@ async fn rate_limit_maps_to_identifiable_jsonrpc_error() {
     .await;
 }
 
+#[serial]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tool_calls_are_executed_and_fed_back() {
-    // The built-in `write` tool runs server-side; relative paths resolve
-    // against the app workdir, which this test pins to a fresh temp dir.
-    let workdir = std::env::temp_dir().join(format!("harness-agent-e2e-{}", uuid_like_id()));
-    std::fs::create_dir_all(&workdir).unwrap();
-    let target = workdir.join("notes").join("hello.txt");
-
-    let env = start_test_env(
-        vec![
-            Scripted::ToolCall {
-                calls: vec![ScriptedCall {
-                    id: "call_1".into(),
-                    name: "write".into(),
-                    arguments: json!({
-                        "path": "notes/hello.txt",
-                        "content": "hello from tool",
-                    })
-                    .to_string(),
-                }],
-                fragment_size: 5,
-            },
-            Scripted::Text {
-                chunks: vec!["done via tool".into()],
-                chunk_delay_ms: 0,
-            },
-        ],
-        workdir.clone(),
-    )
+    // The built-in `bash` tool runs server-side in the session's temporary
+    // working directory; its stdout is fed back to the model.
+    let env = start_test_env(vec![
+        Scripted::ToolCall {
+            calls: vec![ScriptedCall {
+                id: "call_1".into(),
+                name: "bash".into(),
+                arguments: json!({ "command": "echo hello from tool" }).to_string(),
+            }],
+            fragment_size: 5,
+        },
+        Scripted::Text {
+            chunks: vec!["done via tool".into()],
+            chunk_delay_ms: 0,
+        },
+    ])
     .await;
 
     connect_collecting(&env.ws_url, |cx, updates| {
@@ -652,7 +644,7 @@ async fn tool_calls_are_executed_and_fed_back() {
             let response = cx
                 .send_request(PromptRequest::new(
                     session_id.clone(),
-                    vec![text_block("use the write tool")],
+                    vec![text_block("use the bash tool")],
                 ))
                 .block_task()
                 .await
@@ -661,64 +653,47 @@ async fn tool_calls_are_executed_and_fed_back() {
             assert_eq!(chunks_text(&updates), "done via tool");
 
             // ACP progress reporting: the call is announced as `in_progress`
-            // and completed with a diff, so client SDKs can render it.
+            // and completed with text content, so client SDKs can render it.
             let started = tool_calls_with_status(&updates, ToolCallStatus::InProgress);
             assert_eq!(started.len(), 1, "one tool_call announcement");
             let announced = &started[0];
             assert_eq!(announced.tool_call_id, ToolCallId::from("call_1"));
-            assert_eq!(announced.name.as_deref(), Some("write"));
-            assert_eq!(announced.kind, ToolKind::Edit);
+            assert_eq!(announced.name.as_deref(), Some("bash"));
+            assert_eq!(announced.kind, ToolKind::Execute);
             assert_eq!(
-                announced.raw_input.as_ref().unwrap()["path"],
-                json!("notes/hello.txt")
-            );
-            assert!(
-                announced
-                    .locations
-                    .iter()
-                    .any(|loc| loc.path.ends_with("notes/hello.txt")),
-                "locations carry the resolved path: {:?}",
-                announced.locations
+                announced.raw_input.as_ref().unwrap()["command"],
+                json!("echo hello from tool")
             );
 
             let updates_for_call = tool_call_updates(&updates, "call_1");
             assert_eq!(updates_for_call.len(), 1, "one completion update");
             let completion = &updates_for_call[0];
             assert_eq!(completion.fields.status, Some(ToolCallStatus::Completed));
+            let contents = completion
+                .fields
+                .content
+                .as_ref()
+                .expect("completion has content");
+            let rendered = serde_json::to_string(contents).unwrap_or_default();
             assert!(
-                completion.fields.content.as_ref().is_some_and(|contents| {
-                    contents.iter().any(|content| match content {
-                        ToolCallContent::Diff(diff) => {
-                            diff.path.ends_with("notes/hello.txt")
-                                && diff.new_text == "hello from tool"
-                        }
-                        _ => false,
-                    })
-                }),
-                "completion carries a diff: {:?}",
-                completion.fields.content
+                rendered.contains("hello from tool"),
+                "completion carries the tool output: {rendered}"
             );
             Ok(())
         })
     })
     .await;
 
-    // The tool actually ran on the server: the file exists under the workdir.
-    assert_eq!(
-        std::fs::read_to_string(&target).unwrap(),
-        "hello from tool"
-    );
-
     let requests = env.mock.requests.lock().unwrap();
     assert_eq!(requests.len(), 2, "tool call must trigger a second LLM call");
 
-    // First request advertised the four built-in tools.
+    // First request advertised the single built-in tool.
     let tools = requests[0]["tools"].as_array().unwrap();
     let names: Vec<&str> = tools
         .iter()
         .map(|t| t["function"]["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names, vec!["bash", "edit", "read", "write"]);
+    assert_eq!(names, vec!["bash"]);
 
     // Second request carried the assistant tool-call + tool result messages.
     let messages = requests[1]["messages"].as_array().unwrap();
@@ -727,7 +702,7 @@ async fn tool_calls_are_executed_and_fed_back() {
         .find(|m| m["role"] == "assistant" && m["tool_calls"].is_array())
         .expect("assistant tool-call message");
     assert_eq!(assistant["tool_calls"][0]["id"], json!("call_1"));
-    assert_eq!(assistant["tool_calls"][0]["function"]["name"], json!("write"));
+    assert_eq!(assistant["tool_calls"][0]["function"]["name"], json!("bash"));
 
     let tool_result = messages
         .iter()
@@ -738,44 +713,37 @@ async fn tool_calls_are_executed_and_fed_back() {
         tool_result["content"]
             .as_str()
             .unwrap()
-            .contains("Created"),
-        "tool result should confirm creation, got: {tool_result}"
+            .contains("hello from tool"),
+        "tool result should carry the command output, got: {tool_result}"
     );
-
-    let _ = std::fs::remove_dir_all(&workdir);
 }
 
+#[serial]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn parallel_tool_calls_are_fanned_out_and_reported() {
-    let workdir = std::env::temp_dir().join(format!("harness-agent-e2e-{}", uuid_like_id()));
-    std::fs::create_dir_all(&workdir).unwrap();
-
-    let env = start_test_env(
-        vec![
-            // Two independent write calls in a single LLM response: the
-            // agent must fan them out in parallel and report both.
-            Scripted::ToolCall {
-                calls: vec![
-                    ScriptedCall {
-                        id: "call_1".into(),
-                        name: "write".into(),
-                        arguments: json!({ "path": "a.txt", "content": "A" }).to_string(),
-                    },
-                    ScriptedCall {
-                        id: "call_2".into(),
-                        name: "write".into(),
-                        arguments: json!({ "path": "b.txt", "content": "B" }).to_string(),
-                    },
-                ],
-                fragment_size: 7,
-            },
-            Scripted::Text {
-                chunks: vec!["both written".into()],
-                chunk_delay_ms: 0,
-            },
-        ],
-        workdir.clone(),
-    )
+    // Two independent `bash` calls in a single LLM response: the
+    // agent must fan them out in parallel and report both.
+    let env = start_test_env(vec![
+        Scripted::ToolCall {
+            calls: vec![
+                ScriptedCall {
+                    id: "call_1".into(),
+                    name: "bash".into(),
+                    arguments: json!({ "command": "echo A" }).to_string(),
+                },
+                ScriptedCall {
+                    id: "call_2".into(),
+                    name: "bash".into(),
+                    arguments: json!({ "command": "echo B" }).to_string(),
+                },
+            ],
+            fragment_size: 7,
+        },
+        Scripted::Text {
+            chunks: vec!["both done".into()],
+            chunk_delay_ms: 0,
+        },
+    ])
     .await;
 
     connect_collecting(&env.ws_url, |cx, updates| {
@@ -784,13 +752,13 @@ async fn parallel_tool_calls_are_fanned_out_and_reported() {
             let response = cx
                 .send_request(PromptRequest::new(
                     session_id.clone(),
-                    vec![text_block("write two files")],
+                    vec![text_block("run two commands")],
                 ))
                 .block_task()
                 .await
                 .unwrap();
             assert_eq!(response.stop_reason, StopReason::EndTurn);
-            assert_eq!(chunks_text(&updates), "both written");
+            assert_eq!(chunks_text(&updates), "both done");
 
             // Both calls announced and completed over ACP.
             let started = tool_calls_with_status(&updates, ToolCallStatus::InProgress);
@@ -813,10 +781,6 @@ async fn parallel_tool_calls_are_fanned_out_and_reported() {
     })
     .await;
 
-    // Both files landed in the workdir.
-    assert_eq!(std::fs::read_to_string(workdir.join("a.txt")).unwrap(), "A");
-    assert_eq!(std::fs::read_to_string(workdir.join("b.txt")).unwrap(), "B");
-
     // Both results were fed back to the LLM, in call order.
     let requests = env.mock.requests.lock().unwrap();
     assert_eq!(requests.len(), 2);
@@ -831,17 +795,16 @@ async fn parallel_tool_calls_are_fanned_out_and_reported() {
         .map(|message| message["tool_call_id"].as_str().unwrap())
         .collect();
     assert_eq!(ids, vec!["call_1", "call_2"]);
-
-    let _ = std::fs::remove_dir_all(&workdir);
 }
 
 // ---------------------------------------------------------------------------
 // Multi-tenancy: the authenticate gate
 // ---------------------------------------------------------------------------
 
+#[serial]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unauthenticated_session_methods_are_rejected() {
-    let env = start_test_env(vec![], std::env::temp_dir()).await;
+    let env = start_test_env(vec![]).await;
     connect_collecting(&env.ws_url, |cx, _updates| {
         Box::pin(async move {
             cx.send_request(InitializeRequest::new(ProtocolVersion::V1))
@@ -877,9 +840,10 @@ async fn unauthenticated_session_methods_are_rejected() {
     .await;
 }
 
+#[serial]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn authenticate_rejects_bad_tokens() {
-    let env = start_test_env(vec![], std::env::temp_dir()).await;
+    let env = start_test_env(vec![]).await;
     connect_collecting(&env.ws_url, |cx, _updates| {
         Box::pin(async move {
             cx.send_request(InitializeRequest::new(ProtocolVersion::V1))
@@ -944,6 +908,7 @@ async fn authenticate_rejects_bad_tokens() {
     .await;
 }
 
+#[serial]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sessions_are_isolated_between_apps() {
     let (base_url_a, mock_a) = start_mock_llm(vec![Scripted::Text {
@@ -957,8 +922,8 @@ async fn sessions_are_isolated_between_apps() {
     }])
     .await;
     let apps_file = write_apps_file(vec![
-        app_spec("app-a", "token-a", &std::env::temp_dir(), &base_url_a),
-        app_spec("app-b", "token-b", &std::env::temp_dir(), &base_url_b),
+        app_spec("app-a", "token-a", &base_url_a),
+        app_spec("app-b", "token-b", &base_url_b),
     ]);
     let ws_url = start_acp_server(apps_file).await;
 
@@ -1032,6 +997,7 @@ async fn sessions_are_isolated_between_apps() {
     assert_eq!(mock_b.requests.lock().unwrap().len(), 1);
 }
 
+#[serial]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn session_survives_reconnect_within_ttl() {
     let env = start_test_env(
@@ -1045,7 +1011,6 @@ async fn session_survives_reconnect_within_ttl() {
                 chunk_delay_ms: 0,
             },
         ],
-        std::env::temp_dir(),
     )
     .await;
 

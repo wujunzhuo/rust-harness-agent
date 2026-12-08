@@ -20,19 +20,22 @@ use tokio_util::sync::CancellationToken;
 use tracing::warn;
 use uuid::Uuid;
 
+use agent_client_protocol::Client;
+use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
     Content, ContentBlock, ContentChunk, MessageId, SessionId, SessionNotification, SessionUpdate,
     TextContent, ToolCall, ToolCallContent, ToolCallId, ToolCallStatus, ToolCallUpdate,
     ToolCallUpdateFields, ToolKind,
 };
-use agent_client_protocol::v1::ConnectionTo;
-use agent_client_protocol::Client;
 
 use crate::agent::BoundApp;
-use crate::context::{ChatMessage, ToolCallRequest, trim_context};
+use crate::artifacts;
+use crate::context::{ChatMessage, ContextConfig, ToolCallRequest};
 use crate::error::AgentError;
 use crate::llm::LlmDelta;
+use crate::prompt::{Prepared, build_prompt};
 use crate::session::SessionRegistry;
+use crate::tokens::TokenCounter;
 use crate::tools::{AppContext, ToolResult};
 
 /// Why a turn ended. Maps 1:1 onto an ACP `StopReason`.
@@ -106,27 +109,38 @@ pub async fn run_turn(
         .ok_or_else(|| AgentError::SessionNotFound(session_id.to_string()))?;
     let ctx = AppContext::new(workdir, bound.tools.clone());
     let session_id = SessionId::from(session_id.to_string());
+    let context_cfg = &bound.state.config.context;
+    let counter = TokenCounter::new(context_cfg.tokenizer);
+    let tool_specs = ctx.tools.openai_specs();
+    // Tool definitions count against the model window too.
+    let tool_tokens = counter.count(&serde_json::to_string(&tool_specs).unwrap_or_default());
 
     for _iteration in 0..bound.state.config.max_tool_iterations {
         if token.is_cancelled() {
             return Ok(TurnOutcome::Cancelled);
         }
 
-        // Context v1: system prompt + the most recent turns that fit the
-        // token budget (no compression).
-        let history = sessions
-            .history(app_id, &session_id.0)
-            .await
-            .ok_or_else(|| AgentError::SessionNotFound(session_id.to_string()))?;
-        let mut llm_messages = vec![ChatMessage::system(
-            bound.state.config.system_prompt.clone(),
-        )];
-        llm_messages.extend(trim_context(&history, &bound.state.config.context));
+        // Exact budget, tool-result elision, summary checkpoint, hard trim.
+        let prepared = build_prompt(
+            context_cfg,
+            &bound.state.config.system_prompt,
+            tool_tokens,
+            &bound.state.llm,
+            bound.state.config.llm_timeout,
+            sessions,
+            app_id,
+            &session_id.0,
+            &token,
+        )
+        .await?;
+        let llm_messages = match prepared {
+            Prepared::Prompt(messages) => messages,
+            Prepared::Cancelled => return Ok(TurnOutcome::Cancelled),
+        };
 
         // Opening the HTTP stream races cancellation as well.
-        let tool_specs = ctx.tools.openai_specs();
         let mut stream = tokio::select! {
-            opened = bound.state.llm.stream_chat(&llm_messages, &tool_specs) => opened?,
+            opened = bound.state.llm.stream_chat(llm_messages, &tool_specs) => opened?,
             _ = token.cancelled() => return Ok(TurnOutcome::Cancelled),
         };
 
@@ -229,13 +243,33 @@ pub async fn run_turn(
             return Ok(TurnOutcome::Cancelled);
         }
         for (call, outcome) in calls.iter().zip(outcomes) {
-            let text = match outcome {
-                Ok(result) => result.text,
-                Err(message) => format!("error: {message}"),
+            let message = match outcome {
+                Ok(result) => {
+                    // Full output stays on disk; only a preview enters context.
+                    let (text, reference, total_chars) = externalize_tool_result(
+                        &counter,
+                        context_cfg,
+                        &ctx.workdir,
+                        &call.name,
+                        result.text,
+                    )
+                    .await;
+                    match reference {
+                        Some(reference) => ChatMessage::tool_with_ref(
+                            &call.id,
+                            &call.name,
+                            text,
+                            reference,
+                            total_chars.unwrap_or(0),
+                        ),
+                        None => ChatMessage::tool(&call.id, &call.name, text),
+                    }
+                }
+                Err(message) => {
+                    ChatMessage::tool(&call.id, &call.name, format!("error: {message}"))
+                }
             };
-            sessions
-                .append(app_id, &session_id.0, ChatMessage::tool(&call.id, &call.name, text))
-                .await?;
+            sessions.append(app_id, &session_id.0, message).await?;
         }
     }
 
@@ -336,6 +370,37 @@ async fn execute_one(
     }
 }
 
+/// Keep oversized tool output out of the prompt.
+///
+/// Returns `(content_for_context, artifact_ref, total_chars)`. Small results
+/// (and `tool_result_get` itself, which is already paged) pass through. Large
+/// results are written to the session artifact store and replaced by a
+/// token-bounded preview that tells the model how to fetch the rest.
+async fn externalize_tool_result(
+    counter: &TokenCounter,
+    cfg: &ContextConfig,
+    workdir: &std::path::Path,
+    tool_name: &str,
+    text: String,
+) -> (String, Option<String>, Option<usize>) {
+    if tool_name == "tool_result_get" || counter.count(&text) <= cfg.tool_externalize_tokens {
+        return (text, None, None);
+    }
+    let total_chars = text.chars().count();
+    let reference = artifacts::new_ref();
+    if let Err(err) = artifacts::store(workdir, &reference, &text).await {
+        warn!(err = %err, "failed to externalize tool result; keeping it inline");
+        return (text, None, None);
+    }
+    let preview = counter.truncate(&text, cfg.tool_preview_tokens);
+    let omitted = total_chars.saturating_sub(preview.chars().count());
+    let content = format!(
+        "{preview}\n\n[... {omitted} characters omitted. Full output stored as \
+         ref={reference}; call tool_result_get with this ref to read more.]"
+    );
+    (content, Some(reference), Some(total_chars))
+}
+
 /// Parse accumulated argument fragments. Empty arguments mean "no arguments"
 /// (valid for argument-less tools); anything else must be JSON.
 fn parse_arguments(raw: &str) -> Result<serde_json::Value, String> {
@@ -401,9 +466,7 @@ fn send_tool_call_finished(
 
 /// A tool result rendered as one text content block.
 fn text_content(text: &str) -> ToolCallContent {
-    ToolCallContent::Content(Content::new(ContentBlock::Text(TextContent::new(
-        text,
-    ))))
+    ToolCallContent::Content(Content::new(ContentBlock::Text(TextContent::new(text))))
 }
 
 /// Human-readable title for a tool call, derived from its arguments.
@@ -457,11 +520,7 @@ fn send_chunk(
 
 /// Send one `session/update`. A failed send means the connection is dying;
 /// log and keep going — the final response will surface it.
-fn send_session_update(
-    cx: &ConnectionTo<Client>,
-    session_id: &SessionId,
-    update: SessionUpdate,
-) {
+fn send_session_update(cx: &ConnectionTo<Client>, session_id: &SessionId, update: SessionUpdate) {
     let notification = SessionNotification::new(session_id.clone(), update);
     if let Err(err) = cx.send_notification(notification) {
         warn!(err = ?err, "failed to send session/update notification");
@@ -472,8 +531,8 @@ fn send_session_update(
 mod tests {
     use super::*;
     use crate::tools::ToolRegistry;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn call(id: &str, name: &str, arguments: &str) -> ToolCallRequest {
         ToolCallRequest {
@@ -598,19 +657,10 @@ mod tests {
         // the loop actually runs them concurrently.
         let barrier = Arc::new(tokio::sync::Barrier::new(2));
         let app = app_with(BarrierTool(barrier));
-        let calls = vec![
-            call("c1", "barrier", "{}"),
-            call("c2", "barrier", "{}"),
-        ];
+        let calls = vec![call("c1", "barrier", "{}"), call("c2", "barrier", "{}")];
         let token = CancellationToken::new();
-        let outcomes = execute_tool_calls(
-            &app,
-            &calls,
-            &token,
-            Duration::from_secs(10),
-            |_, _| {},
-        )
-        .await;
+        let outcomes =
+            execute_tool_calls(&app, &calls, &token, Duration::from_secs(10), |_, _| {}).await;
         assert!(
             outcomes.iter().all(|outcome| outcome.is_ok()),
             "{outcomes:?}"
@@ -626,16 +676,11 @@ mod tests {
 
         let fired = Arc::new(AtomicUsize::new(0));
         let counter = fired.clone();
-        let outcomes = execute_tool_calls(
-            &app,
-            &calls,
-            &token,
-            Duration::from_secs(5),
-            move |_, _| {
+        let outcomes =
+            execute_tool_calls(&app, &calls, &token, Duration::from_secs(5), move |_, _| {
                 counter.fetch_add(1, Ordering::SeqCst);
-            },
-        )
-        .await;
+            })
+            .await;
 
         assert!(outcomes.iter().all(|outcome| outcome.is_err()));
         assert_eq!(
@@ -654,5 +699,61 @@ mod tests {
         assert_eq!(tool_title("echo", &args), "Run echo");
         assert_eq!(tool_kind("bash"), ToolKind::Execute);
         assert_eq!(tool_kind("echo"), ToolKind::Other);
+    }
+
+    // -- tool result externalization -----------------------------------------
+
+    fn externalize_cfg() -> ContextConfig {
+        ContextConfig {
+            tool_preview_tokens: 20,
+            tool_externalize_tokens: 40,
+            ..ContextConfig::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn large_tool_results_are_externalized_with_a_preview_and_ref() {
+        let dir = tempfile::tempdir().unwrap();
+        let counter = TokenCounter::new(crate::tokens::TokenizerKind::Cl100kBase);
+        let text = "word ".repeat(200);
+        let total_chars = text.chars().count();
+        let (preview, reference, total) = externalize_tool_result(
+            &counter,
+            &externalize_cfg(),
+            dir.path(),
+            "bash",
+            text.clone(),
+        )
+        .await;
+        let reference = reference.expect("large result gets a ref");
+        assert_eq!(total, Some(total_chars));
+        assert!(preview.contains(&format!("ref={reference}")));
+        assert!(preview.contains("characters omitted"));
+
+        let stored = crate::artifacts::load_slice(dir.path(), &reference, 0, total_chars)
+            .await
+            .unwrap();
+        assert_eq!(stored.text, text);
+    }
+
+    #[tokio::test]
+    async fn small_results_and_tool_result_get_stay_inline() {
+        let dir = tempfile::tempdir().unwrap();
+        let counter = TokenCounter::new(crate::tokens::TokenizerKind::Cl100kBase);
+        let cfg = externalize_cfg();
+
+        let (small, reference, total) =
+            externalize_tool_result(&counter, &cfg, dir.path(), "bash", "ok".into()).await;
+        assert_eq!(small, "ok");
+        assert!(reference.is_none());
+        assert!(total.is_none());
+
+        // A paged read is already bounded; do not externalize it again.
+        let paged = "word ".repeat(200);
+        let (kept, reference, _) =
+            externalize_tool_result(&counter, &cfg, dir.path(), "tool_result_get", paged.clone())
+                .await;
+        assert_eq!(kept, paged);
+        assert!(reference.is_none());
     }
 }

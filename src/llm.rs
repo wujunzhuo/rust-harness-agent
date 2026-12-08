@@ -11,8 +11,10 @@
 //! and `tokio::time::timeout` in [`crate::turn`].
 
 use std::pin::Pin;
+use std::task::{Context as TaskContext, Poll};
 use std::time::Duration;
 
+use bytes::Bytes;
 use futures::Stream;
 use futures::stream::{StreamExt, unfold};
 use reqwest::Client;
@@ -72,22 +74,31 @@ impl LlmClient {
     /// generic).
     pub async fn stream_chat(
         &self,
-        messages: &[ChatMessage],
+        messages: Vec<ChatMessage>,
         tools: &[Value],
     ) -> Result<Pin<Box<dyn Stream<Item = Result<LlmDelta, AgentError>> + Send>>, AgentError> {
-        let mut body = json!({
-            "model": self.config.llm_model,
-            "messages": openai_messages(messages),
-            "stream": true,
-        });
-        if !tools.is_empty() {
-            body["tools"] = json!(tools);
-        }
+        self.stream_chat_with(messages, tools, None).await
+    }
 
+    /// Like [`Self::stream_chat`], optionally bounding the reply length.
+    ///
+    /// The request body is produced as a stream (one JSON-encoded message per
+    /// chunk) instead of one giant `Value`, so 128k+ prompts do not require a
+    /// second full-size buffer. The request is sent with
+    /// `Transfer-Encoding: chunked`.
+    pub async fn stream_chat_with(
+        &self,
+        messages: Vec<ChatMessage>,
+        tools: &[Value],
+        max_tokens: Option<u32>,
+    ) -> Result<Pin<Box<dyn Stream<Item = Result<LlmDelta, AgentError>> + Send>>, AgentError> {
+        let body = PromptBody::new(&self.config.llm_model, messages, tools, max_tokens);
         let mut request = self
             .http
             .post(self.config.chat_completions_url())
-            .json(&body);
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .header(reqwest::header::ACCEPT, "text/event-stream")
+            .body(reqwest::Body::wrap_stream(body));
         if !self.config.llm_api_key.is_empty() {
             request = request.bearer_auth(&self.config.llm_api_key);
         }
@@ -108,22 +119,43 @@ impl LlmClient {
         if !status.is_success() {
             let detail = response.text().await.unwrap_or_default();
             let detail = detail.chars().take(500).collect::<String>();
-            return Err(if status == StatusCode::UNAUTHORIZED
-                || status == StatusCode::FORBIDDEN
-            {
-                AgentError::LlmAuth
-            } else {
-                AgentError::LlmProvider {
-                    message: format!("HTTP {status}: {detail}"),
-                    status: Some(status.as_u16()),
-                }
-            });
+            return Err(
+                if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+                    AgentError::LlmAuth
+                } else {
+                    AgentError::LlmProvider {
+                        message: format!("HTTP {status}: {detail}"),
+                        status: Some(status.as_u16()),
+                    }
+                },
+            );
         }
 
         Ok(Box::pin(unfold(
             SseState::new(response.bytes_stream()),
             |mut state| async move { state.next_item().await.map(|item| (item, state)) },
         )))
+    }
+
+    /// Non-streaming convenience: consume a streamed completion and return the
+    /// accumulated assistant text. Used for context summaries. Dropping the
+    /// returned future aborts the underlying request.
+    pub async fn complete(
+        &self,
+        messages: Vec<ChatMessage>,
+        max_tokens: u32,
+    ) -> Result<String, AgentError> {
+        let mut stream = self
+            .stream_chat_with(messages, &[], Some(max_tokens))
+            .await?;
+        let mut text = String::new();
+        while let Some(item) = stream.next().await {
+            match item? {
+                LlmDelta::Text(chunk) => text.push_str(&chunk),
+                LlmDelta::ToolCallStart { .. } | LlmDelta::ToolCallArguments { .. } => {}
+            }
+        }
+        Ok(text)
     }
 }
 
@@ -142,39 +174,109 @@ fn classify_transport(err: reqwest::Error) -> AgentError {
 // Request serialization
 // ---------------------------------------------------------------------------
 
+/// Map one internal message onto the OpenAI chat-completions wire format.
+pub fn message_to_wire(msg: &ChatMessage) -> Value {
+    match msg.role {
+        Role::System => json!({ "role": "system", "content": msg.content }),
+        Role::User => json!({ "role": "user", "content": msg.content }),
+        Role::Assistant => {
+            if msg.tool_calls.is_empty() {
+                json!({ "role": "assistant", "content": msg.content })
+            } else {
+                json!({
+                    "role": "assistant",
+                    // OpenAI expects null content when only tool calls.
+                    "content": if msg.content.is_empty() { Value::Null } else { json!(msg.content) },
+                    "tool_calls": msg.tool_calls.iter().map(|call| json!({
+                        "id": call.id,
+                        "type": "function",
+                        "function": {
+                            "name": call.name,
+                            "arguments": call.arguments,
+                        },
+                    })).collect::<Vec<_>>(),
+                })
+            }
+        }
+        Role::Tool => json!({
+            "role": "tool",
+            "tool_call_id": msg.tool_call_id,
+            "content": msg.content,
+        }),
+    }
+}
+
 /// Map internal chat messages onto the OpenAI chat-completions wire format.
 pub fn openai_messages(messages: &[ChatMessage]) -> Vec<Value> {
-    messages
-        .iter()
-        .map(|msg| match msg.role {
-            Role::System => json!({ "role": "system", "content": msg.content }),
-            Role::User => json!({ "role": "user", "content": msg.content }),
-            Role::Assistant => {
-                if msg.tool_calls.is_empty() {
-                    json!({ "role": "assistant", "content": msg.content })
-                } else {
-                    json!({
-                        "role": "assistant",
-                        // OpenAI expects null content when only tool calls.
-                        "content": if msg.content.is_empty() { Value::Null } else { json!(msg.content) },
-                        "tool_calls": msg.tool_calls.iter().map(|call| json!({
-                            "id": call.id,
-                            "type": "function",
-                            "function": {
-                                "name": call.name,
-                                "arguments": call.arguments,
-                            },
-                        })).collect::<Vec<_>>(),
-                    })
-                }
+    messages.iter().map(message_to_wire).collect()
+}
+
+/// Streaming JSON request body.
+///
+/// Yields the prefix, then one message per poll (serialized just in time), then
+/// the suffix with stream options and tool definitions. Memory stays bounded
+/// by the largest single message instead of the whole prompt.
+struct PromptBody {
+    messages: std::vec::IntoIter<ChatMessage>,
+    head: Option<Bytes>,
+    tail: Option<Bytes>,
+    first: bool,
+}
+
+impl PromptBody {
+    fn new(
+        model: &str,
+        messages: Vec<ChatMessage>,
+        tools: &[Value],
+        max_tokens: Option<u32>,
+    ) -> Self {
+        let model = serde_json::to_string(model).unwrap_or_else(|_| "\"\"".to_string());
+        let head = format!("{{\"model\":{model},\"messages\":[");
+        let mut tail = String::from("],\"stream\":true");
+        if let Some(max_tokens) = max_tokens {
+            tail.push_str(&format!(",\"max_tokens\":{max_tokens}"));
+        }
+        if !tools.is_empty() {
+            tail.push_str(",\"tools\":");
+            tail.push_str(&serde_json::to_string(tools).unwrap_or_else(|_| "[]".to_string()));
+        }
+        tail.push('}');
+        Self {
+            messages: messages.into_iter(),
+            head: Some(Bytes::from(head)),
+            tail: Some(Bytes::from(tail)),
+            first: true,
+        }
+    }
+}
+
+impl Stream for PromptBody {
+    type Item = Result<Bytes, std::io::Error>;
+
+    fn poll_next(mut self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.as_mut().get_mut();
+        if let Some(head) = this.head.take() {
+            return Poll::Ready(Some(Ok(head)));
+        }
+        if let Some(msg) = this.messages.next() {
+            let mut buf = String::new();
+            if !this.first {
+                buf.push(',');
             }
-            Role::Tool => json!({
-                "role": "tool",
-                "tool_call_id": msg.tool_call_id,
-                "content": msg.content,
-            }),
-        })
-        .collect()
+            this.first = false;
+            match serde_json::to_string(&message_to_wire(&msg)) {
+                Ok(json) => {
+                    buf.push_str(&json);
+                    Poll::Ready(Some(Ok(Bytes::from(buf))))
+                }
+                Err(err) => Poll::Ready(Some(Err(std::io::Error::other(err)))),
+            }
+        } else if let Some(tail) = this.tail.take() {
+            Poll::Ready(Some(Ok(tail)))
+        } else {
+            Poll::Ready(None)
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -275,9 +377,7 @@ struct SseState {
 }
 
 impl SseState {
-    fn new(
-        bytes: impl Stream<Item = reqwest::Result<bytes::Bytes>> + Send + 'static,
-    ) -> Self {
+    fn new(bytes: impl Stream<Item = reqwest::Result<bytes::Bytes>> + Send + 'static) -> Self {
         Self {
             bytes: Box::pin(bytes),
             buffer: String::new(),
@@ -347,10 +447,7 @@ mod tests {
     #[test]
     fn text_chunk_yields_text_delta() {
         let chunk = json!({"choices": [{"delta": {"content": "hi"}}]});
-        assert_eq!(
-            deltas_from_chunk(&chunk),
-            vec![LlmDelta::Text("hi".into())]
-        );
+        assert_eq!(deltas_from_chunk(&chunk), vec![LlmDelta::Text("hi".into())]);
         // Empty content yields nothing.
         let chunk = json!({"choices": [{"delta": {"content": ""}}]});
         assert!(deltas_from_chunk(&chunk).is_empty());
@@ -408,10 +505,7 @@ mod tests {
         assert_eq!(process_line(""), Ok(LineAction::Ignore));
         assert_eq!(process_line(": keep-alive"), Ok(LineAction::Ignore));
         assert_eq!(process_line("event: message"), Ok(LineAction::Ignore));
-        assert_eq!(
-            process_line("data: [DONE]"),
-            Ok(LineAction::Finished)
-        );
+        assert_eq!(process_line("data: [DONE]"), Ok(LineAction::Finished));
         assert_eq!(
             process_line("data:{\"choices\":[{\"delta\":{\"content\":\"x\"}}]}"),
             Ok(LineAction::Deltas(vec![LlmDelta::Text("x".into())]))
@@ -423,6 +517,28 @@ mod tests {
     fn malformed_chunk_is_a_provider_error() {
         let err = process_line("data: not json").unwrap_err();
         assert!(matches!(err, AgentError::LlmProvider { .. }));
+    }
+
+    #[tokio::test]
+    async fn prompt_body_streams_well_formed_json_incrementally() {
+        let messages = vec![
+            ChatMessage::system("sys"),
+            ChatMessage::user("hello"),
+            ChatMessage::assistant("hi"),
+        ];
+        let tools = vec![json!({"type": "function", "function": {"name": "bash"}})];
+        let mut body = PromptBody::new("mock-model", messages, &tools, Some(64));
+        let mut bytes = Vec::new();
+        while let Some(item) = body.next().await {
+            bytes.extend_from_slice(&item.expect("body chunk"));
+        }
+        let value: Value = serde_json::from_slice(&bytes).expect("valid JSON body");
+        assert_eq!(value["model"], json!("mock-model"));
+        assert_eq!(value["stream"], json!(true));
+        assert_eq!(value["max_tokens"], json!(64));
+        assert_eq!(value["messages"].as_array().unwrap().len(), 3);
+        assert_eq!(value["messages"][1]["content"], json!("hello"));
+        assert_eq!(value["tools"][0]["function"]["name"], json!("bash"));
     }
 
     #[test]

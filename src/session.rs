@@ -28,7 +28,7 @@ use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::context::ChatMessage;
+use crate::context::{ChatMessage, SummaryCheckpoint};
 
 /// Errors returned by [`SessionRegistry`].
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -64,6 +64,9 @@ impl TurnHandle {
 #[derive(Debug)]
 struct Session {
     messages: Vec<ChatMessage>,
+    /// Rolling compression checkpoint for the oldest messages. `None` until
+    /// the first compression; stays in memory for the session's lifetime.
+    checkpoint: Option<SummaryCheckpoint>,
     /// Set while a prompt turn is live.
     turn: Option<TurnHandle>,
     /// Last activity; the GC evicts sessions idle past the TTL.
@@ -109,6 +112,7 @@ impl SessionRegistry {
             key(app_id, &id),
             Session {
                 messages: Vec::new(),
+                checkpoint: None,
                 turn: None,
                 last_seen: Instant::now(),
                 workdir,
@@ -151,6 +155,38 @@ impl SessionRegistry {
         let session = inner.sessions.get_mut(&key(app_id, session_id))?;
         session.last_seen = Instant::now();
         Some(session.messages.clone())
+    }
+
+    /// Snapshot of a session's history plus its compression checkpoint.
+    ///
+    /// One lock acquisition keeps the two consistent (a checkpoint always
+    /// refers to a prefix of the history returned alongside it).
+    pub async fn snapshot(
+        &self,
+        app_id: &str,
+        session_id: &str,
+    ) -> Option<(Vec<ChatMessage>, Option<SummaryCheckpoint>)> {
+        let mut inner = self.inner.lock().await;
+        let session = inner.sessions.get_mut(&key(app_id, session_id))?;
+        session.last_seen = Instant::now();
+        Some((session.messages.clone(), session.checkpoint.clone()))
+    }
+
+    /// Replace a session's compression checkpoint.
+    pub async fn set_checkpoint(
+        &self,
+        app_id: &str,
+        session_id: &str,
+        checkpoint: SummaryCheckpoint,
+    ) -> Result<(), SessionError> {
+        let mut inner = self.inner.lock().await;
+        let session = inner
+            .sessions
+            .get_mut(&key(app_id, session_id))
+            .ok_or_else(|| SessionError::NotFound(session_id.to_string()))?;
+        session.checkpoint = Some(checkpoint);
+        session.last_seen = Instant::now();
+        Ok(())
     }
 
     /// Begin a prompt turn: registers a fresh [`TurnHandle`] on the session.
@@ -268,12 +304,18 @@ mod tests {
     async fn append_preserves_order() {
         let registry = SessionRegistry::new();
         let id = registry.create(APP).await.unwrap();
-        registry.append(APP, &id, ChatMessage::user("q1")).await.unwrap();
+        registry
+            .append(APP, &id, ChatMessage::user("q1"))
+            .await
+            .unwrap();
         registry
             .append(APP, &id, ChatMessage::assistant("a1"))
             .await
             .unwrap();
-        registry.append(APP, &id, ChatMessage::user("q2")).await.unwrap();
+        registry
+            .append(APP, &id, ChatMessage::user("q2"))
+            .await
+            .unwrap();
         let history = registry.history(APP, &id).await.unwrap();
         assert_eq!(history.len(), 3);
         assert_eq!(history[0].content, "q1");
@@ -288,9 +330,7 @@ mod tests {
         let id = registry.create("app-a").await.unwrap();
         assert!(registry.history("app-b", &id).await.is_none());
         assert_eq!(
-            registry
-                .append("app-b", &id, ChatMessage::user("x"))
-                .await,
+            registry.append("app-b", &id, ChatMessage::user("x")).await,
             Err(SessionError::NotFound(id.clone()))
         );
         assert!(registry.history("app-a", &id).await.is_some());
@@ -311,6 +351,44 @@ mod tests {
         // the directory from disk.
         assert_eq!(registry.evict_expired(Duration::ZERO).await, 1);
         assert!(!wd.exists(), "workdir cleaned up after eviction: {wd:?}");
+    }
+
+    #[tokio::test]
+    async fn checkpoint_round_trips_with_the_session() {
+        let registry = SessionRegistry::new();
+        let id = registry.create(APP).await.unwrap();
+        let (history, checkpoint) = registry.snapshot(APP, &id).await.unwrap();
+        assert!(history.is_empty());
+        assert!(checkpoint.is_none());
+
+        registry
+            .set_checkpoint(
+                APP,
+                &id,
+                SummaryCheckpoint {
+                    covered_messages: 3,
+                    summary: "earlier".into(),
+                },
+            )
+            .await
+            .unwrap();
+        let (_, checkpoint) = registry.snapshot(APP, &id).await.unwrap();
+        assert_eq!(checkpoint.unwrap().covered_messages, 3);
+
+        // Unknown sessions cannot be updated.
+        assert_eq!(
+            registry
+                .set_checkpoint(
+                    APP,
+                    "nope",
+                    SummaryCheckpoint {
+                        covered_messages: 0,
+                        summary: String::new(),
+                    },
+                )
+                .await,
+            Err(SessionError::NotFound("nope".into()))
+        );
     }
 
     #[tokio::test]

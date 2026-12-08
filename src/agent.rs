@@ -19,8 +19,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use agent_client_protocol::v1::schema::{
-    AgentCapabilities, AuthenticateRequest, AuthenticateResponse, AuthMethod, AuthMethodAgent,
-    AuthMethodId, CancelNotification, ContentBlock, Implementation, InitializeRequest,
+    AgentCapabilities, AuthMethod, AuthMethodAgent, AuthMethodId, AuthenticateRequest,
+    AuthenticateResponse, CancelNotification, ContentBlock, Implementation, InitializeRequest,
     InitializeResponse, NewSessionRequest, NewSessionResponse, PromptCapabilities, PromptRequest,
     PromptResponse,
 };
@@ -130,7 +130,8 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
     let cancel_server = server.clone();
     let cancel_binding = binding.clone();
 
-    Agent.v1()
+    Agent
+        .v1()
         .name("harness-agent")
         // ------------------------------------------------------------------
         // initialize (must stay reachable without authentication)
@@ -151,14 +152,11 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
                     InitializeResponse::new(req.protocol_version)
                         .agent_capabilities(capabilities)
                         .auth_methods(vec![AuthMethod::Agent(
-                            AuthMethodAgent::new(
-                                AuthMethodId::new(AUTH_METHOD_ID),
-                                "App token",
-                            )
-                            .description(
-                                "Identifies the tenant app; the shared secret \
+                            AuthMethodAgent::new(AuthMethodId::new(AUTH_METHOD_ID), "App token")
+                                .description(
+                                    "Identifies the tenant app; the shared secret \
                                  travels in authenticate's _meta.token",
-                            ),
+                                ),
                         )])
                         .agent_info(Implementation::new(
                             "harness-agent",
@@ -207,8 +205,8 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
                     Ok(registry) => registry,
                     Err(err) => {
                         tracing::error!(err = %err, "apps file load failed during authenticate");
-                        let _ =
-                            responder.respond_with_error(AgentError::AppsFile(err.to_string()).into());
+                        let _ = responder
+                            .respond_with_error(AgentError::AppsFile(err.to_string()).into());
                         return Ok(());
                     }
                 };
@@ -294,18 +292,17 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
                 }
 
                 // Claim the session's turn slot (rejects concurrent prompts).
-                let turn =
-                    match prompt_server
-                        .sessions
-                        .begin_turn(&bound.app_id, &req.session_id.0)
-                        .await
-                    {
-                        Ok(turn) => turn,
-                        Err(err) => {
-                            let _ = responder.respond_with_error(AgentError::from(err).into());
-                            return Ok(());
-                        }
-                    };
+                let turn = match prompt_server
+                    .sessions
+                    .begin_turn(&bound.app_id, &req.session_id.0)
+                    .await
+                {
+                    Ok(turn) => turn,
+                    Err(err) => {
+                        let _ = responder.respond_with_error(AgentError::from(err).into());
+                        return Ok(());
+                    }
+                };
                 let token = turn.token().clone();
 
                 // Run the turn in a spawned task: the dispatch loop must stay
@@ -375,8 +372,10 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
                 // scrutinee would live across the `.await` below (not Send).
                 let bound = cancel_binding.lock().unwrap().clone();
                 if let Some(bound) = bound {
-                    let cancelled =
-                        cancel_server.sessions.cancel(&bound.app_id, &notif.session_id.0).await;
+                    let cancelled = cancel_server
+                        .sessions
+                        .cancel(&bound.app_id, &notif.session_id.0)
+                        .await;
                     tracing::debug!(
                         app = %bound.app_id,
                         session = %notif.session_id,

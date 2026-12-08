@@ -18,6 +18,9 @@ pub const DEFAULT_SYSTEM_PROMPT: &str = "You are a coding agent running on a ser
 /// Default path of the process-level config file (relative to the cwd).
 pub const DEFAULT_CONFIG_PATH: &str = "config.json";
 
+/// Default upper bound on LLM round-trips inside one user turn.
+pub const DEFAULT_MAX_TOOL_ITERATIONS: usize = 32;
+
 /// Process-level configuration.
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
@@ -123,7 +126,8 @@ pub struct AppConfig {
     /// Per-tool-call deadline: a call exceeding it is killed (bash children
     /// included) and its error fed back to the model.
     pub tool_timeout: Duration,
-    /// Context window policy (token budget + max turns).
+    /// Context window policy: exact token budget, compression thresholds,
+    /// summary checkpointing and tool-result externalization.
     pub context: ContextConfig,
     /// System prompt prepended to every LLM request (not stored in sessions).
     pub system_prompt: String,
@@ -171,7 +175,7 @@ mod tests {
             tool_timeout: Duration::from_secs(120),
             context: ContextConfig::default(),
             system_prompt: DEFAULT_SYSTEM_PROMPT.to_string(),
-            max_tool_iterations: 8,
+            max_tool_iterations: DEFAULT_MAX_TOOL_ITERATIONS,
         };
         assert_eq!(
             cfg.chat_completions_url(),

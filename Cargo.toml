@@ -43,6 +43,8 @@ uuid = { version = "1", features = ["v4"] }
 tokio-util = "0.7"
 # Per-session temporary working directories (cwd for tool subprocesses).
 tempfile = "3"
+# Exact BPE token counting for context budgeting (OpenAI-compatible encodings).
+tiktoken-rs = "0.12"
 
 [dev-dependencies]
 # Serializes the timing-sensitive end-to-end tests in tests/ws_flow.rs, which

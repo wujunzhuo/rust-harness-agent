@@ -14,8 +14,13 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
-use crate::config::{AppConfig, DEFAULT_SYSTEM_PROMPT};
-use crate::context::ContextConfig;
+use crate::config::{AppConfig, DEFAULT_MAX_TOOL_ITERATIONS, DEFAULT_SYSTEM_PROMPT};
+use crate::context::{
+    ContextConfig, DEFAULT_COMPRESS_AT_RATIO, DEFAULT_MAX_OUTPUT_TOKENS, DEFAULT_MAX_TURNS,
+    DEFAULT_MODEL_WINDOW, DEFAULT_SAFETY_MARGIN_TOKENS, DEFAULT_SUMMARY_MAX_TOKENS,
+    DEFAULT_SUMMARY_TARGET_RATIO, DEFAULT_TOOL_EXTERNALIZE_TOKENS, DEFAULT_TOOL_PREVIEW_TOKENS,
+};
+use crate::tokens::TokenizerKind;
 
 /// A validated app, ready to serve.
 #[derive(Debug, Clone)]
@@ -40,13 +45,12 @@ impl AppsRegistry {
     /// Fails loudly on: unreadable file, malformed JSON, unknown fields, an
     /// empty app list, duplicate ids or tokens, and empty or missing tokens.
     pub fn load(path: &Path) -> Result<Self, AppsError> {
-        let text = std::fs::read_to_string(path)
-            .map_err(|source| AppsError::Io {
-                path: path.to_path_buf(),
-                source,
-            })?;
-        let file: AppsFileJson = serde_json::from_str(&text)
-            .map_err(|source| AppsError::Parse {
+        let text = std::fs::read_to_string(path).map_err(|source| AppsError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        let file: AppsFileJson =
+            serde_json::from_str(&text).map_err(|source| AppsError::Parse {
                 path: path.to_path_buf(),
                 source,
             })?;
@@ -172,21 +176,28 @@ impl AppEntryJson {
         }
         // Empty API keys are allowed; calls then fail with a mapped auth error.
         let api_key = self.llm.api_key.clone().unwrap_or_default();
+        let context = self.context.into_config(&self.id)?;
+        let max_tool_iterations = self
+            .max_tool_iterations
+            .unwrap_or(DEFAULT_MAX_TOOL_ITERATIONS);
+        if max_tool_iterations == 0 {
+            return Err(AppsError::Invalid {
+                app: self.id.clone(),
+                message: "maxToolIterations must be greater than 0".into(),
+            });
+        }
         Ok(AppConfig {
             llm_base_url: self.llm.base_url.clone(),
             llm_api_key: api_key,
             llm_model: self.llm.model.clone(),
             llm_timeout: Duration::from_secs(self.llm.timeout_secs.unwrap_or(120)),
             tool_timeout: Duration::from_secs(self.tool_timeout_secs.unwrap_or(120)),
-            context: ContextConfig {
-                token_budget: self.context.token_budget.unwrap_or(8_000),
-                max_turns: self.context.max_turns.unwrap_or(16),
-            },
+            context,
             system_prompt: self
                 .system_prompt
                 .clone()
                 .unwrap_or_else(|| DEFAULT_SYSTEM_PROMPT.to_string()),
-            max_tool_iterations: self.max_tool_iterations.unwrap_or(8),
+            max_tool_iterations,
         })
     }
 }
@@ -206,9 +217,135 @@ struct LlmEntryJson {
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct ContextEntryJson {
     #[serde(default)]
+    model_window: Option<usize>,
+    #[serde(default)]
+    max_output_tokens: Option<usize>,
+    #[serde(default)]
+    safety_margin_tokens: Option<usize>,
+    #[serde(default)]
     token_budget: Option<usize>,
     #[serde(default)]
     max_turns: Option<usize>,
+    #[serde(default)]
+    compress_at_ratio: Option<f64>,
+    #[serde(default)]
+    compress_at_tokens: Option<usize>,
+    #[serde(default)]
+    summary_target_ratio: Option<f64>,
+    #[serde(default)]
+    summary_max_tokens: Option<usize>,
+    #[serde(default)]
+    tool_preview_tokens: Option<usize>,
+    #[serde(default)]
+    tool_externalize_tokens: Option<usize>,
+    #[serde(default)]
+    tokenizer: Option<String>,
+}
+
+impl ContextEntryJson {
+    fn into_config(self, app: &str) -> Result<ContextConfig, AppsError> {
+        let invalid = |message: String| AppsError::Invalid {
+            app: app.to_string(),
+            message,
+        };
+        let tokenizer = match self.tokenizer.as_deref() {
+            None => TokenizerKind::default(),
+            Some(name) => TokenizerKind::from_name(name).ok_or_else(|| {
+                invalid(format!(
+                    "context.tokenizer must be one of cl100k_base, o200k_base, \
+                     p50k_base, r50k_base (got '{name}')"
+                ))
+            })?,
+        };
+        let cfg = ContextConfig {
+            model_window: self.model_window.unwrap_or(DEFAULT_MODEL_WINDOW),
+            max_output_tokens: self.max_output_tokens.unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS),
+            safety_margin_tokens: self
+                .safety_margin_tokens
+                .unwrap_or(DEFAULT_SAFETY_MARGIN_TOKENS),
+            token_budget: self.token_budget,
+            max_turns: self.max_turns.unwrap_or(DEFAULT_MAX_TURNS),
+            compress_at_ratio: self.compress_at_ratio.unwrap_or(DEFAULT_COMPRESS_AT_RATIO),
+            compress_at_tokens: self.compress_at_tokens,
+            summary_target_ratio: self
+                .summary_target_ratio
+                .unwrap_or(DEFAULT_SUMMARY_TARGET_RATIO),
+            summary_max_tokens: self
+                .summary_max_tokens
+                .unwrap_or(DEFAULT_SUMMARY_MAX_TOKENS),
+            tool_preview_tokens: self
+                .tool_preview_tokens
+                .unwrap_or(DEFAULT_TOOL_PREVIEW_TOKENS),
+            tool_externalize_tokens: self
+                .tool_externalize_tokens
+                .unwrap_or(DEFAULT_TOOL_EXTERNALIZE_TOKENS),
+            tokenizer,
+        };
+
+        if cfg.model_window == 0 {
+            return Err(invalid("context.modelWindow must be greater than 0".into()));
+        }
+        if cfg.max_output_tokens == 0 {
+            return Err(invalid(
+                "context.maxOutputTokens must be greater than 0".into(),
+            ));
+        }
+        let reserved = cfg
+            .max_output_tokens
+            .checked_add(cfg.safety_margin_tokens)
+            .ok_or_else(|| invalid("context output/safety reservation overflows".into()))?;
+        if reserved >= cfg.model_window {
+            return Err(invalid(format!(
+                "context.modelWindow ({}) must exceed maxOutputTokens + safetyMarginTokens ({reserved})",
+                cfg.model_window
+            )));
+        }
+        if cfg.max_turns == 0 {
+            return Err(invalid("context.maxTurns must be greater than 0".into()));
+        }
+        if cfg.token_budget == Some(0) {
+            return Err(invalid("context.tokenBudget must be greater than 0".into()));
+        }
+        if !valid_ratio(cfg.compress_at_ratio) {
+            return Err(invalid("context.compressAtRatio must be in (0, 1]".into()));
+        }
+        if cfg.compress_at_tokens == Some(0) {
+            return Err(invalid(
+                "context.compressAtTokens must be greater than 0".into(),
+            ));
+        }
+        if !valid_ratio(cfg.summary_target_ratio) {
+            return Err(invalid(
+                "context.summaryTargetRatio must be in (0, 1]".into(),
+            ));
+        }
+        if cfg.summary_max_tokens == 0 {
+            return Err(invalid(
+                "context.summaryMaxTokens must be greater than 0".into(),
+            ));
+        }
+        if cfg.summary_max_tokens >= cfg.model_window.saturating_sub(reserved) {
+            return Err(invalid(
+                "context.summaryMaxTokens leaves no room in the model window".into(),
+            ));
+        }
+        if cfg.tool_preview_tokens == 0 || cfg.tool_externalize_tokens == 0 {
+            return Err(invalid(
+                "context.toolPreviewTokens and toolExternalizeTokens must be greater than 0".into(),
+            ));
+        }
+        if cfg.tool_preview_tokens >= cfg.tool_externalize_tokens {
+            return Err(invalid(
+                "context.toolPreviewTokens must be smaller than context.toolExternalizeTokens"
+                    .into(),
+            ));
+        }
+        Ok(cfg)
+    }
+}
+
+fn valid_ratio(value: f64) -> bool {
+    value.is_finite() && value > 0.0 && value <= 1.0
 }
 
 // ---------------------------------------------------------------------------
@@ -251,8 +388,11 @@ mod tests {
 
     #[test]
     fn valid_file_loads_and_finds_by_token() {
-        let registry = load_from(vec![entry_json("acme", "secret-a"), entry_json("beta", "secret-b")])
-            .expect("valid file");
+        let registry = load_from(vec![
+            entry_json("acme", "secret-a"),
+            entry_json("beta", "secret-b"),
+        ])
+        .expect("valid file");
         assert_eq!(registry.apps.len(), 2);
         assert_eq!(registry.find_by_token("secret-a").unwrap().id, "acme");
         assert_eq!(registry.find_by_token("secret-b").unwrap().id, "beta");
@@ -261,8 +401,10 @@ mod tests {
         let acme = registry.find_by_token("secret-a").unwrap();
         assert_eq!(acme.config.llm_timeout, Duration::from_secs(120));
         assert_eq!(acme.config.tool_timeout, Duration::from_secs(120));
-        assert_eq!(acme.config.max_tool_iterations, 8);
-        assert_eq!(acme.config.context.token_budget, 8_000);
+        assert_eq!(acme.config.max_tool_iterations, DEFAULT_MAX_TOOL_ITERATIONS);
+        assert_eq!(acme.config.context.token_budget, None);
+        assert_eq!(acme.config.context.model_window, DEFAULT_MODEL_WINDOW);
+        assert_eq!(acme.config.context.tokenizer, TokenizerKind::Cl100kBase);
         assert_eq!(acme.config.system_prompt, DEFAULT_SYSTEM_PROMPT);
     }
 
@@ -271,15 +413,79 @@ mod tests {
         let mut entry = entry_json("acme", "secret-a");
         entry["maxToolIterations"] = json!(3);
         entry["toolTimeoutSecs"] = json!(45);
-        entry["context"] = json!({ "tokenBudget": 100, "maxTurns": 2 });
+        entry["context"] = json!({
+            "modelWindow": 131_072,
+            "maxOutputTokens": 8_192,
+            "safetyMarginTokens": 1_024,
+            "tokenBudget": 100_000,
+            "maxTurns": 2,
+            "compressAtRatio": 0.9,
+            "compressAtTokens": 90_000,
+            "summaryTargetRatio": 0.7,
+            "summaryMaxTokens": 2_048,
+            "toolPreviewTokens": 512,
+            "toolExternalizeTokens": 1_024,
+            "tokenizer": "o200k_base"
+        });
         entry["systemPrompt"] = json!("custom");
         let registry = load_from(vec![entry]).expect("valid file");
         let acme = &registry.apps[0];
         assert_eq!(acme.config.max_tool_iterations, 3);
         assert_eq!(acme.config.tool_timeout, Duration::from_secs(45));
-        assert_eq!(acme.config.context.token_budget, 100);
-        assert_eq!(acme.config.context.max_turns, 2);
+        let ctx = &acme.config.context;
+        assert_eq!(ctx.model_window, 131_072);
+        assert_eq!(ctx.max_output_tokens, 8_192);
+        assert_eq!(ctx.safety_margin_tokens, 1_024);
+        assert_eq!(ctx.token_budget, Some(100_000));
+        assert_eq!(ctx.max_turns, 2);
+        assert_eq!(ctx.compress_at_ratio, 0.9);
+        assert_eq!(ctx.compress_at_tokens, Some(90_000));
+        assert_eq!(ctx.summary_target_ratio, 0.7);
+        assert_eq!(ctx.summary_max_tokens, 2_048);
+        assert_eq!(ctx.tool_preview_tokens, 512);
+        assert_eq!(ctx.tool_externalize_tokens, 1_024);
+        assert_eq!(ctx.tokenizer, TokenizerKind::O200kBase);
         assert_eq!(acme.config.system_prompt, "custom");
+    }
+
+    fn context_entry(context: Value) -> Value {
+        let mut entry = entry_json("acme", "secret-a");
+        entry["context"] = context;
+        entry
+    }
+
+    #[test]
+    fn invalid_context_policies_are_rejected() {
+        let cases = [
+            json!({ "modelWindow": 0 }),
+            json!({ "maxOutputTokens": 0 }),
+            json!({ "modelWindow": 1_000, "maxOutputTokens": 900, "safetyMarginTokens": 100 }),
+            json!({ "maxTurns": 0 }),
+            json!({ "tokenBudget": 0 }),
+            json!({ "compressAtRatio": 0.0 }),
+            json!({ "compressAtRatio": 1.5 }),
+            json!({ "compressAtTokens": 0 }),
+            json!({ "summaryTargetRatio": 0.0 }),
+            json!({ "summaryMaxTokens": 0 }),
+            json!({ "toolPreviewTokens": 0 }),
+            json!({ "toolPreviewTokens": 2_000, "toolExternalizeTokens": 2_000 }),
+            json!({ "tokenizer": "nope" }),
+        ];
+        for context in cases {
+            let err = load_from(vec![context_entry(context.clone())]).unwrap_err();
+            assert!(
+                matches!(err, AppsError::Invalid { .. }),
+                "{context} should be rejected, got {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn zero_tool_iterations_is_rejected() {
+        let mut entry = entry_json("acme", "secret-a");
+        entry["maxToolIterations"] = json!(0);
+        let err = load_from(vec![entry]).unwrap_err();
+        assert!(matches!(err, AppsError::Invalid { .. }), "{err}");
     }
 
     #[test]

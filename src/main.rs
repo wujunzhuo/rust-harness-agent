@@ -26,7 +26,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-                "harness_agent=info,agent_client_protocol=warn,agent_client_protocol_http=warn".into()
+                "harness_agent=info,agent_client_protocol=warn,agent_client_protocol_http=warn"
+                    .into()
             }),
         )
         .init();

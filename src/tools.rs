@@ -103,11 +103,12 @@ impl ToolRegistry {
         Self::default()
     }
 
-    /// Registry preloaded with the built-in tools (`bash` — see
-    /// [`crate::builtin`]).
+    /// Registry preloaded with the built-in tools (`bash` and
+    /// `tool_result_get` — see [`crate::builtin`]).
     pub fn with_builtins() -> Self {
         let mut registry = Self::new();
         registry.register(Arc::new(crate::builtin::BashTool));
+        registry.register(Arc::new(crate::builtin::ToolResultGetTool));
         registry
     }
 

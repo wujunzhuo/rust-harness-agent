@@ -49,6 +49,11 @@ pub enum AgentError {
     /// A session's temporary working directory could not be created.
     #[error("session workdir error: {0}")]
     SessionWorkdir(String),
+    /// The fixed parts of the prompt (system prompt, newest turn and the
+    /// output reservation) do not fit the model's context window. Surfaced
+    /// instead of silently truncating instructions.
+    #[error("context window exceeded: {needed} tokens needed, {available} available")]
+    ContextOverflow { needed: usize, available: usize },
 }
 
 impl AgentError {
@@ -65,6 +70,7 @@ impl AgentError {
             Self::Unauthenticated { detail } => detail,
             Self::AppsFile(_) => "apps_file_error",
             Self::SessionWorkdir(_) => "session_workdir_error",
+            Self::ContextOverflow { .. } => "context_overflow",
         }
     }
 
@@ -77,7 +83,8 @@ impl AgentError {
             | Self::LlmProvider { .. }
             | Self::TurnInProgress
             | Self::AppsFile(_)
-            | Self::SessionWorkdir(_) => ErrorCode::INTERNAL_ERROR,
+            | Self::SessionWorkdir(_)
+            | Self::ContextOverflow { .. } => ErrorCode::INTERNAL_ERROR,
             Self::SessionNotFound(_) => ErrorCode::RESOURCE_NOT_FOUND,
             Self::EmptyPrompt => ErrorCode::INVALID_PARAMS,
             Self::Unauthenticated { .. } => ErrorCode::AUTH_REQUIRED,
@@ -95,12 +102,17 @@ impl From<AgentError> for AcpError {
                 data["retryAfterMs"] = json!(ms);
             }
             AgentError::LlmProvider {
-                status: Some(status), ..
+                status: Some(status),
+                ..
             } => {
                 data["status"] = json!(status);
             }
             AgentError::AppsFile(message) | AgentError::SessionWorkdir(message) => {
                 data["message"] = json!(message);
+            }
+            AgentError::ContextOverflow { needed, available } => {
+                data["needed"] = json!(needed);
+                data["available"] = json!(available);
             }
             _ => {}
         }
@@ -166,10 +178,7 @@ mod tests {
         }
         .into();
         assert_eq!(err.code.value(), -32000);
-        assert_eq!(
-            err.data.as_ref().unwrap()["reason"],
-            json!("invalid_token")
-        );
+        assert_eq!(err.data.as_ref().unwrap()["reason"], json!("invalid_token"));
     }
 
     #[test]
@@ -185,8 +194,7 @@ mod tests {
 
     #[test]
     fn session_errors_map_with_stable_reasons() {
-        let not_found: AcpError =
-            AgentError::from(SessionError::NotFound("s1".into())).into();
+        let not_found: AcpError = AgentError::from(SessionError::NotFound("s1".into())).into();
         assert_eq!(not_found.code.value(), -32002);
         assert_eq!(
             not_found.data.as_ref().unwrap()["reason"],

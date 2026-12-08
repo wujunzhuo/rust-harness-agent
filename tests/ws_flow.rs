@@ -22,13 +22,13 @@ use serde_json::{Value, json};
 use tokio::net::TcpListener;
 
 use agent_client_protocol::schema::ProtocolVersion;
-use agent_client_protocol::v1::schema::{
-    AuthenticateRequest, AuthMethod, AuthMethodId, CancelNotification, ContentBlock,
-    InitializeRequest, NewSessionRequest, PromptRequest, SessionId, SessionNotification,
-    SessionUpdate, StopReason, TextContent, ToolCall, ToolCallId, ToolCallStatus,
-    ToolCallUpdate, ToolKind,
-};
 use agent_client_protocol::v1::ConnectionTo;
+use agent_client_protocol::v1::schema::{
+    AuthMethod, AuthMethodId, AuthenticateRequest, CancelNotification, ContentBlock,
+    InitializeRequest, NewSessionRequest, PromptRequest, SessionId, SessionNotification,
+    SessionUpdate, StopReason, TextContent, ToolCall, ToolCallId, ToolCallStatus, ToolCallUpdate,
+    ToolKind,
+};
 use agent_client_protocol::{Agent, Client, on_receive_notification};
 use agent_client_protocol_http::{AcpHttpServer, HttpClient};
 use serial_test::serial;
@@ -149,11 +149,7 @@ fn tool_call_start_event(index: usize, id: &str, name: &str) -> String {
     )
 }
 
-fn tool_call_argument_events(
-    index: usize,
-    arguments: &str,
-    fragment_size: usize,
-) -> Vec<String> {
+fn tool_call_argument_events(index: usize, arguments: &str, fragment_size: usize) -> Vec<String> {
     let mut events = Vec::new();
     let mut fragment = String::new();
     for ch in arguments.chars() {
@@ -198,12 +194,9 @@ fn sse_response(events: Vec<String>, chunk_delay_ms: u64) -> Response {
         let _ = tx.send("data: [DONE]\n\n".to_string()).await;
     });
     let stream = futures::stream::unfold(rx, |mut rx| async move {
-        rx.recv().await.map(|event| {
-            (
-                Ok::<_, std::convert::Infallible>(Bytes::from(event)),
-                rx,
-            )
-        })
+        rx.recv()
+            .await
+            .map(|event| (Ok::<_, std::convert::Infallible>(Bytes::from(event)), rx))
     });
     Response::builder()
         .header("content-type", "text/event-stream")
@@ -295,12 +288,16 @@ async fn connect_collecting(
     scenario: impl FnOnce(
         ConnectionTo<Agent>,
         Updates,
-    ) -> futures::future::BoxFuture<'static, Result<(), agent_client_protocol::Error>>,
+    ) -> futures::future::BoxFuture<
+        'static,
+        Result<(), agent_client_protocol::Error>,
+    >,
 ) {
     let transport = HttpClient::new(ws_url).unwrap();
     let updates: Updates = Arc::new(Mutex::new(Vec::new()));
     let collector = updates.clone();
-    Client.v1()
+    Client
+        .v1()
         .on_receive_notification(
             async move |notification: SessionNotification, _cx| {
                 collector.lock().unwrap().push(notification);
@@ -534,12 +531,10 @@ async fn prompt_streams_chunks_and_keeps_multi_turn_history() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancel_interrupts_stream_and_reports_cancelled() {
     // 30 chunks at 150ms apart: plenty of time to cancel mid-stream.
-    let env = start_test_env(
-        vec![Scripted::Text {
-            chunks: (0..30).map(|i| format!("chunk-{i} ")).collect(),
-            chunk_delay_ms: 150,
-        }],
-    )
+    let env = start_test_env(vec![Scripted::Text {
+        chunks: (0..30).map(|i| format!("chunk-{i} ")).collect(),
+        chunk_delay_ms: 150,
+    }])
     .await;
 
     connect_collecting(&env.ws_url, |cx, _updates| {
@@ -586,12 +581,10 @@ async fn cancel_interrupts_stream_and_reports_cancelled() {
 #[serial]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rate_limit_maps_to_identifiable_jsonrpc_error() {
-    let env = start_test_env(
-        vec![Scripted::Status {
-            code: 429,
-            retry_after_secs: Some(2),
-        }],
-    )
+    let env = start_test_env(vec![Scripted::Status {
+        code: 429,
+        retry_after_secs: Some(2),
+    }])
     .await;
 
     connect_collecting(&env.ws_url, |cx, _updates| {
@@ -685,15 +678,19 @@ async fn tool_calls_are_executed_and_fed_back() {
     .await;
 
     let requests = env.mock.requests.lock().unwrap();
-    assert_eq!(requests.len(), 2, "tool call must trigger a second LLM call");
+    assert_eq!(
+        requests.len(),
+        2,
+        "tool call must trigger a second LLM call"
+    );
 
-    // First request advertised the single built-in tool.
+    // First request advertised the built-in tools (sorted by name).
     let tools = requests[0]["tools"].as_array().unwrap();
     let names: Vec<&str> = tools
         .iter()
         .map(|t| t["function"]["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names, vec!["bash"]);
+    assert_eq!(names, vec!["bash", "tool_result_get"]);
 
     // Second request carried the assistant tool-call + tool result messages.
     let messages = requests[1]["messages"].as_array().unwrap();
@@ -702,7 +699,10 @@ async fn tool_calls_are_executed_and_fed_back() {
         .find(|m| m["role"] == "assistant" && m["tool_calls"].is_array())
         .expect("assistant tool-call message");
     assert_eq!(assistant["tool_calls"][0]["id"], json!("call_1"));
-    assert_eq!(assistant["tool_calls"][0]["function"]["name"], json!("bash"));
+    assert_eq!(
+        assistant["tool_calls"][0]["function"]["name"],
+        json!("bash")
+    );
 
     let tool_result = messages
         .iter()
@@ -797,6 +797,211 @@ async fn parallel_tool_calls_are_fanned_out_and_reported() {
     assert_eq!(ids, vec!["call_1", "call_2"]);
 }
 
+#[serial]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn large_tool_results_are_externalized_in_the_prompt() {
+    let (llm_base_url, mock) = start_mock_llm(vec![
+        Scripted::ToolCall {
+            calls: vec![ScriptedCall {
+                id: "call_big".into(),
+                name: "bash".into(),
+                arguments: json!({ "command": "seq 1 200" }).to_string(),
+            }],
+            fragment_size: 7,
+        },
+        Scripted::Text {
+            chunks: vec!["done".into()],
+            chunk_delay_ms: 0,
+        },
+    ])
+    .await;
+    let apps_file = write_apps_file(vec![json!({
+        "id": "test",
+        "token": TEST_TOKEN,
+        "llm": { "baseUrl": llm_base_url, "model": "mock-model", "apiKey": "test-key" },
+        "context": { "toolPreviewTokens": 20, "toolExternalizeTokens": 40 },
+        "maxToolIterations": 4
+    })]);
+    let ws_url = start_acp_server(apps_file).await;
+    let env = TestEnv { ws_url, mock };
+
+    connect_collecting(&env.ws_url, |cx, _updates| {
+        Box::pin(async move {
+            let session_id = authenticate_and_new_session(&cx, TEST_TOKEN).await;
+            let response = cx
+                .send_request(PromptRequest::new(
+                    session_id,
+                    vec![text_block("run a big command")],
+                ))
+                .block_task()
+                .await
+                .unwrap();
+            assert_eq!(response.stop_reason, StopReason::EndTurn);
+            Ok(())
+        })
+    })
+    .await;
+
+    let requests = env.mock.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    let messages = requests[1]["messages"].as_array().unwrap();
+    let tool = messages
+        .iter()
+        .find(|message| message["role"] == json!("tool"))
+        .expect("tool result message");
+    let content = tool["content"].as_str().unwrap();
+    assert!(content.contains("ref="), "{content}");
+    assert!(content.contains("characters omitted"), "{content}");
+    assert!(
+        !content.contains("\n200\n"),
+        "full output must not be injected: {content}"
+    );
+}
+
+#[serial]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn context_compression_summarizes_old_turns_into_a_checkpoint() {
+    let long_reply = "detail ".repeat(600);
+    let (llm_base_url, mock) = start_mock_llm(vec![
+        Scripted::Text {
+            chunks: vec![long_reply.clone()],
+            chunk_delay_ms: 0,
+        },
+        // Rolling summary request (triggered before the second chat call).
+        Scripted::Text {
+            chunks: vec!["ROLLING SUMMARY".into()],
+            chunk_delay_ms: 0,
+        },
+        Scripted::Text {
+            chunks: vec!["done".into()],
+            chunk_delay_ms: 0,
+        },
+        Scripted::Text {
+            chunks: vec!["done2".into()],
+            chunk_delay_ms: 0,
+        },
+    ])
+    .await;
+    let apps_file = write_apps_file(vec![json!({
+        "id": "test",
+        "token": TEST_TOKEN,
+        "llm": { "baseUrl": llm_base_url, "model": "mock-model", "apiKey": "test-key" },
+        "context": {
+            "modelWindow": 4096,
+            "maxOutputTokens": 256,
+            "safetyMarginTokens": 64,
+            "tokenBudget": 1500,
+            "maxTurns": 16,
+            "compressAtRatio": 0.2,
+            "summaryTargetRatio": 0.1,
+            "summaryMaxTokens": 100,
+            "toolPreviewTokens": 100,
+            "toolExternalizeTokens": 200
+        }
+    })]);
+    let ws_url = start_acp_server(apps_file).await;
+    let env = TestEnv { ws_url, mock };
+
+    connect_collecting(&env.ws_url, |cx, _updates| {
+        Box::pin(async move {
+            let session_id = authenticate_and_new_session(&cx, TEST_TOKEN).await;
+            let first = cx
+                .send_request(PromptRequest::new(
+                    session_id.clone(),
+                    vec![text_block("first question")],
+                ))
+                .block_task()
+                .await
+                .unwrap();
+            assert_eq!(first.stop_reason, StopReason::EndTurn);
+
+            let second = cx
+                .send_request(PromptRequest::new(
+                    session_id.clone(),
+                    vec![text_block("second question")],
+                ))
+                .block_task()
+                .await
+                .unwrap();
+            assert_eq!(second.stop_reason, StopReason::EndTurn);
+
+            // The checkpoint is reused: a third turn must not summarize again.
+            let third = cx
+                .send_request(PromptRequest::new(
+                    session_id.clone(),
+                    vec![text_block("third question")],
+                ))
+                .block_task()
+                .await
+                .unwrap();
+            assert_eq!(third.stop_reason, StopReason::EndTurn);
+            Ok(())
+        })
+    })
+    .await;
+
+    let requests = env.mock.requests.lock().unwrap();
+    assert_eq!(requests.len(), 4, "chat, summary, chat, chat");
+
+    // The middle request is the summarization call: no tools, bounded output.
+    let summary = &requests[1];
+    assert_eq!(summary["max_tokens"], json!(100));
+    assert!(summary["tools"].is_null());
+    let summary_messages = summary["messages"].as_array().unwrap();
+    assert_eq!(summary_messages[0]["role"], json!("system"));
+    assert!(
+        summary_messages[0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("compress")
+    );
+    assert!(
+        summary_messages[1]["content"]
+            .as_str()
+            .unwrap()
+            .contains("first question")
+    );
+
+    // The second chat sees the summary instead of the covered old turn.
+    let messages = requests[2]["messages"].as_array().unwrap();
+    assert!(
+        messages.iter().any(|m| {
+            m["role"] == json!("system")
+                && m["content"]
+                    .as_str()
+                    .is_some_and(|c| c.contains("ROLLING SUMMARY"))
+        }),
+        "{messages:#?}"
+    );
+    assert!(
+        !messages.iter().any(|m| m["content"] == json!(long_reply)),
+        "covered assistant turn must not be resent"
+    );
+    assert!(
+        messages
+            .iter()
+            .any(|m| m["content"] == json!("second question"))
+    );
+
+    // Third turn reuses the stored checkpoint: no new summary request, and the
+    // summary is still injected.
+    let third = requests[3]["messages"].as_array().unwrap();
+    assert!(
+        third.iter().any(|m| {
+            m["role"] == json!("system")
+                && m["content"]
+                    .as_str()
+                    .is_some_and(|c| c.contains("ROLLING SUMMARY"))
+        }),
+        "{third:#?}"
+    );
+    assert!(
+        third
+            .iter()
+            .any(|m| m["content"] == json!("third question"))
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Multi-tenancy: the authenticate gate
 // ---------------------------------------------------------------------------
@@ -874,9 +1079,7 @@ async fn authenticate_rejects_bad_tokens() {
             let mut meta = serde_json::Map::new();
             meta.insert("token".to_string(), json!(TEST_TOKEN));
             let error = cx
-                .send_request(
-                    AuthenticateRequest::new(AuthMethodId::new("nope")).meta(meta),
-                )
+                .send_request(AuthenticateRequest::new(AuthMethodId::new("nope")).meta(meta))
                 .block_task()
                 .await
                 .unwrap_err();
@@ -1000,18 +1203,16 @@ async fn sessions_are_isolated_between_apps() {
 #[serial]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn session_survives_reconnect_within_ttl() {
-    let env = start_test_env(
-        vec![
-            Scripted::Text {
-                chunks: vec!["first".into()],
-                chunk_delay_ms: 0,
-            },
-            Scripted::Text {
-                chunks: vec!["second".into()],
-                chunk_delay_ms: 0,
-            },
-        ],
-    )
+    let env = start_test_env(vec![
+        Scripted::Text {
+            chunks: vec!["first".into()],
+            chunk_delay_ms: 0,
+        },
+        Scripted::Text {
+            chunks: vec!["second".into()],
+            chunk_delay_ms: 0,
+        },
+    ])
     .await;
 
     // Connection 1: create a session, run one turn, disconnect.
@@ -1023,10 +1224,7 @@ async fn session_survives_reconnect_within_ttl() {
             let session_id = authenticate_and_new_session(&cx, TEST_TOKEN).await;
             *captured.lock().unwrap() = Some(session_id.clone());
             let response = cx
-                .send_request(PromptRequest::new(
-                    session_id,
-                    vec![text_block("turn one")],
-                ))
+                .send_request(PromptRequest::new(session_id, vec![text_block("turn one")]))
                 .block_task()
                 .await
                 .unwrap();
@@ -1044,10 +1242,7 @@ async fn session_survives_reconnect_within_ttl() {
         Box::pin(async move {
             initialize_and_authenticate(&cx, TEST_TOKEN).await;
             let response = cx
-                .send_request(PromptRequest::new(
-                    session_id,
-                    vec![text_block("turn two")],
-                ))
+                .send_request(PromptRequest::new(session_id, vec![text_block("turn two")]))
                 .block_task()
                 .await
                 .unwrap();

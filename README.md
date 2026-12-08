@@ -18,8 +18,13 @@
 - agent loop 在服务端执行：流式调用 OpenAI 兼容 LLM → 流式回推
   `session/update`（`agent_message_chunk`）→ **并行**执行模型请求的工具 →
   结果作为 tool 消息回灌继续推理，直到无 tool_calls（上限为 app 级
-  `maxToolIterations`，默认 8）
-- 内置 `bash` 工具（[pi 风格](https://github.com/earendil-works/pi)通用能力），服务端直接执行，
+  `maxToolIterations`，默认 32）
+- **上下文管理与大窗口**：`tiktoken-rs` 精确计数；按 app 配置模型窗口/预算；
+  依次「外挂最旧工具结果 → 摘要压缩旧轮次（session 级 checkpoint）→ 硬裁剪」；
+  大结果完整落盘、只注入预览，模型可用 `tool_result_get` 按 ref 取回；
+  请求体逐条消息流式拼装，支持 128k+ 上下文
+- 内置 `bash` 工具（[pi 风格](https://github.com/earendil-works/pi)通用能力）与
+  `tool_result_get`（按 ref 取回外挂的完整工具输出），服务端直接执行，
   **无权限审批流程**；每个 session 拥有独立的临时工作目录（bash 的 cwd），随 session 销毁
 - 工具进度通过 ACP 标准 `session/update` 的 `tool_call` / `tool_call_update`
   推送（含状态、标题、kind 与工具输出内容），客户端 SDK 可直接渲染
@@ -35,7 +40,7 @@
 | `initialize` | 返回协议版本 `1`；`agentCapabilities`: `loadSession: false`、`promptCapabilities` 全 `false`（image/audio/embeddedContext）、`authMethods: [app-token]`。**无需认证即可调用**（客户端借此发现认证方式） |
 | `authenticate` | `methodId: "app-token"`，共享密钥放 `_meta.token`；服务端现读 `apps.json` 匹配 token，把连接绑定到该 app 的配置（LLM/上下文/工具），响应 `_meta.appId`。每条连接只允许绑定一次 |
 | `session/new` | 在绑定 app 名下创建内存 session，返回 `sessionId`（UUID v4）；忽略 `cwd`/`mcpServers`（每个 session 自建临时工作目录作为工具 cwd） |
-| `session/prompt` | 后台任务执行一轮：追加 user 消息 → 按 app 的 token 预算裁剪上下文 → 流式 LLM → 逐分片发送 `agent_message_chunk` → （如有工具调用）并行执行、推送 `tool_call`/`tool_call_update`、结果回灌 → 结束返回 `stopReason`（`end_turn` / `cancelled` / `max_turn_requests`）或映射后的 JSON-RPC 错误 |
+| `session/prompt` | 后台任务执行一轮：追加 user 消息 → 精确计数并按策略准备上下文（外挂工具结果 / 摘要 checkpoint / 硬裁剪）→ 流式 LLM（请求体逐消息流式发送）→ 逐分片发送 `agent_message_chunk` → （如有工具调用）并行执行、推送 `tool_call`/`tool_call_update`、结果回灌 → 结束返回 `stopReason`（`end_turn` / `cancelled` / `max_turn_requests`）或映射后的 JSON-RPC 错误 |
 | `session/cancel` | 触发在途轮次的 CancellationToken；流与在途工具被中断，`session/prompt` 回 `stopReason: "cancelled"`。未认证的连接上是 no-op（没有可取消的轮次） |
 | 其他方法 | 未注册，SDK 自动回 `Method not found`（与声明的能力一致） |
 
@@ -83,8 +88,19 @@
         "apiKey": "sk-...",
         "timeoutSecs": 120
       },
-      "context": { "tokenBudget": 8000, "maxTurns": 16 },
-      "maxToolIterations": 8,
+      "context": {
+        "modelWindow": 131072,
+        "maxOutputTokens": 8192,
+        "safetyMarginTokens": 1024,
+        "maxTurns": 64,
+        "compressAtRatio": 0.8,
+        "summaryTargetRatio": 0.6,
+        "summaryMaxTokens": 1024,
+        "toolPreviewTokens": 1024,
+        "toolExternalizeTokens": 2048,
+        "tokenizer": "cl100k_base"
+      },
+      "maxToolIterations": 32,
       "toolTimeoutSecs": 120,
       "systemPrompt": "You are a coding agent running on a server. ..."
     }
@@ -100,9 +116,19 @@
 | `llm.model` | 是 | 模型名 |
 | `llm.apiKey` | 否 | Bearer token；允许为空（调用时回 `llm_auth` 类错误） |
 | `llm.timeoutSecs` | 否 | 单次流式 LLM 请求整体截止，默认 `120` |
-| `context.tokenBudget` | 否 | 历史上下文 token 预算，默认 `8000` |
-| `context.maxTurns` | 否 | 最多保留的轮数，默认 `16` |
-| `maxToolIterations` | 否 | 一轮用户消息内的工具循环上限，默认 `8` |
+| `context.modelWindow` | 否 | 模型总上下文窗口（token），默认 `32768`；128k 模型设为 `131072` |
+| `context.maxOutputTokens` | 否 | 为回复预留的 token，默认 `4096` |
+| `context.safetyMarginTokens` | 否 | 窗口底部安全余量，默认 `512` |
+| `context.tokenBudget` | 否 | 显式历史预算（软目标）；缺省时由窗口减去回复预留/安全余量/系统提示/工具定义得出。最新轮次可超过软目标，但不会超过模型窗口硬上限 |
+| `context.maxTurns` | 否 | 最多保留的轮数，默认 `64` |
+| `context.compressAtRatio` | 否 | 历史达到预算的该比例时触发摘要压缩，默认 `0.8` |
+| `context.compressAtTokens` | 否 | 绝对压缩阈值（token）；设置后覆盖比例阈值 |
+| `context.summaryTargetRatio` | 否 | 压缩后期望保留的预算占比，默认 `0.6` |
+| `context.summaryMaxTokens` | 否 | 单次摘要生成上限，默认 `1024` |
+| `context.toolPreviewTokens` | 否 | 外挂工具结果注入的预览 token 数，默认 `1024` |
+| `context.toolExternalizeTokens` | 否 | 超过该 token 数的工具结果落盘外挂，默认 `2048` |
+| `context.tokenizer` | 否 | `cl100k_base`（默认）/ `o200k_base` / `p50k_base` / `r50k_base` |
+| `maxToolIterations` | 否 | 一轮用户消息内的工具循环上限，默认 `32` |
 | `toolTimeoutSecs` | 否 | 单次工具调用截止，默认 `120` |
 | `systemPrompt` | 否 | 系统提示词，默认内置编码 agent 提示词 |
 
@@ -114,17 +140,19 @@
 
 ## 内置工具
 
-唯一内置工具为 `bash`，作为通用能力（读写文件、运行程序等都通过它完成）：
+内置 `bash`（通用能力：读写文件、运行程序等）与 `tool_result_get`（取回被
+外挂的工具结果）：
 
 | 工具 | 参数（JSON Schema） | 行为 |
 |------|--------------------|------|
-| `bash` | `command`（必填） | `bash -c` 子进程执行，cwd 为**该 session 的临时工作目录**；返回 `exit_code` + 分标签的 stdout/stderr（各 30K 字符截断） |
+| `bash` | `command`（必填） | `bash -c` 子进程执行，cwd 为**该 session 的临时工作目录**；返回 `exit_code` + 分标签的 stdout/stderr（各 200K 字符截断；更大的结果由上下文层外挂） |
+| `tool_result_get` | `ref`（必填）, `offset`, `limit` | 按引用 id 分页读取被外挂的完整工具输出（默认 8000 字符/次，最多 16000），返回 `total_chars` / `next_offset` |
 
 工具循环：
 
 - 同一条 assistant 消息里的多个 `tool_calls` 相互独立，**并行执行**
   （`join_all` fan-out），结果按调用顺序回灌为 tool 消息，再调 LLM，
-  直到无 tool_calls；上限为 app 级 `maxToolIterations`（默认 8）
+  直到无 tool_calls；上限为 app 级 `maxToolIterations`（默认 32）
 - 每个调用受 app 级 `toolTimeoutSecs` 约束；超时/取消通过 drop 执行 future
   实现，bash 子进程经 `kill_on_drop` 被杀
 - 工具失败（未知工具、参数错误、超时、命令非零退出）回灌为 `error: ...`
@@ -160,14 +188,46 @@
 | 该 session 已有轮次在途 | `-32603` internal_error | `turn_in_progress` | — |
 | apps.json 读取/校验失败（authenticate 时） | `-32603` internal_error | `apps_file_error` | `message` |
 | session 临时工作目录创建失败 | `-32603` internal_error | `session_workdir_error` | `message` |
+| 系统提示 + 工具 + 最新轮次 + 回复预留仍超出模型窗口 | `-32603` internal_error | `context_overflow` | `needed` / `available`（token） |
 
-## 上下文管理（v1）
+## 上下文管理与大窗口
 
-- 按 app 的 `context.tokenBudget` 保留**最近 N 轮**（一轮 = 一条 user 消息
-  及其后续 assistant/tool 消息），更旧的轮次**整轮丢弃，不做压缩/摘要**
-- 最新一轮无论多大都保留；系统提示词不占 session 历史、不参与裁剪
-- token 为估算值（ASCII ≈ 4 字符/token，非 ASCII ≈ 1 字符/token，每条消息 +4 开销），
-  v1 不引入分词器依赖
+### Token 计数与预算
+
+- 使用 [`tiktoken-rs`](https://crates.io/crates/tiktoken-rs) 做**精确 BPE 计数**；
+  编码按 app 配置（`cl100k_base` 默认，另有 `o200k_base` / `p50k_base` / `r50k_base`）
+- 硬上限 = `modelWindow` − `maxOutputTokens` − `safetyMarginTokens` −
+  系统提示 − 工具定义；`tokenBudget` 可把**软目标**调得更小（压缩/裁剪按软目标
+  进行），但最新一轮可以超过软目标，只要仍在硬上限内
+- 128k 模型只需把 `context.modelWindow` 设为 `131072`（并按需调大
+  `maxOutputTokens` / `maxTurns`）
+
+### 裁剪/压缩优先级
+
+1. **外挂工具结果**：单条 tool 结果超过 `toolExternalizeTokens` 时，完整文本写入
+   `<session workdir>/.harness/tool-results/<ref>.txt`，上下文只注入
+   `toolPreviewTokens` 大小的预览 + `ref=...`；模型通过 `tool_result_get` 按 ref
+   分页取回。触发压缩时，最旧的工具结果（保留最近 4 条）先被替换成带 ref 的短桩。
+2. **摘要压缩旧轮次**：从未被 checkpoint 覆盖的消息里，只保留最新
+   `summaryTargetRatio` 预算比例内的轮次；其余交给 LLM 生成/滚动更新摘要，作为一条
+   system 消息注入。checkpoint（已覆盖消息数 + 摘要）按 session 存内存，后续轮次复用，
+   不会重复摘要。触发条件为 `compressAtRatio × 预算`，或绝对值 `compressAtTokens`。
+3. **硬裁剪**：若摘要 + 保留轮次仍超预算，从最旧的保留轮次开始整轮丢弃。
+
+### 预算耗尽的可预测行为
+
+- 系统提示、最新一轮、回复预留**永远不会被静默截断**；若它们本身放不下，
+  返回 `context_overflow`（`data.needed` / `data.available`）。
+- 摘要请求失败时不会静默丢历史：保留旧 checkpoint，丢弃本次待压缩前缀，并注入
+  `[Older conversation was omitted because summary compression failed.]` 标记；
+  下一轮会重试压缩（checkpoint 的覆盖位置不前进）。
+- 摘要阶段同样响应 `session/cancel`，以 `stopReason: cancelled` 收尾。
+
+### 大窗口请求
+
+- 请求体不再一次性构造完整 `serde_json::Value` / 大 buffer：按消息逐条序列化，
+  经 `reqwest::Body::wrap_stream` 以 chunked 方式发送（每条消息一个 chunk）。
+- session 历史保持 append-only；checkpoint 只标记前缀，不改写历史。
 
 ## 配置
 
@@ -263,7 +323,7 @@ curl http://localhost:8000/health   # -> {"status": "ok"}
 ## 测试
 
 ```bash
-cargo test            # 54 个单元测试 + 10 个端到端测试
+cargo test            # 78 个单元测试 + 12 个端到端测试
 cargo clippy --all-targets
 ```
 
@@ -272,7 +332,7 @@ cargo clippy --all-targets
 initialize 能力与认证声明、未认证门禁、坏 token/重复绑定、跨 app session
 隔离、流式分片、多轮历史、取消、限流错误映射、工具执行与回灌、
 `tool_call`/`tool_call_update` 推送、多工具并行 fan-out、断线重连后
-session 复用。
+session 复用、大工具结果外挂、摘要 checkpoint 压缩。
 
 ## 目录结构
 
@@ -282,11 +342,14 @@ src/
   agent.rs    ACP v1 handler 接线：authenticate 绑定槽 / ServerCtx / BoundApp / TurnGuard
   apps.rs     apps.json 加载、校验、token 匹配（每次 authenticate 现读）
   turn.rs     agent 轮次循环（流式 + 工具并行 fan-out + 取消/超时竞争 + ACP 工具进度推送）
-  llm.rs      OpenAI 兼容流式客户端（SSE 解析、错误分类）
+  llm.rs      OpenAI 兼容流式客户端（SSE 解析、逐消息流式请求体、错误分类）
+  prompt.rs   上下文准备：预算、工具结果外挂/裁剪、摘要 checkpoint、硬裁剪、overflow
+  tokens.rs   tiktoken-rs 精确 token 计数（多种 BPE 编码）
+  artifacts.rs 大工具结果的 session 级落盘存储 + 按 ref 分页读取
   tools.rs    Tool trait（name/description/JSON Schema/execute）+ AppContext + 按 app 隔离的 ToolRegistry
-  builtin.rs  内置工具：bash（pi 风格通用能力）
-  session.rs  进程级 SessionRegistry（(app_id, session_id) 复合键 + TTL 淘汰 + 轮次令牌）
-  context.rs  ChatMessage 模型、token 估算、按预算裁剪
+  builtin.rs  内置工具：bash（通用能力）+ tool_result_get（按 ref 取回外挂结果）
+  session.rs  进程级 SessionRegistry（(app_id, session_id) 复合键 + TTL 淘汰 + 轮次令牌 + summary checkpoint）
+  context.rs  ChatMessage 模型、上下文策略配置、工具结果短桩、轮次保留计算
   config.rs   服务级 config.json 加载 + AppConfig（app 级运行时配置）
   error.rs    AgentError → JSON-RPC 错误映射（标准码 + data.reason）
 tests/
@@ -301,7 +364,9 @@ apps.json     app 注册表（必填，运行时生成或手写）
 
 - 无 session 持久化（`loadSession: false`）：进程重启即丢失，
   `SessionRegistry` 是未来落盘的挂载点；断线后仅保留 `sessionTtlSecs`（默认 15 分钟）
-- 无上下文压缩/摘要，超预算的旧轮次直接丢弃
+- 摘要 checkpoint 与工具结果外挂文件都只在进程内生命周期内有效：重启即丢，
+  session 被 TTL 淘汰时临时目录（含外挂结果）一并删除
+- 摘要压缩需要一次额外的 LLM 调用（使用同一个 app 的模型）；失败时按上文降级
 - 每个 session 同时只允许一轮（并发 prompt 回 `turn_in_progress`）；
   **没有** per-app 并发/QPS 限制
 - 工具无权限审批、无沙箱：bash 直接子进程执行，cwd 为 session 临时目录

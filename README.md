@@ -30,7 +30,7 @@
 ## 配置
 
 服务配置一个文件，每个 app 一个文件。示例见 `config.example.yaml` 和
-`apps/apps.example.yaml`，字段含义与默认值都写在示例注释里。要点：
+`apps/example.yaml`，字段含义与默认值都写在示例注释里。要点：
 
 - `config.yaml`：`bindAddr`、`appsDir`、`sessionTtlSecs`，启动时读取
 - `appsDir` 目录下每个 `*.yaml` / `*.yml` 是一个 app（示例模板除外），配置
@@ -43,7 +43,7 @@
 
 ```bash
 cp config.example.yaml config.yaml           # 设置 appsDir 等
-cp apps/apps.example.yaml apps/local.yaml    # 填 token 和 LLM 地址
+cp apps/example.yaml apps/local.yaml    # 填 token 和 LLM 地址
 cargo run                                    # 默认 127.0.0.1:8080
 ```
 

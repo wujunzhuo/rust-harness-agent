@@ -15,4 +15,4 @@
 # Runtime configuration (inline tokens / API keys — never commit real values)
 /config.yaml
 /apps/*
-!/apps/apps.example.yaml
+!/apps/example.yaml

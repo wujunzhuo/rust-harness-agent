@@ -5,7 +5,7 @@
 //! every `authenticate` — nothing is cached, so edits apply to the next
 //! connection without a restart. Loading validates everything up front
 //! (unknown fields, duplicate ids/tokens, empty tokens) and fails loudly.
-//! Secrets are inline in the files; see `apps.example.yaml` for the format.
+//! Secrets are inline in the files; see `apps/example.yaml` for the format.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -432,9 +432,9 @@ mod tests {
 
     #[test]
     fn example_app_file_validates() {
-        let text = include_str!("../apps/apps.example.yaml");
+        let text = include_str!("../apps/example.yaml");
         let entry: AppEntryJson = serde_yaml_ng::from_str(text).expect("example app file");
-        let registry = AppsRegistry::from_entries(vec![entry], Path::new("apps/apps.example.yaml"))
+        let registry = AppsRegistry::from_entries(vec![entry], Path::new("apps/example.yaml"))
             .expect("valid app");
         assert_eq!(registry.apps.len(), 1);
         assert_eq!(registry.apps[0].id, "local");
@@ -462,10 +462,10 @@ llm:
     #[test]
     fn example_files_are_not_loaded_as_apps() {
         let dir = tempfile::tempdir().unwrap();
-        let example = include_str!("../apps/apps.example.yaml");
+        let example = include_str!("../apps/example.yaml");
         for name in [
-            "apps.example.yaml",
             "example.yaml",
+            "copy.example.yaml",
             "_template.yaml",
             ".hidden.yaml",
         ] {

@@ -6,25 +6,33 @@
 <title>harness-agent 演示</title>
 <style>
   :root {
-    --bg: #0f1115; --panel: #171a21; --panel2: #1e222b; --border: #2a2f3a;
-    --text: #e6e6e6; --muted: #8b93a3; --accent: #4f8cff; --ok: #3fb950;
-    --warn: #d29922; --err: #f85149; --user: #1f3a5f; --assistant: #1b1f27;
+    --bg: #f5f6f8; --panel: #ffffff; --panel2: #f2f4f7; --border: #dfe3e8;
+    --text: #1f2329; --muted: #6b7280; --accent: #2563eb; --ok: #1a7f37;
+    --warn: #9a6700; --err: #d1242f; --user: #dbeafe; --assistant: #ffffff;
+    --shadow: 0 1px 3px rgba(16, 24, 40, .08);
   }
   * { box-sizing: border-box; }
+  html, body { height: 100%; }
   body {
     margin: 0; background: var(--bg); color: var(--text);
     font: 14px/1.5 -apple-system, "Segoe UI", Roboto, "Helvetica Neue",
       "PingFang SC", "Microsoft YaHei", sans-serif;
-    display: flex; flex-direction: column; height: 100vh;
+    height: 100vh; height: 100dvh; overflow: hidden;
+    display: grid; grid-template-rows: auto minmax(0, 1fr);
   }
   header {
     padding: 10px 14px; background: var(--panel); border-bottom: 1px solid var(--border);
+    box-shadow: var(--shadow);
     display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
   }
   header h1 { font-size: 15px; margin: 0 12px 0 0; font-weight: 600; }
   header input {
-    background: var(--panel2); border: 1px solid var(--border); color: var(--text);
+    background: #fff; border: 1px solid var(--border); color: var(--text);
     border-radius: 6px; padding: 6px 9px; font-size: 13px;
+  }
+  header input:focus, .composer textarea:focus {
+    outline: 2px solid rgba(37, 99, 235, .25); outline-offset: 0;
+    border-color: var(--accent);
   }
   #wsUrl { flex: 1 1 240px; min-width: 200px; }
   #appToken { flex: 0 1 180px; }
@@ -33,46 +41,92 @@
     padding: 7px 14px; font-size: 13px; cursor: pointer;
   }
   button:disabled { background: var(--panel2); color: var(--muted); cursor: not-allowed; }
-  button.ghost { background: var(--panel2); color: var(--text); border: 1px solid var(--border); }
+  button.ghost { background: #fff; color: var(--text); border: 1px solid var(--border); }
   .status { font-size: 12px; color: var(--muted); margin-left: 4px; }
   .status.ok { color: var(--ok); } .status.err { color: var(--err); }
   .status.pending { color: var(--warn); }
-  main { flex: 1; display: flex; flex-direction: column; min-height: 0; }
-  #chat { flex: 1; overflow-y: auto; padding: 16px; display: flex; flex-direction: column; gap: 10px; }
+  main {
+    min-height: 0; overflow: hidden;
+    display: grid; grid-template-rows: minmax(0, 1fr) auto;
+  }
+  #chat {
+    min-height: 0; overflow-y: auto; overscroll-behavior: contain;
+    scrollbar-gutter: stable;
+    padding: 16px; display: flex; flex-direction: column; gap: 10px;
+  }
+  /* Never let flexbox squash messages/tool cards to fit; overflow the chat
+     and scroll instead (otherwise `overflow: hidden` cards collapse). */
+  #chat > * { flex: 0 0 auto; }
   .msg { max-width: 78%; padding: 9px 12px; border-radius: 10px; white-space: pre-wrap;
-         word-break: break-word; border: 1px solid var(--border); }
-  .msg.user { align-self: flex-end; background: var(--user); }
-  .msg.assistant { align-self: flex-start; background: var(--assistant); }
-  .msg.system { align-self: center; background: transparent; border: 0; color: var(--muted);
-               font-size: 12px; max-width: 100%; }
-  .msg.error { align-self: center; background: #2d1416; border-color: var(--err); color: #ffb4ad;
+         word-break: break-word; border: 1px solid var(--border); background: var(--assistant);
+         box-shadow: var(--shadow); }
+  .msg.user { align-self: flex-end; background: var(--user); border-color: #bfdbfe; }
+  .msg.assistant { align-self: flex-start; }
+  .msg.system { align-self: center; background: transparent; border: 0; box-shadow: none;
+                color: var(--muted); font-size: 12px; max-width: 100%; }
+  .msg.error { align-self: center; background: #fff1f0; border-color: #ffccc7; color: #a8071a;
                font-size: 13px; max-width: 90%; }
   .stop { display: block; margin-top: 6px; font-size: 11px; color: var(--muted); }
+
+  /* Tool call cards ------------------------------------------------------- */
   .tool {
-    align-self: flex-start; max-width: 78%; background: var(--panel); border: 1px solid var(--border);
-    border-radius: 8px; padding: 7px 10px; font-size: 12.5px;
+    align-self: flex-start; max-width: 82%; width: 100%; background: var(--panel);
+    border: 1px solid var(--border); border-radius: 8px; box-shadow: var(--shadow);
+    overflow: hidden;
   }
-  .tool .head { display: flex; align-items: center; gap: 6px; }
-  .tool .name { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; color: var(--text); }
-  .tool .badge { font-size: 11px; padding: 1px 7px; border-radius: 10px; border: 1px solid var(--border); }
-  .badge.in_progress { color: var(--warn); border-color: var(--warn); }
-  .badge.completed { color: var(--ok); border-color: var(--ok); }
-  .badge.failed { color: var(--err); border-color: var(--err); }
+  .tool .tool-head {
+    display: flex; align-items: center; gap: 8px; width: 100%; text-align: left;
+    padding: 8px 11px; background: transparent; color: var(--text); border: 0;
+    border-radius: 0; font: inherit; font-size: 12.5px; cursor: pointer;
+  }
+  .tool .tool-head:hover { background: var(--panel2); }
+  .tool .tool-icon { flex: 0 0 auto; }
+  .tool .name {
+    font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+    font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .tool .tool-name-detail { color: var(--muted); font-size: 11.5px; }
+  .tool .badge { font-size: 11px; padding: 1px 7px; border-radius: 10px;
+                 border: 1px solid var(--border); flex: 0 0 auto; }
+  .badge.in_progress { color: var(--warn); border-color: #e3b341; background: #fffbe6; }
+  .badge.completed { color: var(--ok); border-color: #95d5a8; background: #f0fdf4; }
+  .badge.failed { color: var(--err); border-color: #ffa39e; background: #fff2f0; }
   .badge.pending { color: var(--muted); }
+  .tool .chev { margin-left: auto; color: var(--muted); font-size: 11px;
+                transition: transform .15s ease; flex: 0 0 auto; }
+  .tool.expanded .chev { transform: rotate(90deg); }
+  .tool .tool-body { display: none; border-top: 1px solid var(--border); padding: 8px 11px 11px; }
+  .tool.expanded .tool-body { display: block; }
+  .tool-section { margin-top: 8px; }
+  .tool-section[hidden] { display: none; }
+  .tool-section .label { font-size: 11px; font-weight: 600; color: var(--muted);
+                         margin-bottom: 3px; letter-spacing: .03em; }
+  .tool-section.error .label { color: var(--err); }
   .tool pre {
-    margin: 6px 0 0; padding: 6px 8px; background: var(--panel2); border-radius: 6px;
-    font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-size: 12px;
-    white-space: pre-wrap; word-break: break-word; color: var(--muted);
-    max-height: 200px; overflow-y: auto;
+    margin: 0; padding: 7px 9px; background: var(--panel2); border: 1px solid var(--border);
+    border-radius: 6px; font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+    font-size: 12px; white-space: pre-wrap; word-break: break-word; color: var(--text);
   }
+  .tool-section.error pre { background: #fff2f0; border-color: #ffccc7; color: #a8071a; }
+
   .composer { padding: 12px 16px; border-top: 1px solid var(--border); background: var(--panel);
               display: flex; gap: 8px; align-items: flex-end; }
   .composer textarea {
-    flex: 1; background: var(--panel2); border: 1px solid var(--border); color: var(--text);
+    flex: 1; background: #fff; border: 1px solid var(--border); color: var(--text);
     border-radius: 8px; padding: 9px 11px; font: inherit; resize: vertical; min-height: 40px;
   }
-  .hint { padding: 0 16px 10px; color: var(--muted); font-size: 11.5px; }
+  code { background: var(--panel2); padding: 0 3px; border-radius: 3px; }
   a { color: var(--accent); }
+
+  /* Always-visible scrollbars (macOS overlay scrollbars otherwise hide) */
+  * { scrollbar-width: thin; scrollbar-color: #c6ccd6 transparent; }
+  ::-webkit-scrollbar { width: 10px; height: 10px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-thumb {
+    background: #c6ccd6; border: 2px solid transparent; background-clip: content-box;
+    border-radius: 8px;
+  }
+  ::-webkit-scrollbar-thumb:hover { background: #a9b1bf; background-clip: content-box; }
 </style>
 </head>
 <body>
@@ -89,10 +143,6 @@
     <textarea id="input" placeholder="输入消息，Enter 发送，Shift+Enter 换行" rows="2"></textarea>
     <button id="sendBtn" disabled>发送</button>
     <button id="cancelBtn" class="ghost" disabled>取消</button>
-  </div>
-  <div class="hint">
-    纯前端演示页，与 Rust 服务端完全隔离。填入 WebSocket 地址（含 <code>/acp</code> 路径）与 apps.json 里的
-    app token 后点“连接”。服务端需允许浏览器跨域（本项目默认已开启 <code>allow_any_origin</code>）。
   </div>
 </main>
 <script>
@@ -143,29 +193,87 @@ function el(tag, cls, text) {
   if (text !== undefined) n.textContent = text;
   return n;
 }
+// Sticky auto-scroll: an update follows the bottom only if the viewport was
+// already at the bottom *before* the update. If the user scrolls up during a
+// stream, later chunks leave their position untouched; scrolling back down
+// resumes following.
+const NEAR_BOTTOM_PX = 48;
+function isNearBottom() {
+  const c = $("chat");
+  return c.scrollHeight - c.scrollTop - c.clientHeight <= NEAR_BOTTOM_PX;
+}
+function scrollToBottom() {
+  const c = $("chat");
+  c.scrollTop = c.scrollHeight;
+}
 function addMsg(cls, text) {
+  const follow = isNearBottom();
   const n = el("div", "msg " + cls, text);
   $("chat").appendChild(n);
-  scrollDown();
+  if (follow) scrollToBottom();
   return n;
 }
-function scrollDown() { $("chat").scrollTop = $("chat").scrollHeight; }
+
+// Render an arbitrary JSON-RPC value as human-readable text.
+function stringifyValue(value) {
+  if (value == null) return "";
+  if (typeof value === "string") return value;
+  try { return JSON.stringify(value, null, 2); } catch (_) { return String(value); }
+}
+
+function makeSection(labelText, error) {
+  const sec = el("div", "tool-section" + (error ? " error" : ""));
+  sec.appendChild(el("div", "label", labelText));
+  const pre = el("pre");
+  sec.appendChild(pre);
+  sec.hidden = true;
+  return { sec, pre };
+}
+function setSection(box, key, value) {
+  const section = box._sections[key];
+  if (!section) return;
+  const text = stringifyValue(value).trim();
+  section.pre.textContent = text;
+  section.sec.hidden = !text;
+}
+function expandTool(box) {
+  box.classList.add("expanded");
+  if (box._head) box._head.setAttribute("aria-expanded", "true");
+}
 
 function addToolCall(u) {
+  const follow = isNearBottom();
   const box = el("div", "tool");
-  const head = el("div", "head");
-  head.appendChild(el("span", "", "🔧"));
-  head.appendChild(el("span", "name", u.name || u.title || "tool"));
+  const head = el("button", "tool-head");
+  head.type = "button";
+  head.setAttribute("aria-expanded", "false");
+  head.appendChild(el("span", "tool-icon", "🔧"));
+  const title = u.title || u.name || "tool";
+  head.appendChild(el("span", "name", title));
+  if (u.name && u.name !== title) head.appendChild(el("span", "tool-name-detail", u.name));
   const badge = el("span", "badge " + (u.status || "pending"), u.status || "pending");
   head.appendChild(badge);
+  head.appendChild(el("span", "chev", "▶"));
+  head.addEventListener("click", () => {
+    const expanded = box.classList.toggle("expanded");
+    head.setAttribute("aria-expanded", String(expanded));
+  });
   box.appendChild(head);
-  const pre = el("pre");
-  pre.style.display = "none";
-  box.appendChild(pre);
+
+  const body = el("div", "tool-body");
+  const sections = {
+    input: makeSection("输入 · rawInput", false),
+    output: makeSection("输出 · rawOutput", false),
+    error: makeSection("错误", true),
+  };
+  for (const s of Object.values(sections)) body.appendChild(s.sec);
+  box.appendChild(body);
+
   box._badge = badge;
-  box._pre = pre;
+  box._head = head;
+  box._sections = sections;
   $("chat").appendChild(box);
-  scrollDown();
+  if (follow) scrollToBottom();
   return box;
 }
 
@@ -192,9 +300,7 @@ function toolPreview(content) {
       if (t) parts.push(t);
     }
   }
-  let s = parts.join("\n");
-  if (s.length > 600) s = s.slice(0, 600) + " …";
-  return s;
+  return parts.join("\n");
 }
 
 // ---- session/update handling --------------------------------------------
@@ -206,30 +312,39 @@ function handleUpdate(params) {
       const c = u.content;
       const t = c && c.type === "text" ? c.text : "";
       if (t && assistantEl) {
+        const follow = isNearBottom();
         assistantEl.textContent += t;
         assistantEl.style.display = "block"; // reveal on first content
-        scrollDown();
+        if (follow) scrollToBottom();
       }
       break;
     }
     case "tool_call": {
       const box = addToolCall(u);
       if (u.toolCallId) toolEls.set(u.toolCallId, box);
+      if (u.rawInput !== undefined) setSection(box, "input", u.rawInput);
       break;
     }
     case "tool_call_update": {
       const box = toolEls.get(u.toolCallId);
       if (!box) return;
+      const follow = isNearBottom();
       if (u.status) {
         box._badge.textContent = u.status;
         box._badge.className = "badge " + u.status;
       }
-      const preview = toolPreview(u.content) || (u.rawOutput ? deepText(u.rawOutput) : "");
-      if (preview) {
-        box._pre.textContent = preview;
-        box._pre.style.display = "block";
+      const contentText = toolPreview(u.content);
+      if (u.status === "failed") {
+        setSection(box, "error", contentText || deepText(u.rawOutput) || "工具执行失败");
+        setSection(box, "output", "");
+        expandTool(box); // surface the error without an extra click
+      } else {
+        // rawOutput is the canonical result; fall back to rendered content.
+        setSection(box, "output", u.rawOutput !== undefined ? u.rawOutput : contentText);
+        setSection(box, "error", "");
       }
-      scrollDown();
+      if (u.rawInput !== undefined) setSection(box, "input", u.rawInput);
+      if (follow) scrollToBottom();
       break;
     }
     default:
@@ -316,6 +431,7 @@ async function send() {
   assistantEl = el("div", "msg assistant", "");
   assistantEl.style.display = "none"; // revealed when the first chunk arrives
   $("chat").appendChild(assistantEl);
+  scrollToBottom(); // a new turn always jumps to the bottom
 
   promptRunning = true;
   $("sendBtn").disabled = true;
@@ -341,13 +457,14 @@ async function send() {
 
 function finishAssistant(stopReason) {
   if (!assistantEl) return;
+  const follow = isNearBottom();
   if (!assistantEl.textContent) {
     assistantEl.remove();
   } else if (stopReason && stopReason !== "end_turn") {
     const stop = el("span", "stop", `— ${stopReason}`);
     assistantEl.appendChild(stop);
   }
-  scrollDown();
+  if (follow) scrollToBottom();
 }
 
 function cancel() {

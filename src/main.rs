@@ -71,9 +71,14 @@ async fn main() -> Result<(), Box<dyn Error>> {
     // CORS is opened to any origin so the standalone browser demo (web/) can
     // connect — browsers always send an Origin header, which the default
     // (disabled) policy rejects. Prototype-only; restrict before production.
+    // The SDK installs `GET /health` by default; keep it explicit so the
+    // endpoint survives option changes (the 404 in the demo came from the
+    // Python static server, not from this router).
     let app = AcpHttpServer::new(move || build_agent(server.clone()))
         .with_options(
-            ServerOptions::default().with_cors(CorsOptions::allow_any_origin()),
+            ServerOptions::default()
+                .with_cors(CorsOptions::allow_any_origin())
+                .with_health_endpoint(true),
         )
         .into_router();
 

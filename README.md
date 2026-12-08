@@ -238,16 +238,21 @@ cargo run
 `web/index.html` 是一个**独立的纯前端演示页**（零依赖、无构建步骤，与 Rust
 服务端完全隔离，不属于 `src/`）。用浏览器打开后填入 WebSocket 地址（含
 `/acp` 路径）与 app token，点“连接”即可直接对话：流式渲染回复、实时展示
-工具调用（`tool_call` / `tool_call_update`）、支持取消。
+工具调用（`tool_call` / `tool_call_update`，点击卡片可展开查看输入 /
+输出 / 错误）、支持取消；界面为浅色主题。
 
 ```bash
 # 方式一：直接双击打开（file:// 也能连，Origin 为 null 同样被允许）
 open web/index.html          # macOS
 
-# 方式二：起一个静态服务器（可选）
-python3 -m http.server 8000 --directory web
-# 浏览器访问 http://localhost:8000
+# 方式二：起一个静态服务器（带 /health，可选）
+python3 web/serve.py          # 浏览器访问 http://localhost:8000
+curl http://localhost:8000/health   # -> {"status": "ok"}
 ```
+
+> `python3 -m http.server` 没有 `/health`，会返回 404；请改用上面的
+> `web/serve.py`。Rust ACP 服务端本身也在 `http://127.0.0.1:8080/health`
+> 提供健康检查（由 SDK 默认启用，`main.rs` 中显式保留）。
 
 > 浏览器发起 WebSocket 连接时必定携带 `Origin` 头，而 ACP 服务端默认的 CORS
 > 策略会拒绝带 Origin 的请求。因此 `main.rs` 已为演示开启

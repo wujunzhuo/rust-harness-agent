@@ -1,0 +1,366 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>harness-agent 演示</title>
+<style>
+  :root {
+    --bg: #0f1115; --panel: #171a21; --panel2: #1e222b; --border: #2a2f3a;
+    --text: #e6e6e6; --muted: #8b93a3; --accent: #4f8cff; --ok: #3fb950;
+    --warn: #d29922; --err: #f85149; --user: #1f3a5f; --assistant: #1b1f27;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 14px/1.5 -apple-system, "Segoe UI", Roboto, "Helvetica Neue",
+      "PingFang SC", "Microsoft YaHei", sans-serif;
+    display: flex; flex-direction: column; height: 100vh;
+  }
+  header {
+    padding: 10px 14px; background: var(--panel); border-bottom: 1px solid var(--border);
+    display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
+  }
+  header h1 { font-size: 15px; margin: 0 12px 0 0; font-weight: 600; }
+  header input {
+    background: var(--panel2); border: 1px solid var(--border); color: var(--text);
+    border-radius: 6px; padding: 6px 9px; font-size: 13px;
+  }
+  #wsUrl { flex: 1 1 240px; min-width: 200px; }
+  #appToken { flex: 0 1 180px; }
+  button {
+    background: var(--accent); color: #fff; border: 0; border-radius: 6px;
+    padding: 7px 14px; font-size: 13px; cursor: pointer;
+  }
+  button:disabled { background: var(--panel2); color: var(--muted); cursor: not-allowed; }
+  button.ghost { background: var(--panel2); color: var(--text); border: 1px solid var(--border); }
+  .status { font-size: 12px; color: var(--muted); margin-left: 4px; }
+  .status.ok { color: var(--ok); } .status.err { color: var(--err); }
+  .status.pending { color: var(--warn); }
+  main { flex: 1; display: flex; flex-direction: column; min-height: 0; }
+  #chat { flex: 1; overflow-y: auto; padding: 16px; display: flex; flex-direction: column; gap: 10px; }
+  .msg { max-width: 78%; padding: 9px 12px; border-radius: 10px; white-space: pre-wrap;
+         word-break: break-word; border: 1px solid var(--border); }
+  .msg.user { align-self: flex-end; background: var(--user); }
+  .msg.assistant { align-self: flex-start; background: var(--assistant); }
+  .msg.system { align-self: center; background: transparent; border: 0; color: var(--muted);
+               font-size: 12px; max-width: 100%; }
+  .msg.error { align-self: center; background: #2d1416; border-color: var(--err); color: #ffb4ad;
+               font-size: 13px; max-width: 90%; }
+  .stop { display: block; margin-top: 6px; font-size: 11px; color: var(--muted); }
+  .tool {
+    align-self: flex-start; max-width: 78%; background: var(--panel); border: 1px solid var(--border);
+    border-radius: 8px; padding: 7px 10px; font-size: 12.5px;
+  }
+  .tool .head { display: flex; align-items: center; gap: 6px; }
+  .tool .name { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; color: var(--text); }
+  .tool .badge { font-size: 11px; padding: 1px 7px; border-radius: 10px; border: 1px solid var(--border); }
+  .badge.in_progress { color: var(--warn); border-color: var(--warn); }
+  .badge.completed { color: var(--ok); border-color: var(--ok); }
+  .badge.failed { color: var(--err); border-color: var(--err); }
+  .badge.pending { color: var(--muted); }
+  .tool pre {
+    margin: 6px 0 0; padding: 6px 8px; background: var(--panel2); border-radius: 6px;
+    font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-size: 12px;
+    white-space: pre-wrap; word-break: break-word; color: var(--muted);
+    max-height: 200px; overflow-y: auto;
+  }
+  .composer { padding: 12px 16px; border-top: 1px solid var(--border); background: var(--panel);
+              display: flex; gap: 8px; align-items: flex-end; }
+  .composer textarea {
+    flex: 1; background: var(--panel2); border: 1px solid var(--border); color: var(--text);
+    border-radius: 8px; padding: 9px 11px; font: inherit; resize: vertical; min-height: 40px;
+  }
+  .hint { padding: 0 16px 10px; color: var(--muted); font-size: 11.5px; }
+  a { color: var(--accent); }
+</style>
+</head>
+<body>
+<header>
+  <h1>harness-agent</h1>
+  <input id="wsUrl" spellcheck="false" placeholder="ws://127.0.0.1:8080/acp">
+  <input id="appToken" type="password" placeholder="App Token" spellcheck="false">
+  <button id="connectBtn">连接</button>
+  <span id="status" class="status">未连接</span>
+</header>
+<main>
+  <div id="chat"></div>
+  <div class="composer">
+    <textarea id="input" placeholder="输入消息，Enter 发送，Shift+Enter 换行" rows="2"></textarea>
+    <button id="sendBtn" disabled>发送</button>
+    <button id="cancelBtn" class="ghost" disabled>取消</button>
+  </div>
+  <div class="hint">
+    纯前端演示页，与 Rust 服务端完全隔离。填入 WebSocket 地址（含 <code>/acp</code> 路径）与 apps.json 里的
+    app token 后点“连接”。服务端需允许浏览器跨域（本项目默认已开启 <code>allow_any_origin</code>）。
+  </div>
+</main>
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+
+let ws = null;
+let nextId = 1;
+let sessionId = null;
+let promptRunning = false;
+const pending = new Map();        // request id -> {resolve, reject}
+const toolEls = new Map();        // toolCallId -> DOM element
+let assistantEl = null;           // streaming target for the current turn
+
+// ---- persisted connection settings -------------------------------------
+$("wsUrl").value = localStorage.getItem("wsUrl") || "ws://127.0.0.1:8080/acp";
+$("appToken").value = localStorage.getItem("appToken") || "";
+
+function setStatus(text, cls) {
+  const el = $("status");
+  el.textContent = text;
+  el.className = "status" + (cls ? " " + cls : "");
+}
+
+// ---- JSON-RPC plumbing ---------------------------------------------------
+function request(method, params) {
+  return new Promise((resolve, reject) => {
+    const id = nextId++;
+    pending.set(id, { resolve, reject });
+    ws.send(JSON.stringify({ jsonrpc: "2.0", id, method, params }));
+  });
+}
+function notify(method, params) {
+  ws.send(JSON.stringify({ jsonrpc: "2.0", method, params }));
+}
+
+function formatError(err) {
+  if (!err) return "未知错误";
+  const reason = err.data && err.data.reason ? ` (${err.data.reason})` : "";
+  const msg = err.message || JSON.stringify(err);
+  return `#${err.code} ${msg}${reason}`;
+}
+
+// ---- rendering helpers (all dynamic text via textContent: no injection) --
+function el(tag, cls, text) {
+  const n = document.createElement(tag);
+  if (cls) n.className = cls;
+  if (text !== undefined) n.textContent = text;
+  return n;
+}
+function addMsg(cls, text) {
+  const n = el("div", "msg " + cls, text);
+  $("chat").appendChild(n);
+  scrollDown();
+  return n;
+}
+function scrollDown() { $("chat").scrollTop = $("chat").scrollHeight; }
+
+function addToolCall(u) {
+  const box = el("div", "tool");
+  const head = el("div", "head");
+  head.appendChild(el("span", "", "🔧"));
+  head.appendChild(el("span", "name", u.name || u.title || "tool"));
+  const badge = el("span", "badge " + (u.status || "pending"), u.status || "pending");
+  head.appendChild(badge);
+  box.appendChild(head);
+  const pre = el("pre");
+  pre.style.display = "none";
+  box.appendChild(pre);
+  box._badge = badge;
+  box._pre = pre;
+  $("chat").appendChild(box);
+  scrollDown();
+  return box;
+}
+
+// Recursively pull human-readable text out of ToolCallContent payloads.
+function deepText(node) {
+  if (node == null) return "";
+  if (typeof node === "string") return node;
+  if (typeof node !== "object") return "";
+  if (typeof node.text === "string") return node.text;
+  for (const v of Object.values(node)) {
+    const t = deepText(v);
+    if (t) return t;
+  }
+  return "";
+}
+function toolPreview(content) {
+  if (!Array.isArray(content)) return "";
+  const parts = [];
+  for (const item of content) {
+    if (!item || typeof item !== "object") continue;
+    if (item.type === "diff") parts.push(`[diff ${item.path || ""}]`);
+    else {
+      const t = deepText(item);
+      if (t) parts.push(t);
+    }
+  }
+  let s = parts.join("\n");
+  if (s.length > 600) s = s.slice(0, 600) + " …";
+  return s;
+}
+
+// ---- session/update handling --------------------------------------------
+function handleUpdate(params) {
+  const u = params && params.update;
+  if (!u) return;
+  switch (u.sessionUpdate) {
+    case "agent_message_chunk": {
+      const c = u.content;
+      const t = c && c.type === "text" ? c.text : "";
+      if (t && assistantEl) {
+        assistantEl.textContent += t;
+        assistantEl.style.display = "block"; // reveal on first content
+        scrollDown();
+      }
+      break;
+    }
+    case "tool_call": {
+      const box = addToolCall(u);
+      if (u.toolCallId) toolEls.set(u.toolCallId, box);
+      break;
+    }
+    case "tool_call_update": {
+      const box = toolEls.get(u.toolCallId);
+      if (!box) return;
+      if (u.status) {
+        box._badge.textContent = u.status;
+        box._badge.className = "badge " + u.status;
+      }
+      const preview = toolPreview(u.content) || (u.rawOutput ? deepText(u.rawOutput) : "");
+      if (preview) {
+        box._pre.textContent = preview;
+        box._pre.style.display = "block";
+      }
+      scrollDown();
+      break;
+    }
+    default:
+      // plan / usage / notices / etc. are not rendered in this minimal demo.
+      break;
+  }
+}
+
+// ---- connection lifecycle -------------------------------------------------
+async function connect() {
+  const url = $("wsUrl").value.trim();
+  const token = $("appToken").value;
+  if (!url || !token) { setStatus("请填写 WebSocket 地址和 App Token", "err"); return; }
+  localStorage.setItem("wsUrl", url);
+  localStorage.setItem("appToken", token);
+
+  if (ws) { try { ws.close(); } catch (_) {} ws = null; }
+  $("chat").innerHTML = "";
+  toolEls.clear();
+  sessionId = null;
+  setStatus("连接中…", "pending");
+  $("connectBtn").disabled = true;
+
+  try {
+    ws = new WebSocket(url);
+  } catch (e) {
+    setStatus("无法创建连接：" + e.message, "err");
+    $("connectBtn").disabled = false;
+    return;
+  }
+
+  ws.onopen = async () => {
+    try {
+      await request("initialize", { protocolVersion: 1 });
+      const auth = await request("authenticate", {
+        methodId: "app-token",
+        _meta: { token },
+      });
+      const appId = auth && auth._meta ? auth._meta.appId : "?";
+      const sess = await request("session/new", { cwd: ".", mcpServers: [] });
+      sessionId = sess.sessionId;
+      setStatus(`已连接 · app: ${appId} · session: ${sessionId.slice(0, 8)}…`, "ok");
+      $("sendBtn").disabled = false;
+      addMsg("system", `会话已创建：${sessionId}`);
+    } catch (e) {
+      setStatus("初始化/认证失败：" + formatError(e), "err");
+      addMsg("error", "认证失败：" + formatError(e));
+      try { ws.close(); } catch (_) {}
+    }
+  };
+
+  ws.onmessage = (ev) => {
+    let msg;
+    try { msg = JSON.parse(ev.data); } catch (_) { return; }
+    if (msg.id !== undefined && pending.has(msg.id)) {
+      const { resolve, reject } = pending.get(msg.id);
+      pending.delete(msg.id);
+      if (msg.error) reject(msg.error);
+      else resolve(msg.result);
+    } else if (msg.method === "session/update") {
+      handleUpdate(msg.params);
+    }
+  };
+
+  ws.onclose = () => {
+    setStatus("已断开", "err");
+    $("sendBtn").disabled = true;
+    $("cancelBtn").disabled = true;
+    $("connectBtn").disabled = false;
+    // Fail any in-flight requests so the UI doesn't hang.
+    for (const { reject } of pending.values()) reject({ code: 0, message: "连接已关闭" });
+    pending.clear();
+  };
+  ws.onerror = () => { /* onclose follows; status set there */ };
+}
+
+// ---- sending turns ---------------------------------------------------------
+async function send() {
+  const text = $("input").value.trim();
+  if (!text || !sessionId || promptRunning || !ws || ws.readyState !== 1) return;
+  $("input").value = "";
+  addMsg("user", text);
+
+  assistantEl = el("div", "msg assistant", "");
+  assistantEl.style.display = "none"; // revealed when the first chunk arrives
+  $("chat").appendChild(assistantEl);
+
+  promptRunning = true;
+  $("sendBtn").disabled = true;
+  $("cancelBtn").disabled = false;
+
+  try {
+    const res = await request("session/prompt", {
+      sessionId,
+      prompt: [{ type: "text", text }],
+    });
+    finishAssistant(res && res.stopReason);
+  } catch (e) {
+    addMsg("error", "请求失败：" + formatError(e));
+    if (assistantEl && !assistantEl.textContent) assistantEl.remove();
+  } finally {
+    promptRunning = false;
+    assistantEl = null;
+    $("sendBtn").disabled = false;
+    $("cancelBtn").disabled = true;
+    $("input").focus();
+  }
+}
+
+function finishAssistant(stopReason) {
+  if (!assistantEl) return;
+  if (!assistantEl.textContent) {
+    assistantEl.remove();
+  } else if (stopReason && stopReason !== "end_turn") {
+    const stop = el("span", "stop", `— ${stopReason}`);
+    assistantEl.appendChild(stop);
+  }
+  scrollDown();
+}
+
+function cancel() {
+  if (sessionId && ws && ws.readyState === 1) notify("session/cancel", { sessionId });
+}
+
+// ---- wiring -----------------------------------------------------------------
+$("connectBtn").addEventListener("click", connect);
+$("sendBtn").addEventListener("click", send);
+$("cancelBtn").addEventListener("click", cancel);
+$("input").addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); }
+});
+</script>
+</body>
+</html>

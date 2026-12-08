@@ -423,6 +423,22 @@ mod tests {
     use agent_client_protocol::v1::schema::TextContent;
 
     #[test]
+    fn initialize_response_carries_auth_method_on_the_wire() {
+        let resp = InitializeResponse::new(agent_client_protocol::schema::ProtocolVersion::V1)
+            .auth_methods(vec![AuthMethod::Agent(AuthMethodAgent::new(
+                AuthMethodId::new("app-token"),
+                "App token",
+            ))]);
+        let json = serde_json::to_value(&resp).unwrap();
+        let methods = json["authMethods"]
+            .as_array()
+            .expect("authMethods should be an array");
+        assert_eq!(methods.len(), 1, "{json}");
+        assert_eq!(methods[0]["id"], json!("app-token"));
+        assert_eq!(methods[0]["name"], json!("App token"));
+    }
+
+    #[test]
     fn prompt_text_joins_text_blocks_only() {
         let blocks = vec![
             ContentBlock::Text(TextContent::new("hello")),

@@ -1,27 +1,10 @@
 //! Agent error taxonomy and its mapping onto JSON-RPC error objects.
 //!
-//! Only standard JSON-RPC/ACP codes are used; the stable `data.reason`
-//! discriminator carries the specifics, so clients match on `reason` and
-//! never on vendor codes:
-//!
-//! | `AgentError`        | code                            | `data.reason`         |
-//! |---------------------|---------------------------------|-----------------------|
-//! | `RateLimited`       | `-32603` InternalError          | `rate_limited`        |
-//! | `Timeout`           | `-32603` InternalError          | `timeout`             |
-//! | `LlmProvider`       | `-32603` InternalError          | `llm_error`           |
-//! | `LlmAuth`           | `-32603` InternalError          | `llm_auth`            |
-//! | `TurnInProgress`    | `-32603` InternalError          | `turn_in_progress`    |
-//! | `AppsFile`          | `-32603` InternalError          | `apps_file_error`     |
-//! | `SessionNotFound`   | `-32002` ResourceNotFound       | `session_not_found`   |
-//! | `EmptyPrompt`       | `-32602` InvalidParams          | `empty_prompt`        |
-//! | `Unauthenticated`   | `-32000` AuthRequired           | *(the detail string)* |
-//!
-//! `Unauthenticated`'s `detail` is one of `unauthenticated` (a session method
-//! was called before `authenticate`), `invalid_token`, `missing_token`,
-//! `unknown_auth_method` or `already_authenticated` (failed `authenticate`).
-//! `rate_limited` carries `data.retryAfterMs` when the provider sent a
-//! `Retry-After` header, `llm_error` carries `data.status` when the provider
-//! answered with an HTTP status, and `apps_file_error` carries `data.message`.
+//! Architecture: only standard JSON-RPC/ACP codes are used (no vendor code
+//! space); a stable `data.reason` discriminator carries the specifics, so
+//! clients match on `reason` rather than on codes. Each [`AgentError`] variant
+//! maps to one code + reason; provider errors optionally carry extra data
+//! (`retryAfterMs`, `status`). The README has the full code/reason table.
 
 use agent_client_protocol::{Error as AcpError, ErrorCode};
 use serde_json::json;

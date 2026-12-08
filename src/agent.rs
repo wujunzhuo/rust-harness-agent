@@ -1,39 +1,18 @@
 //! ACP v1 agent wiring: multi-tenant, `authenticate`-gated.
 //!
-//! Method surface:
+//! Architecture: one agent component per connection, all sharing a
+//! [`ServerCtx`]. A connection starts unbound; `initialize` is reachable
+//! without auth (it advertises the `app-token` method), and `authenticate`
+//! resolves the connection's app from the apps file and fills a per-connection
+//! `Mutex<Option<BoundApp>>` slot. Every session method reads that slot and
+//! answers `auth_required` when it is empty. Sessions live in the process-level
+//! [`SessionRegistry`] (keyed by app), not in the binding, so they survive
+//! disconnects. The SDK's factory builds the component before any message
+//! arrives, which is why the binding is a mutable slot rather than a parameter.
 //!
-//! | Method              | Behavior                                              |
-//! |---------------------|-------------------------------------------------------|
-//! | `initialize`        | protocol v1; `loadSession: false`, all prompt         |
-//! |                     | capabilities false; advertises the `app-token` auth   |
-//! |                     | method. Reachable **without** authentication (the     |
-//! |                     | client needs it to discover how to authenticate).     |
-//! | `authenticate`      | resolves the connection's app: reads the apps file    |
-//! |                     | *now* (hot reload), matches `_meta.token` against     |
-//! |                     | every app's secret, and binds the connection to that  |
-//! |                     | app's freshly built state. Once per connection.       |
-//! | `session/new`       | creates an in-memory session under the bound app      |
-//! | `session/prompt`    | runs one turn off the dispatch loop, streams          |
-//! |                     | `agent_message_chunk` + `tool_call`/`tool_call_update`|
-//! |                     | updates, answers with a `stopReason` (`end_turn` /   |
-//! |                     | `cancelled` / `max_turn_requests`) or a mapped        |
-//! |                     | JSON-RPC error                                       |
-//! | `session/cancel`    | fires the in-flight turn's cancellation token         |
-//!
-//! Every session method is gated: before `authenticate` succeeds it answers
-//! with `auth_required` (`-32000`). `session/cancel` on an unauthenticated
-//! connection is a no-op (there is no turn to cancel).
-//!
-//! The per-connection agent component is built **before** any message
-//! arrives (the SDK's factory takes no request context), so the app binding
-//! is a `Mutex<Option<BoundApp>>` slot captured by every handler:
-//! `authenticate` fills it, session handlers read it. Sessions live in the
-//! process-level [`SessionRegistry`] (not in the binding), so they survive
-//! disconnects and are reusable by id within the TTL.
-//!
-//! Everything else (`session/load`, MCP tools, permissions, ...) is simply
-//! not registered: the SDK answers unknown methods with `Method not found`,
-//! matching the advertised capabilities.
+//! Unregistered methods (`session/load`, MCP, permissions, ...) get the SDK's
+//! standard `Method not found`, matching the advertised capabilities. See the
+//! README for the method surface and wire format.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};

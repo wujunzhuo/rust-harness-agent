@@ -1,36 +1,12 @@
 //! The tenant apps registry, loaded from a JSON file.
 //!
-//! Every app carries its own LLM endpoint/credentials, context limits,
-//! iteration budget, workdir and system prompt. The file is re-read on every
-//! `authenticate`, so operator edits apply to the next connection without a
-//! restart; the process never caches it.
-//!
-//! ```json
-//! {
-//!   "apps": [
-//!     {
-//!       "id": "acme",
-//!       "token": "shared-secret",
-//!       "workdir": "/srv/agents/acme",
-//!       "llm": {
-//!         "baseUrl": "https://api.example.com/v1",
-//!         "model": "gpt-4o-mini",
-//!         "apiKeyEnv": "ACME_LLM_KEY",
-//!         "timeoutSecs": 120
-//!       },
-//!       "context": { "tokenBudget": 8000, "maxTurns": 16 },
-//!       "maxToolIterations": 8,
-//!       "toolTimeoutSecs": 120,
-//!       "systemPrompt": "..."
-//!     }
-//!   ]
-//! }
-//! ```
-//!
-//! Secrets may be inline (`token`, `llm.apiKey`) or read from an environment
-//! variable (`tokenEnv`, `llm.apiKeyEnv` — the `*Env` form wins when both are
-//! set). Everything is validated at load time: unknown fields, duplicate ids
-//! or tokens, missing env references and non-existent workdirs are errors.
+//! Architecture: one entry per tenant app (id, shared secret, workdir, LLM
+//! endpoint/credentials, context limits, iteration budget, system prompt).
+//! The file is re-read on every `authenticate` — the process never caches it,
+//! so operator edits apply to the next connection without a restart. Loading
+//! validates everything up front (unknown fields, duplicate ids/tokens,
+//! missing workdirs) and fails loudly. Secrets are inline in the file
+//! (prototype stage); see the README for the wire format.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -137,10 +113,8 @@ pub enum AppsError {
     Empty { path: PathBuf },
     #[error("duplicate app id '{0}'")]
     DuplicateId(String),
-    #[error("app '{app}': token must be present (token or tokenEnv), non-empty and unique")]
+    #[error("app '{app}': token must be present, non-empty and unique")]
     BadToken { app: String },
-    #[error("app '{app}': environment variable {var} is not set")]
-    MissingEnv { app: String, var: String },
     #[error("app '{app}': {message}")]
     Invalid { app: String, message: String },
 }
@@ -159,12 +133,8 @@ struct AppsFileJson {
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct AppEntryJson {
     id: String,
-    /// Inline shared secret (or see `tokenEnv`).
-    #[serde(default)]
+    /// Shared secret presented in `authenticate`'s `_meta.token`.
     token: Option<String>,
-    /// Name of an env variable holding the shared secret; wins over `token`.
-    #[serde(default)]
-    token_env: Option<String>,
     workdir: PathBuf,
     llm: LlmEntryJson,
     #[serde(default)]
@@ -178,23 +148,13 @@ struct AppEntryJson {
 }
 
 impl AppEntryJson {
-    /// Resolve the app token: `tokenEnv` wins when set (and must exist);
-    /// otherwise the inline `token`. Empty results are rejected.
+    /// The app token: must be present and non-empty.
     fn resolve_token(&self) -> Result<String, AppsError> {
-        let token = if let Some(var) = &self.token_env {
-            std::env::var(var).map_err(|_| AppsError::MissingEnv {
+        match self.token.clone().filter(|t| !t.is_empty()) {
+            Some(token) => Ok(token),
+            None => Err(AppsError::BadToken {
                 app: self.id.clone(),
-                var: var.clone(),
-            })?
-        } else {
-            self.token.clone().unwrap_or_default()
-        };
-        if token.is_empty() {
-            Err(AppsError::BadToken {
-                app: self.id.clone(),
-            })
-        } else {
-            Ok(token)
+            }),
         }
     }
 
@@ -221,16 +181,8 @@ impl AppEntryJson {
                 message: "llm.model must not be empty".into(),
             });
         }
-        // `apiKeyEnv` wins when set (and must exist); empty keys are allowed
-        // (calls then fail with a mapped auth error, as before).
-        let api_key = if let Some(var) = &self.llm.api_key_env {
-            std::env::var(var).map_err(|_| AppsError::MissingEnv {
-                app: self.id.clone(),
-                var: var.clone(),
-            })?
-        } else {
-            self.llm.api_key.clone().unwrap_or_default()
-        };
+        // Empty API keys are allowed; calls then fail with a mapped auth error.
+        let api_key = self.llm.api_key.clone().unwrap_or_default();
         Ok(AppConfig {
             workdir: self.workdir.clone(),
             llm_base_url: self.llm.base_url.clone(),
@@ -258,8 +210,6 @@ struct LlmEntryJson {
     model: String,
     #[serde(default)]
     api_key: Option<String>,
-    #[serde(default)]
-    api_key_env: Option<String>,
     #[serde(default)]
     timeout_secs: Option<u64>,
 }
@@ -379,20 +329,6 @@ mod tests {
         entry.as_object_mut().unwrap().remove("token");
         let err = load_from(vec![entry]).unwrap_err();
         assert!(matches!(err, AppsError::BadToken { .. }), "{err}");
-    }
-
-    #[test]
-    fn missing_env_reference_is_rejected() {
-        let mut entry = entry_json("a", "x");
-        entry
-            .as_object_mut()
-            .unwrap()
-            .insert("tokenEnv".into(), json!("HARNESS_AGENT_TEST_DEFINITELY_UNSET"));
-        let err = load_from(vec![entry]).unwrap_err();
-        assert!(
-            matches!(err, AppsError::MissingEnv { ref var, .. } if var == "HARNESS_AGENT_TEST_DEFINITELY_UNSET"),
-            "{err}"
-        );
     }
 
     #[test]

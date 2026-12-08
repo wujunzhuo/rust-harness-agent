@@ -1,25 +1,21 @@
 //! harness-agent server entry point.
 //!
-//! Serves the multi-tenant ACP v1 agent over HTTP/WebSocket at `/acp` (plus
-//! `/health`):
-//!
-//! ```text
-//! ws://127.0.0.1:8080          # WebSocket transport (ACP v1)
-//! http://127.0.0.1:8080/acp    # HTTP/SSE transport, same protocol
-//! ```
-//!
-//! Every connection authenticates with one tenant app's token (see
-//! [`harness_agent::apps`] for the apps file format). Server-level settings
-//! come from the environment; see [`harness_agent::config`].
+//! Architecture: a single axum router exposing the multi-tenant ACP v1 agent
+//! at `/acp` (WebSocket + HTTP/SSE) plus `/health`. Every connection
+//! authenticates against one tenant app; server-level settings come from a
+//! JSON config file (see [`harness_agent::config`]) and per-app settings from
+//! the apps file (see [`harness_agent::apps`]). A background task garbage
+//! collects idle sessions past the configured TTL.
 
 use std::error::Error;
+use std::path::Path;
 use std::time::Duration;
 
-use agent_client_protocol_http::AcpHttpServer;
+use agent_client_protocol_http::{AcpHttpServer, CorsOptions, ServerOptions};
 
 use harness_agent::agent::{ServerCtx, build_agent};
 use harness_agent::apps::AppsRegistry;
-use harness_agent::config::ServerConfig;
+use harness_agent::config::{DEFAULT_CONFIG_PATH, ServerConfig};
 use harness_agent::session::SessionRegistry;
 
 /// How often the session GC sweeps for expired sessions.
@@ -35,7 +31,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         )
         .init();
 
-    let config = ServerConfig::from_env();
+    let config = ServerConfig::load(Path::new(DEFAULT_CONFIG_PATH))?;
     // Fail fast: an unreadable or invalid apps file means no client could
     // ever authenticate, so refuse to start instead of failing per connection.
     let registry = AppsRegistry::load(&config.apps_file)?;
@@ -71,7 +67,15 @@ async fn main() -> Result<(), Box<dyn Error>> {
     });
 
     // One agent component per connection; all share `server`.
-    let app = AcpHttpServer::new(move || build_agent(server.clone())).into_router();
+    //
+    // CORS is opened to any origin so the standalone browser demo (web/) can
+    // connect — browsers always send an Origin header, which the default
+    // (disabled) policy rejects. Prototype-only; restrict before production.
+    let app = AcpHttpServer::new(move || build_agent(server.clone()))
+        .with_options(
+            ServerOptions::default().with_cors(CorsOptions::allow_any_origin()),
+        )
+        .into_router();
 
     let listener = tokio::net::TcpListener::bind(&config.bind_addr).await?;
     axum::serve(listener, app)

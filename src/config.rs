@@ -1,22 +1,24 @@
-//! Server-level and per-app configuration.
+//! Configuration: process-level settings and per-app runtime settings.
 //!
-//! The process-level [`ServerConfig`] comes from the environment. Every app's
-//! runtime settings ([`AppConfig`]: LLM endpoint/credentials, context limits,
-//! iteration budget, workdir, system prompt, ...) live in the apps file loaded
-//! by [`crate::apps`] — one entry per tenant app. The file is re-read on every
-//! `authenticate`, so operator edits apply to the next connection without a
-//! restart.
+//! Architecture: [`ServerConfig`] (bind address, apps-file path, session TTL)
+//! is read once at startup from a JSON config file. Each tenant app's runtime
+//! settings ([`AppConfig`]) are not stored here — they live in the apps file
+//! (see [`crate::apps`]) and are re-read on every `authenticate`.
 
-use std::env;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+use serde::Deserialize;
 
 use crate::context::ContextConfig;
 
 /// Built-in system prompt for apps that do not set one.
 pub const DEFAULT_SYSTEM_PROMPT: &str = "You are a coding agent running on a server. You have tools to read, write and edit files and to run bash commands in the working directory; use them to accomplish tasks and verify your work. Be concise.";
 
-/// Process-level configuration, from the environment.
+/// Default path of the process-level config file (relative to the cwd).
+pub const DEFAULT_CONFIG_PATH: &str = "config.json";
+
+/// Process-level configuration.
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
     /// Address the HTTP/WebSocket server binds to.
@@ -30,20 +32,79 @@ pub struct ServerConfig {
 }
 
 impl ServerConfig {
-    /// Build from environment variables:
-    ///
-    /// | Variable            | Default          |
-    /// |---------------------|------------------|
-    /// | `HARNESS_BIND_ADDR` | `127.0.0.1:8080` |
-    /// | `HARNESS_APPS_FILE` | `apps.json`      |
-    /// | `SESSION_TTL_SECS`  | `900`            |
-    pub fn from_env() -> Self {
+    /// Load from `path`. A missing file yields the defaults; a malformed one
+    /// is a hard error (fail fast at startup).
+    pub fn load(path: &Path) -> Result<Self, ConfigError> {
+        let file = match std::fs::read_to_string(path) {
+            Ok(text) => serde_json::from_str(&text).map_err(|source| ConfigError::Parse {
+                path: path.to_path_buf(),
+                source,
+            })?,
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
+                ServerConfigFile::default()
+            }
+            Err(source) => {
+                return Err(ConfigError::Io {
+                    path: path.to_path_buf(),
+                    source,
+                });
+            }
+        };
+        Ok(Self {
+            bind_addr: file.bind_addr,
+            apps_file: file.apps_file,
+            session_ttl: Duration::from_secs(file.session_ttl_secs),
+        })
+    }
+}
+
+/// Wire format of the config file (camelCase, unknown fields rejected).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct ServerConfigFile {
+    #[serde(default = "default_bind_addr")]
+    bind_addr: String,
+    #[serde(default = "default_apps_file")]
+    apps_file: PathBuf,
+    #[serde(default = "default_session_ttl_secs")]
+    session_ttl_secs: u64,
+}
+
+impl Default for ServerConfigFile {
+    fn default() -> Self {
         Self {
-            bind_addr: env_str("HARNESS_BIND_ADDR", "127.0.0.1:8080"),
-            apps_file: PathBuf::from(env_str("HARNESS_APPS_FILE", "apps.json")),
-            session_ttl: Duration::from_secs(env_u64("SESSION_TTL_SECS", 900)),
+            bind_addr: default_bind_addr(),
+            apps_file: default_apps_file(),
+            session_ttl_secs: default_session_ttl_secs(),
         }
     }
+}
+
+fn default_bind_addr() -> String {
+    "127.0.0.1:8080".to_string()
+}
+
+fn default_apps_file() -> PathBuf {
+    PathBuf::from("apps.json")
+}
+
+fn default_session_ttl_secs() -> u64 {
+    900
+}
+
+/// What went wrong loading the config file.
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    #[error("cannot read config file {}: {source}", path.display())]
+    Io {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    #[error("config file {} is not valid: {source}", path.display())]
+    Parse {
+        path: PathBuf,
+        source: serde_json::Error,
+    },
 }
 
 /// Per-app runtime configuration, from one entry of the apps file.
@@ -83,32 +144,29 @@ impl AppConfig {
     }
 }
 
-fn env_str(key: &str, default: &str) -> String {
-    env::var(key).unwrap_or_else(|_| default.to_string())
-}
-
-fn env_u64(key: &str, default: u64) -> u64 {
-    env::var(key)
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(default)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn server_defaults_are_sane() {
-        // Note: depends on the ambient environment; only asserts the shape.
-        let cfg = ServerConfig::from_env();
-        assert!(!cfg.bind_addr.is_empty());
-        assert!(!cfg.apps_file.as_os_str().is_empty());
+    fn defaults_are_sane() {
+        let file = ServerConfigFile::default();
+        assert_eq!(file.bind_addr, "127.0.0.1:8080");
+        assert_eq!(file.apps_file, PathBuf::from("apps.json"));
+        assert_eq!(file.session_ttl_secs, 900);
+    }
+
+    #[test]
+    fn missing_file_uses_defaults() {
+        let cfg = ServerConfig::load(Path::new("/nonexistent/config.json"))
+            .expect("missing config file should yield defaults");
+        assert_eq!(cfg.bind_addr, "127.0.0.1:8080");
         assert!(cfg.session_ttl.as_secs() > 0);
     }
 
-    fn sample_app() -> AppConfig {
-        AppConfig {
+    #[test]
+    fn base_url_trailing_slash_is_normalized() {
+        let cfg = AppConfig {
             workdir: PathBuf::from("/srv/agents/acme"),
             llm_base_url: "https://example.com/v1/".into(),
             llm_api_key: String::new(),
@@ -118,12 +176,7 @@ mod tests {
             context: ContextConfig::default(),
             system_prompt: DEFAULT_SYSTEM_PROMPT.to_string(),
             max_tool_iterations: 8,
-        }
-    }
-
-    #[test]
-    fn base_url_trailing_slash_is_normalized() {
-        let cfg = sample_app();
+        };
         assert_eq!(
             cfg.chat_completions_url(),
             "https://example.com/v1/chat/completions"

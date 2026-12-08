@@ -19,7 +19,7 @@ use reqwest::Client;
 use reqwest::StatusCode;
 use serde_json::{Value, json};
 
-use crate::config::Config;
+use crate::config::AppConfig;
 use crate::context::{ChatMessage, Role};
 use crate::error::AgentError;
 
@@ -42,11 +42,11 @@ pub enum LlmDelta {
 #[derive(Clone)]
 pub struct LlmClient {
     http: Client,
-    config: Config,
+    config: AppConfig,
 }
 
 impl LlmClient {
-    pub fn new(config: &Config) -> Self {
+    pub fn new(config: &AppConfig) -> Self {
         // No request-level `.timeout()`: that deadline would also cut off long
         // streaming bodies. Connection setup is bounded via connect_timeout;
         // the overall stream deadline lives in the turn loop.

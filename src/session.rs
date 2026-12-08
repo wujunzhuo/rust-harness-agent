@@ -1,22 +1,29 @@
-//! In-memory session store.
+//! Process-level session registry.
 //!
-//! Each session owns its message history (user/assistant/tool messages,
-//! appended in order) and, while a prompt turn is in flight, a
-//! [`CancellationToken`] that `session/cancel` fires to interrupt the turn.
+//! Sessions — not apps — are the unit of isolation: they are keyed by
+//! `(app_id, session_id)`, so a session is reachable only through the app it
+//! was created under, and only by a client that presents its id (the id is
+//! the access capability; UUIDv4 makes it unguessable). Two clients of the
+//! same app never see each other's sessions unless one presents the other's
+//! id.
 //!
-//! Sessions live only for the lifetime of the process (the agent advertises
-//! `loadSession: false`).
+//! State is purely in-memory: a process restart loses everything (on-disk
+//! persistence is a future step — this registry is where it would hook in).
+//! Idle sessions expire after a TTL swept by the server's GC task via
+//! [`SessionRegistry::evict_expired`]; a session survives disconnects and can
+//! be reused by reconnecting with its id within the TTL.
 
 use std::collections::HashMap;
-
 use std::sync::Arc;
+use std::time::{Duration, Instant};
+
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::context::ChatMessage;
 
-/// Errors returned by [`SessionStore`].
+/// Errors returned by [`SessionRegistry`].
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SessionError {
     #[error("session not found: {0}")]
@@ -25,169 +32,346 @@ pub enum SessionError {
     TurnInProgress,
 }
 
-/// State of one session.
-#[derive(Debug, Default)]
+/// Identity of a live prompt turn: a registry-wide increasing id plus its
+/// cancellation token.
+///
+/// `CancellationToken` has no identity comparison, so the id is what lets
+/// [`SessionRegistry::end_turn`] clear only its own turn's slot — after a
+/// cancel race a newer turn may already own the session.
+#[derive(Debug, Clone)]
+pub struct TurnHandle {
+    id: u64,
+    token: CancellationToken,
+}
+
+impl TurnHandle {
+    /// The turn's cancellation token (`session/cancel` fires it).
+    pub fn token(&self) -> &CancellationToken {
+        &self.token
+    }
+}
+
+#[derive(Debug)]
 struct Session {
     messages: Vec<ChatMessage>,
-    /// Set while a prompt turn is running; fired by `session/cancel`.
-    cancel_token: Option<CancellationToken>,
+    /// Set while a prompt turn is live.
+    turn: Option<TurnHandle>,
+    /// Last activity; the GC evicts sessions idle past the TTL.
+    last_seen: Instant,
 }
 
-/// Shared, process-lifetime store of all sessions. Cheap to clone (an `Arc`).
+#[derive(Debug, Default)]
+struct RegistryInner {
+    sessions: HashMap<(String, String), Session>,
+    next_turn_id: u64,
+}
+
+/// Shared, process-lifetime registry of all sessions. Cheap to clone (an
+/// `Arc`).
 #[derive(Debug, Default, Clone)]
-pub struct SessionStore {
-    inner: Arc<Mutex<HashMap<String, Session>>>,
+pub struct SessionRegistry {
+    inner: Arc<Mutex<RegistryInner>>,
 }
 
-impl SessionStore {
+impl SessionRegistry {
     pub fn new() -> Self {
-        Self {
-            inner: Arc::new(Mutex::new(HashMap::new())),
-        }
+        Self::default()
     }
 
-    /// Create a new session and return its id.
-    pub async fn create(&self) -> String {
+    /// Create a new session under `app_id` and return its id.
+    pub async fn create(&self, app_id: &str) -> String {
         let id = Uuid::new_v4().to_string();
-        self.inner.lock().await.insert(id.clone(), Session::default());
+        let mut inner = self.inner.lock().await;
+        inner.sessions.insert(
+            key(app_id, &id),
+            Session {
+                messages: Vec::new(),
+                turn: None,
+                last_seen: Instant::now(),
+            },
+        );
         id
     }
 
-    /// Append a message to a session's history.
-    pub async fn append(&self, session_id: &str, msg: ChatMessage) -> Result<(), SessionError> {
-        let mut sessions = self.inner.lock().await;
-        let session = sessions
-            .get_mut(session_id)
+    /// Append a message to a session's history (and mark it active).
+    pub async fn append(
+        &self,
+        app_id: &str,
+        session_id: &str,
+        msg: ChatMessage,
+    ) -> Result<(), SessionError> {
+        let mut inner = self.inner.lock().await;
+        let session = inner
+            .sessions
+            .get_mut(&key(app_id, session_id))
             .ok_or_else(|| SessionError::NotFound(session_id.to_string()))?;
         session.messages.push(msg);
+        session.last_seen = Instant::now();
         Ok(())
     }
 
-    /// Clone of a session's full history, or `None` if the session is unknown.
-    pub async fn history(&self, session_id: &str) -> Option<Vec<ChatMessage>> {
-        self.inner.lock().await.get(session_id).map(|s| s.messages.clone())
+    /// Clone of a session's full history, or `None` if the session is unknown
+    /// under `app_id`. Marks the session active.
+    pub async fn history(&self, app_id: &str, session_id: &str) -> Option<Vec<ChatMessage>> {
+        let mut inner = self.inner.lock().await;
+        let session = inner.sessions.get_mut(&key(app_id, session_id))?;
+        session.last_seen = Instant::now();
+        Some(session.messages.clone())
     }
 
-    /// Begin a prompt turn: creates the turn's [`CancellationToken`] and
-    /// registers it on the session.
+    /// Begin a prompt turn: registers a fresh [`TurnHandle`] on the session.
     ///
-    /// Fails with [`SessionError::TurnInProgress`] if another turn is already
-    /// running (v1 does not queue concurrent prompts per session).
-    pub async fn begin_turn(&self, session_id: &str) -> Result<CancellationToken, SessionError> {
-        let mut sessions = self.inner.lock().await;
+    /// Fails with [`SessionError::TurnInProgress`] if a *live* turn is
+    /// running. A turn whose token was cancelled (its task died — e.g. aborted
+    /// when the connection dropped) reads as free, so a disconnect never
+    /// strands a session until TTL expiry.
+    pub async fn begin_turn(
+        &self,
+        app_id: &str,
+        session_id: &str,
+    ) -> Result<TurnHandle, SessionError> {
+        let mut inner = self.inner.lock().await;
+        // Destructure so `sessions` and `next_turn_id` borrow disjointly
+        // (field access through the MutexGuard's DerefMut would not).
+        let RegistryInner {
+            sessions,
+            next_turn_id,
+        } = &mut *inner;
         let session = sessions
-            .get_mut(session_id)
+            .get_mut(&key(app_id, session_id))
             .ok_or_else(|| SessionError::NotFound(session_id.to_string()))?;
-        if session.cancel_token.is_some() {
+        if session
+            .turn
+            .as_ref()
+            .is_some_and(|turn| !turn.token.is_cancelled())
+        {
             return Err(SessionError::TurnInProgress);
         }
-        let token = CancellationToken::new();
-        session.cancel_token = Some(token.clone());
-        Ok(token)
+        *next_turn_id += 1;
+        let turn = TurnHandle {
+            id: *next_turn_id,
+            token: CancellationToken::new(),
+        };
+        session.turn = Some(turn.clone());
+        session.last_seen = Instant::now();
+        Ok(turn)
     }
 
-    /// Finish the current turn: drop its cancellation token.
-    pub async fn end_turn(&self, session_id: &str) {
-        if let Some(session) = self.inner.lock().await.get_mut(session_id) {
-            session.cancel_token = None;
+    /// Finish the current turn. Clears the slot only if it still holds this
+    /// turn's handle — after a cancel race a newer turn may own it.
+    pub async fn end_turn(&self, app_id: &str, session_id: &str, turn: &TurnHandle) {
+        let mut inner = self.inner.lock().await;
+        if let Some(session) = inner.sessions.get_mut(&key(app_id, session_id)) {
+            if session
+                .turn
+                .as_ref()
+                .is_some_and(|current| current.id == turn.id)
+            {
+                session.turn = None;
+            }
+            session.last_seen = Instant::now();
         }
     }
 
     /// Fire the in-flight turn's cancellation token.
     ///
-    /// Returns `true` if a turn was active and got cancelled.
-    pub async fn cancel(&self, session_id: &str) -> bool {
-        let guard = self.inner.lock().await;
-        match guard.get(session_id).and_then(|s| s.cancel_token.clone()) {
-            Some(token) => {
-                token.cancel();
-                true
+    /// Returns `true` if a turn was registered (and thus fired — repeated
+    /// cancels are idempotent), `false` if the session or turn is unknown.
+    pub async fn cancel(&self, app_id: &str, session_id: &str) -> bool {
+        let mut inner = self.inner.lock().await;
+        match inner.sessions.get_mut(&key(app_id, session_id)) {
+            Some(session) => {
+                session.last_seen = Instant::now();
+                match session.turn.as_ref() {
+                    Some(turn) => {
+                        turn.token.cancel();
+                        true
+                    }
+                    None => false,
+                }
             }
             None => false,
         }
     }
 
-    /// Whether a prompt turn is currently in flight for the session.
-    pub async fn turn_active(&self, session_id: &str) -> bool {
-        self.inner
-            .lock()
-            .await
-            .get(session_id)
-            .is_some_and(|s| s.cancel_token.is_some())
+    /// Drop sessions idle for at least `ttl` whose turn is not live; returns
+    /// the number evicted. Called periodically by the server's GC task.
+    pub async fn evict_expired(&self, ttl: Duration) -> usize {
+        let mut inner = self.inner.lock().await;
+        let now = Instant::now();
+        let before = inner.sessions.len();
+        inner.sessions.retain(|_, session| {
+            let live_turn = session
+                .turn
+                .as_ref()
+                .is_some_and(|turn| !turn.token.is_cancelled());
+            live_turn || now.duration_since(session.last_seen) < ttl
+        });
+        before - inner.sessions.len()
     }
+}
+
+fn key(app_id: &str, session_id: &str) -> (String, String) {
+    (app_id.to_string(), session_id.to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    const APP: &str = "app";
+
     #[tokio::test]
     async fn create_returns_unique_ids() {
-        let store = SessionStore::new();
-        let a = store.create().await;
-        let b = store.create().await;
+        let registry = SessionRegistry::new();
+        let a = registry.create(APP).await;
+        let b = registry.create(APP).await;
         assert_ne!(a, b);
-        assert!(store.history(&a).await.is_some());
+        assert!(registry.history(APP, &a).await.is_some());
     }
 
     #[tokio::test]
     async fn append_preserves_order() {
-        let store = SessionStore::new();
-        let id = store.create().await;
-        store.append(&id, ChatMessage::user("q1")).await.unwrap();
-        store.append(&id, ChatMessage::assistant("a1")).await.unwrap();
-        store.append(&id, ChatMessage::user("q2")).await.unwrap();
-        let history = store.history(&id).await.unwrap();
+        let registry = SessionRegistry::new();
+        let id = registry.create(APP).await;
+        registry.append(APP, &id, ChatMessage::user("q1")).await.unwrap();
+        registry
+            .append(APP, &id, ChatMessage::assistant("a1"))
+            .await
+            .unwrap();
+        registry.append(APP, &id, ChatMessage::user("q2")).await.unwrap();
+        let history = registry.history(APP, &id).await.unwrap();
         assert_eq!(history.len(), 3);
         assert_eq!(history[0].content, "q1");
         assert_eq!(history[2].content, "q2");
     }
 
     #[tokio::test]
-    async fn unknown_session_errors() {
-        let store = SessionStore::new();
+    async fn sessions_are_scoped_per_app() {
+        // The same session id under a different app is a different (unknown)
+        // session: cross-app access is structurally impossible.
+        let registry = SessionRegistry::new();
+        let id = registry.create("app-a").await;
+        assert!(registry.history("app-b", &id).await.is_none());
         assert_eq!(
-            store.append("nope", ChatMessage::user("x")).await,
+            registry
+                .append("app-b", &id, ChatMessage::user("x"))
+                .await,
+            Err(SessionError::NotFound(id.clone()))
+        );
+        assert!(registry.history("app-a", &id).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn unknown_session_errors() {
+        let registry = SessionRegistry::new();
+        assert_eq!(
+            registry.append(APP, "nope", ChatMessage::user("x")).await,
             Err(SessionError::NotFound("nope".into()))
         );
-        assert!(store.history("nope").await.is_none());
+        assert!(registry.history(APP, "nope").await.is_none());
         assert_eq!(
-            store.begin_turn("nope").await,
-            Err(SessionError::NotFound("nope".into()))
+            registry.begin_turn(APP, "nope").await.unwrap_err(),
+            SessionError::NotFound("nope".into())
         );
     }
 
     #[tokio::test]
     async fn second_concurrent_turn_is_rejected() {
-        let store = SessionStore::new();
-        let id = store.create().await;
-        let first = store.begin_turn(&id).await.unwrap();
-        assert!(!first.is_cancelled());
-        assert_eq!(store.begin_turn(&id).await, Err(SessionError::TurnInProgress));
-        assert!(store.turn_active(&id).await);
+        let registry = SessionRegistry::new();
+        let id = registry.create(APP).await;
+        let first = registry.begin_turn(APP, &id).await.unwrap();
+        assert!(!first.token().is_cancelled());
+        assert_eq!(
+            registry.begin_turn(APP, &id).await.unwrap_err(),
+            SessionError::TurnInProgress
+        );
 
-        store.end_turn(&id).await;
-        assert!(!store.turn_active(&id).await);
-        assert!(store.begin_turn(&id).await.is_ok());
+        registry.end_turn(APP, &id, &first).await;
+        assert!(registry.begin_turn(APP, &id).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn cancelled_turn_frees_the_slot() {
+        // Simulates a turn whose task died without cleanup (connection abort):
+        // the token is fired but the slot still references it.
+        let registry = SessionRegistry::new();
+        let id = registry.create(APP).await;
+        let first = registry.begin_turn(APP, &id).await.unwrap();
+        first.token().cancel();
+
+        // The dead turn reads as free, so the session is not stranded.
+        let second = registry.begin_turn(APP, &id).await.unwrap();
+        assert_ne!(first.id, second.id);
+    }
+
+    #[tokio::test]
+    async fn end_turn_only_clears_its_own_turn() {
+        // Cancel race: turn 1's token fires, turn 2 takes the slot, then
+        // turn 1's (still unwinding) end_turn must not clear turn 2.
+        let registry = SessionRegistry::new();
+        let id = registry.create(APP).await;
+        let first = registry.begin_turn(APP, &id).await.unwrap();
+        first.token().cancel();
+        let second = registry.begin_turn(APP, &id).await.unwrap();
+
+        registry.end_turn(APP, &id, &first).await;
+        // Turn 2 still owns the slot:
+        assert_eq!(
+            registry.begin_turn(APP, &id).await.unwrap_err(),
+            SessionError::TurnInProgress
+        );
+
+        registry.end_turn(APP, &id, &second).await;
+        assert!(registry.begin_turn(APP, &id).await.is_ok());
     }
 
     #[tokio::test]
     async fn cancel_fires_inflight_token() {
-        let store = SessionStore::new();
-        let id = store.create().await;
-        let token = store.begin_turn(&id).await.unwrap();
+        let registry = SessionRegistry::new();
+        let id = registry.create(APP).await;
+        let turn = registry.begin_turn(APP, &id).await.unwrap();
 
-        assert!(store.cancel(&id).await);
-        assert!(token.is_cancelled());
+        assert!(registry.cancel(APP, &id).await);
+        assert!(turn.token().is_cancelled());
 
-        // The token stays registered until the turn task calls end_turn, so a
-        // repeated cancel is idempotent and still reports "a turn was active".
-        assert!(store.cancel(&id).await);
+        // The turn stays registered until end_turn, so a repeated cancel is
+        // idempotent and still reports "a turn was active".
+        assert!(registry.cancel(APP, &id).await);
 
         // Once the turn finishes, cancel is a no-op.
-        store.end_turn(&id).await;
-        assert!(!store.cancel(&id).await);
+        registry.end_turn(APP, &id, &turn).await;
+        assert!(!registry.cancel(APP, &id).await);
         // Cancelling an unknown session is a no-op too.
-        assert!(!store.cancel("unknown").await);
+        assert!(!registry.cancel(APP, "unknown").await);
+    }
+
+    #[tokio::test]
+    async fn evict_expired_drops_idle_sessions() {
+        let registry = SessionRegistry::new();
+        let id = registry.create(APP).await;
+        // A zero TTL evicts everything without a live turn.
+        assert_eq!(registry.evict_expired(Duration::ZERO).await, 1);
+        assert!(registry.history(APP, &id).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn evict_expired_keeps_fresh_and_live_turn_sessions() {
+        let registry = SessionRegistry::new();
+        let idle = registry.create(APP).await;
+        let busy = registry.create(APP).await;
+        let turn = registry.begin_turn(APP, &busy).await.unwrap();
+
+        // Generous TTL: both sessions are fresh enough to survive.
+        assert_eq!(registry.evict_expired(Duration::from_secs(900)).await, 0);
+        // Zero TTL: the idle one goes, the live turn is spared.
+        assert_eq!(registry.evict_expired(Duration::ZERO).await, 1);
+        assert!(registry.history(APP, &idle).await.is_none());
+        assert!(registry.history(APP, &busy).await.is_some());
+
+        // A cancelled (dead) turn is no longer live: evictable.
+        turn.token().cancel();
+        assert_eq!(registry.evict_expired(Duration::ZERO).await, 1);
+        assert!(registry.history(APP, &busy).await.is_none());
     }
 }

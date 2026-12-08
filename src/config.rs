@@ -1,8 +1,11 @@
-//! Environment-based configuration.
+//! Server-level and per-app configuration.
 //!
-//! Every knob has a sane default so the agent runs with no configuration;
-//! real deployments point `LLM_BASE_URL`/`LLM_API_KEY`/`LLM_MODEL` at their
-//! OpenAI-compatible provider.
+//! The process-level [`ServerConfig`] comes from the environment. Every app's
+//! runtime settings ([`AppConfig`]: LLM endpoint/credentials, context limits,
+//! iteration budget, workdir, system prompt, ...) live in the apps file loaded
+//! by [`crate::apps`] — one entry per tenant app. The file is re-read on every
+//! `authenticate`, so operator edits apply to the next connection without a
+//! restart.
 
 use std::env;
 use std::path::PathBuf;
@@ -10,10 +13,42 @@ use std::time::Duration;
 
 use crate::context::ContextConfig;
 
+/// Built-in system prompt for apps that do not set one.
+pub const DEFAULT_SYSTEM_PROMPT: &str = "You are a coding agent running on a server. You have tools to read, write and edit files and to run bash commands in the working directory; use them to accomplish tasks and verify your work. Be concise.";
+
+/// Process-level configuration, from the environment.
 #[derive(Debug, Clone)]
-pub struct Config {
+pub struct ServerConfig {
     /// Address the HTTP/WebSocket server binds to.
     pub bind_addr: String,
+    /// Apps file (JSON) listing every tenant app. Re-read on every
+    /// `authenticate`; validated at startup so a broken file fails fast.
+    pub apps_file: PathBuf,
+    /// How long a session survives after its last activity before the GC
+    /// drops it.
+    pub session_ttl: Duration,
+}
+
+impl ServerConfig {
+    /// Build from environment variables:
+    ///
+    /// | Variable            | Default          |
+    /// |---------------------|------------------|
+    /// | `HARNESS_BIND_ADDR` | `127.0.0.1:8080` |
+    /// | `HARNESS_APPS_FILE` | `apps.json`      |
+    /// | `SESSION_TTL_SECS`  | `900`            |
+    pub fn from_env() -> Self {
+        Self {
+            bind_addr: env_str("HARNESS_BIND_ADDR", "127.0.0.1:8080"),
+            apps_file: PathBuf::from(env_str("HARNESS_APPS_FILE", "apps.json")),
+            session_ttl: Duration::from_secs(env_u64("SESSION_TTL_SECS", 900)),
+        }
+    }
+}
+
+/// Per-app runtime configuration, from one entry of the apps file.
+#[derive(Debug, Clone)]
+pub struct AppConfig {
     /// Working directory tools operate in: relative file paths resolve
     /// against it and `bash` commands run with it as cwd.
     pub workdir: PathBuf,
@@ -34,50 +69,11 @@ pub struct Config {
     pub context: ContextConfig,
     /// System prompt prepended to every LLM request (not stored in sessions).
     pub system_prompt: String,
+    /// Upper bound on LLM round-trips inside one user turn (tool loop budget).
+    pub max_tool_iterations: usize,
 }
 
-impl Config {
-    /// Build from environment variables:
-    ///
-    /// | Variable                | Default                      |
-    /// |-------------------------|------------------------------|
-    /// | `HARNESS_BIND_ADDR`     | `127.0.0.1:8080`             |
-    /// | `HARNESS_WORKDIR`       | process current directory    |
-    /// | `LLM_BASE_URL`          | `https://api.openai.com/v1`  |
-    /// | `LLM_API_KEY`           | *(empty)*                    |
-    /// | `LLM_MODEL`             | `gpt-4o-mini`                |
-    /// | `LLM_TIMEOUT_SECS`      | `120`                        |
-    /// | `TOOL_TIMEOUT_SECS`     | `120`                        |
-    /// | `CONTEXT_TOKEN_BUDGET`  | `8000`                       |
-    /// | `CONTEXT_MAX_TURNS`     | `16`                         |
-    /// | `SYSTEM_PROMPT`         | built-in concise-assistant prompt |
-    pub fn from_env() -> Self {
-        Self {
-            bind_addr: env_str("HARNESS_BIND_ADDR", "127.0.0.1:8080"),
-            workdir: env::var_os("HARNESS_WORKDIR")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| {
-                    env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
-                }),
-            llm_base_url: env_str("LLM_BASE_URL", "https://api.openai.com/v1"),
-            llm_api_key: env_str("LLM_API_KEY", ""),
-            llm_model: env_str("LLM_MODEL", "gpt-4o-mini"),
-            llm_timeout: Duration::from_secs(env_u64("LLM_TIMEOUT_SECS", 120)),
-            tool_timeout: Duration::from_secs(env_u64("TOOL_TIMEOUT_SECS", 120)),
-            context: ContextConfig {
-                token_budget: env_usize("CONTEXT_TOKEN_BUDGET", 8_000),
-                max_turns: env_usize("CONTEXT_MAX_TURNS", 16),
-            },
-            system_prompt: env_str(
-                "SYSTEM_PROMPT",
-                "You are a coding agent running on a server. You have tools \
-                 to read, write and edit files and to run bash commands in \
-                 the working directory; use them to accomplish tasks and \
-                 verify your work. Be concise.",
-            ),
-        }
-    }
-
+impl AppConfig {
     /// Full chat-completions endpoint URL derived from [`Self::llm_base_url`].
     pub fn chat_completions_url(&self) -> String {
         format!(
@@ -98,30 +94,36 @@ fn env_u64(key: &str, default: u64) -> u64 {
         .unwrap_or(default)
 }
 
-fn env_usize(key: &str, default: usize) -> usize {
-    env_u64(key, default as u64) as usize
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn defaults_are_sane() {
+    fn server_defaults_are_sane() {
         // Note: depends on the ambient environment; only asserts the shape.
-        let cfg = Config::from_env();
+        let cfg = ServerConfig::from_env();
         assert!(!cfg.bind_addr.is_empty());
-        assert!(cfg.chat_completions_url().ends_with("/chat/completions"));
-        assert!(cfg.llm_timeout.as_secs() > 0);
-        assert!(cfg.tool_timeout.as_secs() > 0);
-        assert!(!cfg.workdir.as_os_str().is_empty());
-        assert!(cfg.context.max_turns >= 1);
+        assert!(!cfg.apps_file.as_os_str().is_empty());
+        assert!(cfg.session_ttl.as_secs() > 0);
+    }
+
+    fn sample_app() -> AppConfig {
+        AppConfig {
+            workdir: PathBuf::from("/srv/agents/acme"),
+            llm_base_url: "https://example.com/v1/".into(),
+            llm_api_key: String::new(),
+            llm_model: "test-model".into(),
+            llm_timeout: Duration::from_secs(120),
+            tool_timeout: Duration::from_secs(120),
+            context: ContextConfig::default(),
+            system_prompt: DEFAULT_SYSTEM_PROMPT.to_string(),
+            max_tool_iterations: 8,
+        }
     }
 
     #[test]
     fn base_url_trailing_slash_is_normalized() {
-        let mut cfg = Config::from_env();
-        cfg.llm_base_url = "https://example.com/v1/".into();
+        let cfg = sample_app();
         assert_eq!(
             cfg.chat_completions_url(),
             "https://example.com/v1/chat/completions"

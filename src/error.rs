@@ -1,40 +1,32 @@
 //! Agent error taxonomy and its mapping onto JSON-RPC error objects.
 //!
-//! Failure modes that originate from the LLM provider (or from session state)
-//! are mapped to JSON-RPC errors so client SDKs can identify them:
+//! Only standard JSON-RPC/ACP codes are used; the stable `data.reason`
+//! discriminator carries the specifics, so clients match on `reason` and
+//! never on vendor codes:
 //!
-//! | `AgentError`        | code     | `data.reason`        |
-//! |---------------------|----------|----------------------|
-//! | `RateLimited`       | `-32020` | `rate_limited`       |
-//! | `Timeout`           | `-32021` | `timeout`            |
-//! | `LlmProvider`       | `-32022` | `llm_error`          |
-//! | `LlmAuth`           | `-32023` | `llm_auth`           |
-//! | `TurnInProgress`    | `-32024` | `turn_in_progress`   |
-//! | `SessionNotFound`   | `-32002` | `session_not_found`  |
-//! | `EmptyPrompt`       | `-32602` | `empty_prompt`       |
+//! | `AgentError`        | code                            | `data.reason`         |
+//! |---------------------|---------------------------------|-----------------------|
+//! | `RateLimited`       | `-32603` InternalError          | `rate_limited`        |
+//! | `Timeout`           | `-32603` InternalError          | `timeout`             |
+//! | `LlmProvider`       | `-32603` InternalError          | `llm_error`           |
+//! | `LlmAuth`           | `-32603` InternalError          | `llm_auth`            |
+//! | `TurnInProgress`    | `-32603` InternalError          | `turn_in_progress`    |
+//! | `AppsFile`          | `-32603` InternalError          | `apps_file_error`     |
+//! | `SessionNotFound`   | `-32002` ResourceNotFound       | `session_not_found`   |
+//! | `EmptyPrompt`       | `-32602` InvalidParams          | `empty_prompt`        |
+//! | `Unauthenticated`   | `-32000` AuthRequired           | *(the detail string)* |
 //!
-//! All custom codes live in the JSON-RPC server-error range
-//! (`-32000..=-32099`). Every error carries a stable `data.reason`
-//! discriminator, so clients can match on `data.reason` even if codes shift.
-//! `rate_limited` additionally carries `data.retryAfterMs` when the provider
-//! sent a `Retry-After` header, and `llm_error` carries `data.status` when the
-//! provider answered with an HTTP status.
+//! `Unauthenticated`'s `detail` is one of `unauthenticated` (a session method
+//! was called before `authenticate`), `invalid_token`, `missing_token`,
+//! `unknown_auth_method` or `already_authenticated` (failed `authenticate`).
+//! `rate_limited` carries `data.retryAfterMs` when the provider sent a
+//! `Retry-After` header, `llm_error` carries `data.status` when the provider
+//! answered with an HTTP status, and `apps_file_error` carries `data.message`.
 
 use agent_client_protocol::{Error as AcpError, ErrorCode};
 use serde_json::json;
 
 use crate::session::SessionError;
-
-/// Provider rate limit (HTTP 429).
-pub const CODE_RATE_LIMITED: i32 = -32020;
-/// The LLM request exceeded its deadline.
-pub const CODE_TIMEOUT: i32 = -32021;
-/// Generic LLM provider failure (connection, 5xx, malformed stream, ...).
-pub const CODE_LLM_ERROR: i32 = -32022;
-/// LLM provider rejected our credentials (HTTP 401/403).
-pub const CODE_LLM_AUTH: i32 = -32023;
-/// Another prompt turn is already running for the session.
-pub const CODE_TURN_IN_PROGRESS: i32 = -32024;
 
 /// Errors that can occur while serving an ACP request.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
@@ -54,7 +46,8 @@ pub enum AgentError {
         message: String,
         status: Option<u16>,
     },
-    /// `session/prompt` referenced an unknown session.
+    /// `session/*` referenced an unknown session: wrong app, expired (TTL),
+    /// or never existed.
     #[error("session not found: {0}")]
     SessionNotFound(String),
     /// The prompt carried no usable text content.
@@ -63,6 +56,13 @@ pub enum AgentError {
     /// A prompt turn is already in flight for this session.
     #[error("a turn is already in progress for this session")]
     TurnInProgress,
+    /// The connection must `authenticate` before it may use sessions (or the
+    /// `authenticate` attempt failed). `detail` is the stable `data.reason`.
+    #[error("authentication required ({detail})")]
+    Unauthenticated { detail: &'static str },
+    /// The apps file could not be loaded or failed validation.
+    #[error("apps file error: {0}")]
+    AppsFile(String),
 }
 
 impl AgentError {
@@ -76,19 +76,23 @@ impl AgentError {
             Self::SessionNotFound(_) => "session_not_found",
             Self::EmptyPrompt => "empty_prompt",
             Self::TurnInProgress => "turn_in_progress",
+            Self::Unauthenticated { detail } => detail,
+            Self::AppsFile(_) => "apps_file_error",
         }
     }
 
-    /// The JSON-RPC error code for this error.
+    /// The JSON-RPC error code for this error (standard codes only).
     pub fn code(&self) -> ErrorCode {
         match self {
-            Self::RateLimited { .. } => ErrorCode::new(CODE_RATE_LIMITED),
-            Self::Timeout => ErrorCode::new(CODE_TIMEOUT),
-            Self::LlmAuth => ErrorCode::new(CODE_LLM_AUTH),
-            Self::LlmProvider { .. } => ErrorCode::new(CODE_LLM_ERROR),
+            Self::RateLimited { .. }
+            | Self::Timeout
+            | Self::LlmAuth
+            | Self::LlmProvider { .. }
+            | Self::TurnInProgress
+            | Self::AppsFile(_) => ErrorCode::INTERNAL_ERROR,
             Self::SessionNotFound(_) => ErrorCode::RESOURCE_NOT_FOUND,
             Self::EmptyPrompt => ErrorCode::INVALID_PARAMS,
-            Self::TurnInProgress => ErrorCode::new(CODE_TURN_IN_PROGRESS),
+            Self::Unauthenticated { .. } => ErrorCode::AUTH_REQUIRED,
         }
     }
 }
@@ -106,6 +110,9 @@ impl From<AgentError> for AcpError {
                 status: Some(status), ..
             } => {
                 data["status"] = json!(status);
+            }
+            AgentError::AppsFile(message) => {
+                data["message"] = json!(message);
             }
             _ => {}
         }
@@ -127,24 +134,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rate_limited_maps_to_dedicated_code_and_reason() {
-        let err: AcpError = AgentError::RateLimited {
+    fn provider_errors_map_to_internal_error_with_stable_reasons() {
+        let rate_limited: AcpError = AgentError::RateLimited {
             retry_after_ms: Some(1_500),
         }
         .into();
-        assert_eq!(err.code.value(), CODE_RATE_LIMITED);
-        assert_eq!(err.data.as_ref().unwrap()["reason"], json!("rate_limited"));
+        assert_eq!(rate_limited.code.value(), -32603);
         assert_eq!(
-            err.data.as_ref().unwrap()["retryAfterMs"],
+            rate_limited.data.as_ref().unwrap()["reason"],
+            json!("rate_limited")
+        );
+        assert_eq!(
+            rate_limited.data.as_ref().unwrap()["retryAfterMs"],
             json!(1_500)
         );
-    }
 
-    #[test]
-    fn timeout_maps_to_dedicated_code_and_reason() {
-        let err: AcpError = AgentError::Timeout.into();
-        assert_eq!(err.code.value(), CODE_TIMEOUT);
-        assert_eq!(err.data.as_ref().unwrap()["reason"], json!("timeout"));
+        let timeout: AcpError = AgentError::Timeout.into();
+        assert_eq!(timeout.code.value(), -32603);
+        assert_eq!(timeout.data.as_ref().unwrap()["reason"], json!("timeout"));
+
+        let llm_auth: AcpError = AgentError::LlmAuth.into();
+        assert_eq!(llm_auth.code.value(), -32603);
+        assert_eq!(llm_auth.data.as_ref().unwrap()["reason"], json!("llm_auth"));
     }
 
     #[test]
@@ -154,16 +165,33 @@ mod tests {
             status: Some(503),
         }
         .into();
-        assert_eq!(err.code.value(), CODE_LLM_ERROR);
+        assert_eq!(err.code.value(), -32603);
         assert_eq!(err.data.as_ref().unwrap()["reason"], json!("llm_error"));
         assert_eq!(err.data.as_ref().unwrap()["status"], json!(503));
     }
 
     #[test]
-    fn auth_failure_maps_to_dedicated_code() {
-        let err: AcpError = AgentError::LlmAuth.into();
-        assert_eq!(err.code.value(), CODE_LLM_AUTH);
-        assert_eq!(err.data.as_ref().unwrap()["reason"], json!("llm_auth"));
+    fn unauthenticated_maps_to_auth_required_with_detail_reason() {
+        let err: AcpError = AgentError::Unauthenticated {
+            detail: "invalid_token",
+        }
+        .into();
+        assert_eq!(err.code.value(), -32000);
+        assert_eq!(
+            err.data.as_ref().unwrap()["reason"],
+            json!("invalid_token")
+        );
+    }
+
+    #[test]
+    fn apps_file_error_carries_message() {
+        let err: AcpError = AgentError::AppsFile("boom".into()).into();
+        assert_eq!(err.code.value(), -32603);
+        assert_eq!(
+            err.data.as_ref().unwrap()["reason"],
+            json!("apps_file_error")
+        );
+        assert_eq!(err.data.as_ref().unwrap()["message"], json!("boom"));
     }
 
     #[test]
@@ -177,7 +205,7 @@ mod tests {
         );
 
         let busy: AcpError = AgentError::from(SessionError::TurnInProgress).into();
-        assert_eq!(busy.code.value(), CODE_TURN_IN_PROGRESS);
+        assert_eq!(busy.code.value(), -32603);
         assert_eq!(
             busy.data.as_ref().unwrap()["reason"],
             json!("turn_in_progress")

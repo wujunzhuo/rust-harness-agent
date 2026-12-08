@@ -28,15 +28,12 @@ use agent_client_protocol::v1::schema::{
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::Client;
 
-use crate::config::Config;
+use crate::agent::BoundApp;
 use crate::context::{ChatMessage, ToolCallRequest, trim_context};
 use crate::error::AgentError;
-use crate::llm::{LlmClient, LlmDelta};
-use crate::session::SessionStore;
+use crate::llm::LlmDelta;
+use crate::session::SessionRegistry;
 use crate::tools::{AppContext, ToolResult};
-
-/// Upper bound on LLM round-trips inside one user turn (tool loop budget).
-pub const MAX_TOOL_ITERATIONS: usize = 8;
 
 /// Why a turn ended. Maps 1:1 onto an ACP `StopReason`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,44 +81,48 @@ enum StreamEnd {
 /// Partial assistant output from a cancelled or failed turn is *not*
 /// appended to the session history; the user message stays as the last
 /// entry, so the next prompt continues cleanly.
-#[allow(clippy::too_many_arguments)] // internal wiring fn; a context struct would add indirection without value
+///
+/// All per-app state (LLM client, config, tool context) travels in `bound`,
+/// resolved from the apps file when the connection authenticated; sessions
+/// are addressed by `(bound.app_id, session_id)`.
 pub async fn run_turn(
     cx: &ConnectionTo<Client>,
-    store: &SessionStore,
+    sessions: &SessionRegistry,
     session_id: &str,
     user_text: &str,
-    llm: &LlmClient,
-    app: &AppContext,
-    config: &Config,
+    bound: &BoundApp,
     token: CancellationToken,
 ) -> Result<TurnOutcome, AgentError> {
-    store
-        .append(session_id, ChatMessage::user(user_text))
+    let app_id = bound.app_id.as_str();
+    sessions
+        .append(app_id, session_id, ChatMessage::user(user_text))
         .await?;
     let session_id = SessionId::from(session_id.to_string());
 
-    for _iteration in 0..MAX_TOOL_ITERATIONS {
+    for _iteration in 0..bound.state.config.max_tool_iterations {
         if token.is_cancelled() {
             return Ok(TurnOutcome::Cancelled);
         }
 
         // Context v1: system prompt + the most recent turns that fit the
         // token budget (no compression).
-        let history = store
-            .history(&session_id.0)
+        let history = sessions
+            .history(app_id, &session_id.0)
             .await
             .ok_or_else(|| AgentError::SessionNotFound(session_id.to_string()))?;
-        let mut llm_messages = vec![ChatMessage::system(config.system_prompt.clone())];
-        llm_messages.extend(trim_context(&history, &config.context));
+        let mut llm_messages = vec![ChatMessage::system(
+            bound.state.config.system_prompt.clone(),
+        )];
+        llm_messages.extend(trim_context(&history, &bound.state.config.context));
 
         // Opening the HTTP stream races cancellation as well.
-        let tool_specs = app.tools.openai_specs();
+        let tool_specs = bound.ctx.tools.openai_specs();
         let mut stream = tokio::select! {
-            opened = llm.stream_chat(&llm_messages, &tool_specs) => opened?,
+            opened = bound.state.llm.stream_chat(&llm_messages, &tool_specs) => opened?,
             _ = token.cancelled() => return Ok(TurnOutcome::Cancelled),
         };
 
-        let deadline = tokio::time::sleep(config.llm_timeout);
+        let deadline = tokio::time::sleep(bound.state.config.llm_timeout);
         tokio::pin!(deadline);
 
         let mut content = String::new();
@@ -176,8 +177,8 @@ pub async fn run_turn(
 
         // Final answer: no tool calls requested.
         if tool_calls.is_empty() {
-            store
-                .append(&session_id.0, ChatMessage::assistant(content))
+            sessions
+                .append(app_id, &session_id.0, ChatMessage::assistant(content))
                 .await?;
             return Ok(TurnOutcome::EndTurn);
         }
@@ -196,8 +197,9 @@ pub async fn run_turn(
                 arguments: call.arguments,
             })
             .collect();
-        store
+        sessions
             .append(
+                app_id,
                 &session_id.0,
                 ChatMessage::assistant_with_tool_calls(content, calls.clone()),
             )
@@ -206,8 +208,15 @@ pub async fn run_turn(
         // Independent calls run in parallel; each is bounded by the tool
         // timeout and races the turn's cancellation. Progress goes out as
         // ACP `tool_call` / `tool_call_update` notifications.
-        let outcomes =
-            run_tool_calls(cx, app, &session_id, &calls, &token, config.tool_timeout).await;
+        let outcomes = run_tool_calls(
+            cx,
+            &bound.ctx,
+            &session_id,
+            &calls,
+            &token,
+            bound.state.config.tool_timeout,
+        )
+        .await;
         if token.is_cancelled() {
             return Ok(TurnOutcome::Cancelled);
         }
@@ -216,8 +225,8 @@ pub async fn run_turn(
                 Ok(result) => result.text,
                 Err(message) => format!("error: {message}"),
             };
-            store
-                .append(&session_id.0, ChatMessage::tool(&call.id, &call.name, text))
+            sessions
+                .append(app_id, &session_id.0, ChatMessage::tool(&call.id, &call.name, text))
                 .await?;
         }
     }

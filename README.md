@@ -9,6 +9,8 @@
 - session 按 `(app_id, session_id)` 隔离，ID 为无连字符的 UUID v7；断线后
   `sessionTtlSecs`（默认 900 秒）内可凭 id 续聊
 - 服务端 agent loop：流式 LLM → 并行执行工具 → 结果回灌，直到最终回复
+- 工具执行后端通过 `ExecutionBackend` 注入，默认 `SubprocessBackend` 仅供演示；可扩展为容器/远程沙箱服务
+- 取消时尽快停止工具执行；turn 未完全退出前 session 仍拒绝新 prompt，turn id 单调递增
 - 精确 token 预算、摘要 checkpoint、大工具结果外挂、大窗口流式请求
 - 内置 `bash` 和 `tool_result_get`
 
@@ -56,8 +58,7 @@ cargo run                                    # 默认 127.0.0.1:8080
   stdout/stderr
 - `tool_result_get`：按 `ref` 分页读取被外挂的完整工具输出
 
-同一条 assistant 消息里的多个工具调用并行执行；单轮工具循环上限
-`maxToolIterations`（默认 32）。工具无审批、无沙箱，仅适合内网或受信环境。
+同一条 assistant 消息里的多个工具调用并行执行，最多 `maxConcurrentToolCalls` 个同时执行（app 级配置，默认 4）；单条模型回复最多接受 64 个调用；单轮工具循环上限 `maxToolIterations`（默认 32）。工具无审批、无沙箱，仅适合内网或受信环境。
 
 ## 上下文
 

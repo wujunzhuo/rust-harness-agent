@@ -45,9 +45,8 @@ pub enum SessionError {
 /// Identity of a live prompt turn: a registry-wide increasing id plus its
 /// cancellation token.
 ///
-/// `CancellationToken` has no identity comparison, so the id is what lets
-/// [`SessionRegistry::end_turn`] clear only its own turn's slot — after a
-/// cancel race a newer turn may already own the session.
+/// [`SessionRegistry::end_turn`] clear only its own turn's slot. Turn ids are
+/// monotonic for the lifetime of the registry and are never reused.
 #[derive(Debug, Clone)]
 pub struct TurnHandle {
     id: u64,
@@ -192,10 +191,8 @@ impl SessionRegistry {
 
     /// Begin a prompt turn: registers a fresh [`TurnHandle`] on the session.
     ///
-    /// Fails with [`SessionError::TurnInProgress`] if a *live* turn is
-    /// running. A turn whose token was cancelled (its task died — e.g. aborted
-    /// when the connection dropped) reads as free, so a disconnect never
-    /// strands a session until TTL expiry.
+    /// Fails with [`SessionError::TurnInProgress`] while the previous turn's
+    /// task still owns the slot, including while cancellation is unwinding.
     pub async fn begin_turn(
         &self,
         app_id: &str,
@@ -211,14 +208,10 @@ impl SessionRegistry {
         let session = sessions
             .get_mut(&key(app_id, session_id))
             .ok_or_else(|| SessionError::NotFound(session_id.to_string()))?;
-        if session
-            .turn
-            .as_ref()
-            .is_some_and(|turn| !turn.token.is_cancelled())
-        {
+        if session.turn.is_some() {
             return Err(SessionError::TurnInProgress);
         }
-        *next_turn_id += 1;
+        *next_turn_id = next_turn_id.checked_add(1).expect("turn id exhausted");
         let turn = TurnHandle {
             id: *next_turn_id,
             token: CancellationToken::new(),
@@ -244,10 +237,10 @@ impl SessionRegistry {
         }
     }
 
-    /// Fire the in-flight turn's cancellation token.
-    ///
-    /// Returns `true` if a turn was registered (and thus fired — repeated
-    /// cancels are idempotent), `false` if the session or turn is unknown.
+    /// Fire the in-flight turn's cancellation token. The session slot remains
+    /// occupied until the turn task completes and calls `end_turn`.
+    /// Returns `true` if a turn was registered (repeated cancels are
+    /// idempotent), `false` if the session or turn is unknown.
     pub async fn cancel(&self, app_id: &str, session_id: &str) -> bool {
         let mut inner = self.inner.lock().await;
         match inner.sessions.get_mut(&key(app_id, session_id)) {
@@ -272,11 +265,7 @@ impl SessionRegistry {
         let now = Instant::now();
         let before = inner.sessions.len();
         inner.sessions.retain(|_, session| {
-            let live_turn = session
-                .turn
-                .as_ref()
-                .is_some_and(|turn| !turn.token.is_cancelled());
-            live_turn || now.duration_since(session.last_seen) < ttl
+            session.turn.is_some() || now.duration_since(session.last_seen) < ttl
         });
         before - inner.sessions.len()
     }
@@ -432,38 +421,46 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cancelled_turn_frees_the_slot() {
-        // Simulates a turn whose task died without cleanup (connection abort):
-        // the token is fired but the slot still references it.
+    async fn cancelled_turn_keeps_slot_until_task_finishes() {
         let registry = SessionRegistry::new();
         let id = registry.create(APP).await.unwrap();
         let first = registry.begin_turn(APP, &id).await.unwrap();
         first.token().cancel();
 
-        // The dead turn reads as free, so the session is not stranded.
-        let second = registry.begin_turn(APP, &id).await.unwrap();
-        assert_ne!(first.id, second.id);
-    }
-
-    #[tokio::test]
-    async fn end_turn_only_clears_its_own_turn() {
-        // Cancel race: turn 1's token fires, turn 2 takes the slot, then
-        // turn 1's (still unwinding) end_turn must not clear turn 2.
-        let registry = SessionRegistry::new();
-        let id = registry.create(APP).await.unwrap();
-        let first = registry.begin_turn(APP, &id).await.unwrap();
-        first.token().cancel();
-        let second = registry.begin_turn(APP, &id).await.unwrap();
-
-        registry.end_turn(APP, &id, &first).await;
-        // Turn 2 still owns the slot:
+        // Cancellation is only a signal. The slot stays owned until the turn
+        // task has stopped and explicitly ends its handle.
         assert_eq!(
             registry.begin_turn(APP, &id).await.unwrap_err(),
             SessionError::TurnInProgress
         );
+        registry.end_turn(APP, &id, &first).await;
+        let second = registry.begin_turn(APP, &id).await.unwrap();
+        assert!(second.id > first.id);
+    }
 
+    #[tokio::test]
+    async fn end_turn_only_clears_its_own_turn() {
+        let registry = SessionRegistry::new();
+        let id = registry.create(APP).await.unwrap();
+        let first = registry.begin_turn(APP, &id).await.unwrap();
+        first.token().cancel();
+
+        // A cancelled turn still owns the slot until its task ends.
+        assert_eq!(
+            registry.begin_turn(APP, &id).await.unwrap_err(),
+            SessionError::TurnInProgress
+        );
+        registry.end_turn(APP, &id, &first).await;
+
+        let second = registry.begin_turn(APP, &id).await.unwrap();
+        assert!(second.id > first.id);
+        registry.end_turn(APP, &id, &first).await;
+        assert_eq!(
+            registry.begin_turn(APP, &id).await.unwrap_err(),
+            SessionError::TurnInProgress
+        );
         registry.end_turn(APP, &id, &second).await;
-        assert!(registry.begin_turn(APP, &id).await.is_ok());
+        assert!(registry.begin_turn(APP, &id).await.unwrap().id > second.id);
     }
 
     #[tokio::test]
@@ -509,8 +506,13 @@ mod tests {
         assert!(registry.history(APP, &idle).await.is_none());
         assert!(registry.history(APP, &busy).await.is_some());
 
-        // A cancelled (dead) turn is no longer live: evictable.
+        // A cancelled (but not yet ended) turn still owns the session slot.
         turn.token().cancel();
+        assert_eq!(registry.evict_expired(Duration::ZERO).await, 0);
+        assert!(registry.history(APP, &busy).await.is_some());
+
+        // Once task cleanup ends the turn, it becomes evictable.
+        registry.end_turn(APP, &busy, &turn).await;
         assert_eq!(registry.evict_expired(Duration::ZERO).await, 1);
         assert!(registry.history(APP, &busy).await.is_none());
     }

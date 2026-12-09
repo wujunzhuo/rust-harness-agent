@@ -14,6 +14,7 @@
 //! standard `Method not found`, matching the advertised capabilities. See the
 //! README for the method surface and wire format.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -33,6 +34,7 @@ use tokio_util::sync::CancellationToken;
 use crate::apps::AppsRegistry;
 use crate::config::AppConfig;
 use crate::error::AgentError;
+use crate::execution::{ExecutionBackend, SubprocessBackend};
 use crate::llm::LlmClient;
 use crate::session::SessionRegistry;
 use crate::tools::ToolRegistry;
@@ -41,6 +43,9 @@ use crate::turn;
 /// The only auth method advertised in `initialize` and expected in
 /// `authenticate`. The app's shared secret travels in `_meta.token`.
 pub const AUTH_METHOD_ID: &str = "app-token";
+
+/// Per-app shared tool concurrency limiter.
+type AppSemaphoreRegistry = Arc<Mutex<HashMap<String, (usize, Arc<tokio::sync::Semaphore>)>>>;
 
 /// Process-level state shared by every connection's agent component.
 #[derive(Clone)]
@@ -52,6 +57,46 @@ pub struct ServerCtx {
     pub sessions: SessionRegistry,
     /// How long an idle session survives before the GC drops it.
     pub session_ttl: Duration,
+    /// Backend implementation for shell command tools.
+    pub execution: Arc<dyn ExecutionBackend>,
+    /// Shared semaphore registry keyed by app id.
+    tool_semaphores: AppSemaphoreRegistry,
+}
+
+impl ServerCtx {
+    pub fn new(apps_dir: PathBuf, session_ttl: Duration) -> Self {
+        Self {
+            apps_dir,
+            sessions: SessionRegistry::new(),
+            session_ttl,
+            execution: Arc::new(SubprocessBackend),
+            tool_semaphores: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    pub fn with_execution(mut self, execution: Arc<dyn ExecutionBackend>) -> Self {
+        self.execution = execution;
+        self
+    }
+
+    fn semaphore_for(&self, app: &crate::apps::LoadedApp) -> Arc<tokio::sync::Semaphore> {
+        let mut semaphores = self.tool_semaphores.lock().unwrap();
+        match semaphores.get(&app.id) {
+            Some((limit, semaphore)) if *limit == app.config.max_concurrent_tool_calls => {
+                semaphore.clone()
+            }
+            _ => {
+                let semaphore = Arc::new(tokio::sync::Semaphore::new(
+                    app.config.max_concurrent_tool_calls,
+                ));
+                semaphores.insert(
+                    app.id.clone(),
+                    (app.config.max_concurrent_tool_calls, semaphore.clone()),
+                );
+                semaphore
+            }
+        }
+    }
 }
 
 /// Per-app runtime state, built when a connection authenticates (from the
@@ -74,10 +119,18 @@ pub struct BoundApp {
     /// This app's tool registry, shared across its sessions; the per-turn
     /// working directory comes from the session, not from here.
     pub tools: Arc<ToolRegistry>,
+    /// Backend used by command-execution tools.
+    pub execution: Arc<dyn ExecutionBackend>,
+    /// Process-local per-app limit shared across authenticated connections.
+    pub tool_semaphore: Arc<tokio::sync::Semaphore>,
 }
 
 impl BoundApp {
-    fn from_loaded(loaded: &crate::apps::LoadedApp) -> Self {
+    fn from_loaded(
+        loaded: &crate::apps::LoadedApp,
+        execution: Arc<dyn ExecutionBackend>,
+        tool_semaphore: Arc<tokio::sync::Semaphore>,
+    ) -> Self {
         let config = Arc::new(loaded.config.clone());
         Self {
             app_id: loaded.id.clone(),
@@ -86,26 +139,64 @@ impl BoundApp {
                 config: config.clone(),
             },
             tools: Arc::new(ToolRegistry::with_builtins()),
+            execution,
+            tool_semaphore,
         }
     }
 }
 
 /// Fires the turn's cancellation token when dropped.
 ///
-/// Covers connection teardown mid-turn: the SDK aborts spawned tasks on
-/// disconnect, so `end_turn` would never run and the session's turn slot
-/// would stay occupied. Firing on drop makes the slot read as free (a
-/// cancelled token is "free" in [`SessionRegistry::begin_turn`]), so the
-/// session is reusable after a reconnect instead of stranded until TTL
-/// expiry. On the normal path the token was already detached by `end_turn`,
-/// so firing it is a harmless no-op on an orphaned token.
+/// On connection teardown the guard requests cancellation and schedules
+/// slot cleanup; normal cancellation waits for backend cleanup before release.
 struct TurnGuard {
     token: CancellationToken,
+    sessions: SessionRegistry,
+    app_id: String,
+    session_id: String,
+    turn: crate::session::TurnHandle,
+    active: bool,
+}
+
+impl TurnGuard {
+    fn disarm(&mut self) {
+        self.active = false;
+    }
 }
 
 impl Drop for TurnGuard {
     fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
         self.token.cancel();
+        let sessions = self.sessions.clone();
+        let app_id = self.app_id.clone();
+        let session_id = self.session_id.clone();
+        let turn = self.turn.clone();
+        tokio::spawn(async move {
+            sessions.end_turn(&app_id, &session_id, &turn).await;
+        });
+    }
+}
+
+/// Cancels the detached turn when the owning connection task goes away.
+struct CancelOnDrop {
+    token: CancellationToken,
+    active: bool,
+}
+
+impl CancelOnDrop {
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        if self.active {
+            self.token.cancel();
+        }
     }
 }
 
@@ -232,7 +323,11 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
                     );
                     return Ok(());
                 }
-                let bound = BoundApp::from_loaded(loaded);
+                let bound = BoundApp::from_loaded(
+                    loaded,
+                    auth_server.execution.clone(),
+                    auth_server.semaphore_for(loaded),
+                );
                 tracing::info!(app = %bound.app_id, "connection authenticated");
                 *slot = Some(bound);
                 drop(slot);
@@ -304,40 +399,60 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
                     }
                 };
                 let token = turn.token().clone();
-
-                // Run the turn in a spawned task: the dispatch loop must stay
-                // free so `session/cancel` can arrive while we stream.
                 let session_id = req.session_id.0.to_string();
-                // The task gets its own connection handle; `cx` itself stays
-                // borrowed by the `spawn` call below. Local copies: the inner
-                // `async move` block may not move variables captured by the
-                // outer handler closure.
+
                 let task_cx = cx.clone();
                 let task_bound = bound.clone();
                 let task_sessions = prompt_server.sessions.clone();
-                // Cleanup copies for the (unlikely) case the spawn itself
-                // fails: the originals move into the task below.
-                let cleanup_session_id = session_id.clone();
-                let cleanup_turn = turn.clone();
-                let spawned = cx.spawn(async move {
-                    // If this task is aborted (connection teardown), the
-                    // guard fires the token so the session's turn slot frees
-                    // up instead of stranding the session.
-                    let _guard = TurnGuard {
-                        token: token.clone(),
+                let task_app_id = bound.app_id.clone();
+                let task_session_id = session_id.clone();
+                let task_turn = turn.clone();
+                let task_token = token.clone();
+                let (outcome_tx, outcome_rx) = tokio::sync::oneshot::channel();
+
+                // Keep the turn task alive after its connection disappears so
+                // cancellation can propagate through tools and their backends
+                // before the session slot/workdir becomes reusable.
+                tokio::spawn(async move {
+                    let mut guard = TurnGuard {
+                        token: task_token.clone(),
+                        sessions: task_sessions.clone(),
+                        app_id: task_app_id.clone(),
+                        session_id: task_session_id.clone(),
+                        turn: task_turn.clone(),
+                        active: true,
                     };
                     let outcome = turn::run_turn(
                         &task_cx,
                         &task_sessions,
-                        &session_id,
+                        &task_session_id,
                         &text,
                         &task_bound,
-                        token,
+                        task_token,
                     )
                     .await;
                     task_sessions
-                        .end_turn(&task_bound.app_id, &session_id, &turn)
+                        .end_turn(&task_app_id, &task_session_id, &task_turn)
                         .await;
+                    guard.disarm();
+                    let _ = outcome_tx.send(outcome);
+                });
+
+                // This connection-scoped waiter can be aborted on disconnect.
+                // Its guard cancels the detached turn but never frees its slot.
+                let wait_token = token.clone();
+                let spawned = cx.spawn(async move {
+                    let mut cancel_guard = CancelOnDrop {
+                        token: wait_token,
+                        active: true,
+                    };
+                    let outcome = match outcome_rx.await {
+                        Ok(outcome) => outcome,
+                        Err(_) => Err(AgentError::SessionWorkdir(
+                            "turn task terminated unexpectedly".into(),
+                        )),
+                    };
+                    cancel_guard.disarm();
                     let result = match outcome {
                         Ok(outcome) => {
                             responder.respond(PromptResponse::new(outcome.to_stop_reason()))
@@ -350,14 +465,7 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
                     Ok(())
                 });
                 if spawned.is_err() {
-                    // The connection's task queue is closed: the future (and
-                    // its responder) was dropped — the guard already fired
-                    // the token. Release the turn slot and let the SDK answer
-                    // the request with an internal error automatically.
-                    prompt_server
-                        .sessions
-                        .end_turn(&bound.app_id, &cleanup_session_id, &cleanup_turn)
-                        .await;
+                    // Dropping the waiter future fires its cancellation guard.
                 }
                 Ok(())
             },

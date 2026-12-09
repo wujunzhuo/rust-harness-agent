@@ -16,7 +16,6 @@ use agent_client_protocol_http::{AcpHttpServer, CorsOptions, ServerOptions};
 use harness_agent::agent::{ServerCtx, build_agent};
 use harness_agent::apps::AppsRegistry;
 use harness_agent::config::{DEFAULT_CONFIG_PATH, ServerConfig};
-use harness_agent::session::SessionRegistry;
 
 /// How often the session GC sweeps for expired sessions.
 const GC_INTERVAL: Duration = Duration::from_secs(60);
@@ -45,13 +44,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
         "harness-agent starting"
     );
 
-    let server = ServerCtx {
-        apps_dir: config.apps_dir.clone(),
-        sessions: SessionRegistry::new(),
-        session_ttl: config.session_ttl,
-    };
+    let server = ServerCtx::new(config.apps_dir.clone(), config.session_ttl);
 
-    // Session GC: drop sessions idle past the TTL (and without a live turn).
+    // Session GC: drop sessions idle past the TTL and without a turn slot.
     // Sessions survive disconnects so a reconnect within the TTL can reuse
     // them by id.
     let gc_sessions = server.sessions.clone();

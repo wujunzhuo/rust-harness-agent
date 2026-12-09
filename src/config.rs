@@ -23,6 +23,8 @@ pub const DEFAULT_APPS_DIR: &str = "apps";
 
 /// Default upper bound on LLM round-trips inside one user turn.
 pub const DEFAULT_MAX_TOOL_ITERATIONS: usize = 32;
+/// Default maximum concurrent tool executions per app.
+pub const DEFAULT_MAX_CONCURRENT_TOOL_CALLS: usize = 4;
 
 /// Process-level configuration.
 #[derive(Debug, Clone)]
@@ -136,6 +138,8 @@ pub struct AppConfig {
     pub system_prompt: String,
     /// Upper bound on LLM round-trips inside one user turn (tool loop budget).
     pub max_tool_iterations: usize,
+    /// Maximum number of tool calls executing concurrently for this app.
+    pub max_concurrent_tool_calls: usize,
 }
 
 impl AppConfig {
@@ -220,6 +224,7 @@ sessionTtlSecs: 60
             context: ContextConfig::default(),
             system_prompt: DEFAULT_SYSTEM_PROMPT.to_string(),
             max_tool_iterations: DEFAULT_MAX_TOOL_ITERATIONS,
+            max_concurrent_tool_calls: DEFAULT_MAX_CONCURRENT_TOOL_CALLS,
         };
         assert_eq!(
             cfg.chat_completions_url(),

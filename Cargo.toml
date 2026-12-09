@@ -37,12 +37,14 @@ tokio = { version = "1", features = [
     "signal",
     # bash tool subprocess execution
     "process",
+    "io-util",
 ] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v7"] }
 # Provides tokio_util::sync::CancellationToken used to interrupt in-flight turns.
 tokio-util = "0.7"
+libc = "0.2"
 # Per-session temporary working directories (cwd for tool subprocesses).
 tempfile = "3"
 # Exact BPE token counting for context budgeting (OpenAI-compatible encodings).

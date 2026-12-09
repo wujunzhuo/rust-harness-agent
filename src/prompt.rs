@@ -411,6 +411,7 @@ mod tests {
             context: ContextConfig::default(),
             system_prompt: String::new(),
             max_tool_iterations: 1,
+            max_concurrent_tool_calls: crate::config::DEFAULT_MAX_CONCURRENT_TOOL_CALLS,
         };
         LlmClient::new(&cfg)
     }

@@ -182,6 +182,8 @@ struct AppEntryJson {
     #[serde(default)]
     max_tool_iterations: Option<usize>,
     #[serde(default)]
+    max_concurrent_tool_calls: Option<usize>,
+    #[serde(default)]
     tool_timeout_secs: Option<u64>,
     #[serde(default)]
     system_prompt: Option<String>,
@@ -224,6 +226,15 @@ impl AppEntryJson {
                 message: "maxToolIterations must be greater than 0".into(),
             });
         }
+        let max_concurrent_tool_calls = self
+            .max_concurrent_tool_calls
+            .unwrap_or(crate::config::DEFAULT_MAX_CONCURRENT_TOOL_CALLS);
+        if max_concurrent_tool_calls == 0 {
+            return Err(AppsError::Invalid {
+                app: self.id.clone(),
+                message: "maxConcurrentToolCalls must be greater than 0".into(),
+            });
+        }
         Ok(AppConfig {
             llm_base_url: self.llm.base_url.clone(),
             llm_api_key: api_key,
@@ -236,6 +247,7 @@ impl AppEntryJson {
                 .clone()
                 .unwrap_or_else(|| DEFAULT_SYSTEM_PROMPT.to_string()),
             max_tool_iterations,
+            max_concurrent_tool_calls,
         })
     }
 }
@@ -491,6 +503,10 @@ llm:
         assert_eq!(acme.config.llm_timeout, Duration::from_secs(120));
         assert_eq!(acme.config.tool_timeout, Duration::from_secs(120));
         assert_eq!(acme.config.max_tool_iterations, DEFAULT_MAX_TOOL_ITERATIONS);
+        assert_eq!(
+            acme.config.max_concurrent_tool_calls,
+            crate::config::DEFAULT_MAX_CONCURRENT_TOOL_CALLS
+        );
         assert_eq!(acme.config.context.token_budget, None);
         assert_eq!(acme.config.context.model_window, DEFAULT_MODEL_WINDOW);
         assert_eq!(acme.config.context.tokenizer, TokenizerKind::Cl100kBase);
@@ -501,6 +517,7 @@ llm:
     fn overrides_are_honored() {
         let mut entry = entry_json("acme", "secret-a");
         entry["maxToolIterations"] = json!(3);
+        entry["maxConcurrentToolCalls"] = json!(2);
         entry["toolTimeoutSecs"] = json!(45);
         entry["context"] = json!({
             "modelWindow": 131_072,
@@ -520,6 +537,7 @@ llm:
         let registry = load_from(vec![entry]).expect("valid file");
         let acme = &registry.apps[0];
         assert_eq!(acme.config.max_tool_iterations, 3);
+        assert_eq!(acme.config.max_concurrent_tool_calls, 2);
         assert_eq!(acme.config.tool_timeout, Duration::from_secs(45));
         let ctx = &acme.config.context;
         assert_eq!(ctx.model_window, 131_072);
@@ -573,6 +591,14 @@ llm:
     fn zero_tool_iterations_is_rejected() {
         let mut entry = entry_json("acme", "secret-a");
         entry["maxToolIterations"] = json!(0);
+        let err = load_from(vec![entry]).unwrap_err();
+        assert!(matches!(err, AppsError::Invalid { .. }), "{err}");
+    }
+
+    #[test]
+    fn zero_max_concurrent_tool_calls_is_rejected() {
+        let mut entry = entry_json("acme", "secret-a");
+        entry["maxConcurrentToolCalls"] = json!(0);
         let err = load_from(vec![entry]).unwrap_err();
         assert!(matches!(err, AppsError::Invalid { .. }), "{err}");
     }

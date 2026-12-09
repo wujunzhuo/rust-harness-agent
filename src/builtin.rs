@@ -10,11 +10,8 @@
 //! `bash` returns labeled `exit_code`/`stdout`/`stderr` sections, and
 //! oversized output is truncated with a marker.
 
-use std::process::Stdio;
-
 use async_trait::async_trait;
 use serde_json::{Value, json};
-use tokio::process::Command;
 
 use crate::tools::{AppContext, Tool, ToolResult};
 
@@ -88,37 +85,22 @@ impl Tool for BashTool {
         })
     }
 
-    async fn execute(&self, args: Value, ctx: &AppContext) -> Result<ToolResult, String> {
+    async fn execute(
+        &self,
+        args: Value,
+        ctx: &AppContext,
+        cancellation: &tokio_util::sync::CancellationToken,
+    ) -> Result<ToolResult, String> {
         let command = required_str(&args, "command")?;
+        let output = ctx
+            .execution
+            .execute(&command, &ctx.workdir, cancellation)
+            .await?;
 
-        let child = Command::new("bash")
-            .arg("-c")
-            .arg(&command)
-            .current_dir(&ctx.workdir)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            // Cancellation and the per-tool timeout work by dropping the
-            // executing future; this flag makes that kill the child process.
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|e| format!("failed to start bash: {e}"))?;
+        let stdout = truncate(&output.stdout, MAX_BASH_OUTPUT_CHARS);
+        let stderr = truncate(&output.stderr, MAX_BASH_OUTPUT_CHARS);
 
-        let output = child
-            .wait_with_output()
-            .await
-            .map_err(|e| format!("failed to wait for bash: {e}"))?;
-
-        let stdout = truncate(
-            &String::from_utf8_lossy(&output.stdout),
-            MAX_BASH_OUTPUT_CHARS,
-        );
-        let stderr = truncate(
-            &String::from_utf8_lossy(&output.stderr),
-            MAX_BASH_OUTPUT_CHARS,
-        );
-
-        let mut text = match output.status.code() {
+        let mut text = match output.exit_code {
             Some(code) => format!("exit_code: {code}"),
             None => "exit_code: null (terminated by signal)".to_string(),
         };
@@ -180,7 +162,12 @@ impl Tool for ToolResultGetTool {
         })
     }
 
-    async fn execute(&self, args: Value, ctx: &AppContext) -> Result<ToolResult, String> {
+    async fn execute(
+        &self,
+        args: Value,
+        ctx: &AppContext,
+        _cancellation: &tokio_util::sync::CancellationToken,
+    ) -> Result<ToolResult, String> {
         let reference = required_str(&args, "ref")?;
         let offset = optional_usize(&args, "offset")?.unwrap_or(0);
         let limit = optional_usize(&args, "limit")?
@@ -251,14 +238,22 @@ mod tests {
         let tool = ctx.tools.get("bash").unwrap();
 
         let out = tool
-            .execute(json!({ "command": "echo hello" }), &ctx)
+            .execute(
+                json!({ "command": "echo hello" }),
+                &ctx,
+                &tokio_util::sync::CancellationToken::new(),
+            )
             .await
             .unwrap();
         assert!(out.text.starts_with("exit_code: 0"), "{}", out.text);
         assert!(out.text.contains("stdout:\nhello"), "{}", out.text);
 
         let out = tool
-            .execute(json!({ "command": "echo oops >&2; exit 3" }), &ctx)
+            .execute(
+                json!({ "command": "echo oops >&2; exit 3" }),
+                &ctx,
+                &tokio_util::sync::CancellationToken::new(),
+            )
             .await
             .unwrap();
         assert!(out.text.starts_with("exit_code: 3"), "{}", out.text);
@@ -270,14 +265,18 @@ mod tests {
         let (dir, ctx) = app();
         let tool = ctx.tools.get("bash").unwrap();
         let out = tool
-            .execute(json!({ "command": "pwd -P" }), &ctx)
+            .execute(
+                json!({ "command": "pwd -P" }),
+                &ctx,
+                &tokio_util::sync::CancellationToken::new(),
+            )
             .await
             .unwrap();
         let reported = PathBuf::from(out.text.lines().last().unwrap().trim());
         assert_eq!(reported, dir.0.canonicalize().unwrap());
 
         assert!(
-            tool.execute(json!({}), &ctx)
+            tool.execute(json!({}), &ctx, &tokio_util::sync::CancellationToken::new(),)
                 .await
                 .unwrap_err()
                 .contains("command")
@@ -309,7 +308,11 @@ mod tests {
         let tool = ctx.tools.get("tool_result_get").unwrap();
 
         let out = tool
-            .execute(json!({ "ref": reference, "offset": 0, "limit": 4 }), &ctx)
+            .execute(
+                json!({ "ref": reference, "offset": 0, "limit": 4 }),
+                &ctx,
+                &tokio_util::sync::CancellationToken::new(),
+            )
             .await
             .unwrap();
         assert!(out.text.contains("total_chars: 10"), "{}", out.text);
@@ -322,7 +325,11 @@ mod tests {
         let (_dir, ctx) = app();
         let tool = ctx.tools.get("tool_result_get").unwrap();
         let err = tool
-            .execute(json!({ "ref": "../escape" }), &ctx)
+            .execute(
+                json!({ "ref": "../escape" }),
+                &ctx,
+                &tokio_util::sync::CancellationToken::new(),
+            )
             .await
             .unwrap_err();
         assert!(err.contains("invalid tool result ref"), "{err}");

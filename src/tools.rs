@@ -16,22 +16,46 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
+use tokio::sync::Semaphore;
+
+use crate::execution::{ExecutionBackend, SubprocessBackend};
 
 /// Per-session execution context handed to every tool call.
 #[derive(Clone)]
 pub struct AppContext {
-    /// Working directory for tool subprocesses: `bash` commands run with it
-    /// as cwd. This is the session's temporary directory.
+    /// Working directory for tool subprocesses: commands run with it as cwd.
     pub workdir: PathBuf,
     /// This app's isolated tool registry.
     pub tools: Arc<ToolRegistry>,
+    /// Pluggable command execution implementation.
+    pub execution: Arc<dyn ExecutionBackend>,
+    /// Process-wide limit for concurrent tool executions belonging to this app.
+    pub tool_semaphore: Arc<Semaphore>,
 }
 
 impl AppContext {
     pub fn new(workdir: impl Into<PathBuf>, tools: Arc<ToolRegistry>) -> Self {
+        Self::with_execution(
+            workdir,
+            tools,
+            Arc::new(SubprocessBackend),
+            Arc::new(Semaphore::new(
+                crate::config::DEFAULT_MAX_CONCURRENT_TOOL_CALLS,
+            )),
+        )
+    }
+
+    pub fn with_execution(
+        workdir: impl Into<PathBuf>,
+        tools: Arc<ToolRegistry>,
+        execution: Arc<dyn ExecutionBackend>,
+        tool_semaphore: Arc<Semaphore>,
+    ) -> Self {
         Self {
             workdir: workdir.into(),
             tools,
+            execution,
+            tool_semaphore,
         }
     }
 }
@@ -66,8 +90,13 @@ pub trait Tool: Send + Sync {
     /// JSON Schema for the tool's arguments object.
     fn input_schema(&self) -> Value;
 
-    /// Execute with parsed JSON arguments.
-    async fn execute(&self, arguments: Value, ctx: &AppContext) -> Result<ToolResult, String>;
+    /// Execute with parsed JSON arguments and the owning turn's cancellation token.
+    async fn execute(
+        &self,
+        arguments: Value,
+        ctx: &AppContext,
+        cancellation: &tokio_util::sync::CancellationToken,
+    ) -> Result<ToolResult, String>;
 
     /// Serialize as one OpenAI chat-completions `tools[]` entry.
     fn to_openai(&self) -> Value {
@@ -159,7 +188,12 @@ impl Tool for EchoTool {
         })
     }
 
-    async fn execute(&self, arguments: Value, _ctx: &AppContext) -> Result<ToolResult, String> {
+    async fn execute(
+        &self,
+        arguments: Value,
+        _ctx: &AppContext,
+        _cancellation: &tokio_util::sync::CancellationToken,
+    ) -> Result<ToolResult, String> {
         let message = arguments
             .get("message")
             .and_then(Value::as_str)
@@ -183,14 +217,18 @@ mod tests {
     #[tokio::test]
     async fn echo_tool_round_trip() {
         let app = echo_app();
+        let cancellation = tokio_util::sync::CancellationToken::new();
         let tool = app.tools.get("echo").expect("echo registered");
         let out = tool
-            .execute(json!({ "message": "hello" }), &app)
+            .execute(json!({ "message": "hello" }), &app, &cancellation)
             .await
             .expect("echo should succeed");
         assert_eq!(out.text, r#"{"echoed":"hello"}"#);
 
-        let err = tool.execute(json!({}), &app).await.unwrap_err();
+        let err = tool
+            .execute(json!({}), &app, &cancellation)
+            .await
+            .unwrap_err();
         assert!(err.contains("message"));
     }
 

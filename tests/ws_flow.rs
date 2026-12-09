@@ -34,7 +34,6 @@ use agent_client_protocol_http::{AcpHttpServer, HttpClient};
 use serial_test::serial;
 
 use harness_agent::agent::{ServerCtx, build_agent};
-use harness_agent::session::SessionRegistry;
 
 // ---------------------------------------------------------------------------
 // Mock OpenAI-compatible LLM server
@@ -292,11 +291,7 @@ async fn start_mock_llm(script: Vec<Scripted>) -> (String, MockLlm) {
 /// Start the ACP server (single shared [`ServerCtx`], like main.rs) against
 /// the app files in `apps_dir`.
 async fn start_acp_server(apps_dir: PathBuf) -> String {
-    let server = ServerCtx {
-        apps_dir,
-        sessions: SessionRegistry::new(),
-        session_ttl: Duration::from_secs(900),
-    };
+    let server = ServerCtx::new(apps_dir, Duration::from_secs(900));
     // Same wiring as main.rs: one agent component per connection.
     let app = AcpHttpServer::new(move || build_agent(server.clone())).into_router();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

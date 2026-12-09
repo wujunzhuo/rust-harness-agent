@@ -23,6 +23,7 @@ context:
   # tokenBudget: 100000         # optional explicit soft history budget
   # compressAtTokens: 90000     # optional absolute compression trigger (overrides the ratio)
 maxToolIterations: 32           # LLM/tool round-trips per user turn (default 32)
+maxConcurrentToolCalls: 4       # parallel tool execution limit per app (default 4)
 toolTimeoutSecs: 120            # per-tool deadline (default 120)
 systemPrompt: |                 # optional; defaults to the built-in coding-agent prompt
   You are a coding agent running on a server.

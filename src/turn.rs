@@ -57,6 +57,9 @@ impl TurnOutcome {
     }
 }
 
+/// Maximum tool calls accepted from one assistant response.
+const MAX_TOOL_CALLS_PER_RESPONSE: usize = 64;
+
 /// A tool call being accumulated across stream deltas.
 #[derive(Debug, Default)]
 struct PartialToolCall {
@@ -107,7 +110,12 @@ pub async fn run_turn(
         .workdir(app_id, session_id)
         .await
         .ok_or_else(|| AgentError::SessionNotFound(session_id.to_string()))?;
-    let ctx = AppContext::new(workdir, bound.tools.clone());
+    let ctx = AppContext::with_execution(
+        workdir,
+        bound.tools.clone(),
+        bound.execution.clone(),
+        bound.tool_semaphore.clone(),
+    );
     let session_id = SessionId::from(session_id.to_string());
     let context_cfg = &bound.state.config.context;
     let counter = TokenCounter::new(context_cfg.tokenizer);
@@ -171,6 +179,12 @@ pub async fn run_turn(
                             send_chunk(cx, &session_id, &message_id, &text);
                         }
                         LlmDelta::ToolCallStart { index, id, name } => {
+                            if index >= MAX_TOOL_CALLS_PER_RESPONSE {
+                                break StreamEnd::Failed(AgentError::LlmProvider {
+                                    message: format!("provider requested too many tool calls (limit {MAX_TOOL_CALLS_PER_RESPONSE})"),
+                                    status: None,
+                                });
+                            }
                             let call = tool_calls.entry(index).or_default();
                             if !id.is_empty() {
                                 call.id = id;
@@ -178,6 +192,12 @@ pub async fn run_turn(
                             call.name = name;
                         }
                         LlmDelta::ToolCallArguments { index, fragment } => {
+                            if index >= MAX_TOOL_CALLS_PER_RESPONSE {
+                                break StreamEnd::Failed(AgentError::LlmProvider {
+                                    message: format!("provider requested too many tool calls (limit {MAX_TOOL_CALLS_PER_RESPONSE})"),
+                                    status: None,
+                                });
+                            }
                             tool_calls
                                 .entry(index)
                                 .or_default()
@@ -232,9 +252,8 @@ pub async fn run_turn(
             )
             .await?;
 
-        // Independent calls run in parallel; each is bounded by the tool
-        // timeout and races the turn's cancellation. Progress goes out as
-        // ACP `tool_call` / `tool_call_update` notifications.
+        // Calls run in parallel up to the app-wide semaphore limit. Each is
+        // bounded by its timeout and cooperatively stopped on turn cancellation.
         let outcomes = run_tool_calls(
             cx,
             &ctx,
@@ -316,7 +335,7 @@ async fn run_tool_calls(
     execute_tool_calls(app, calls, token, timeout, on_result).await
 }
 
-/// Fan out independent tool calls in parallel, racing cancellation.
+/// Fan out independent tool calls, bounded by the app semaphore and racing cancellation.
 ///
 /// Each call is executed under `timeout` (see [`execute_one`]). `on_result`
 /// is invoked per call as it finishes — unless the turn was cancelled, in
@@ -338,11 +357,7 @@ where
         let token = token.clone();
         let on_result = on_result.clone();
         async move {
-            let result = if token.is_cancelled() {
-                Err("turn cancelled".to_string())
-            } else {
-                execute_one(&app, &call, timeout).await
-            };
+            let result = execute_one(&app, &call, timeout, &token).await;
             if !token.is_cancelled() {
                 on_result(&call, &result);
             }
@@ -360,19 +375,40 @@ async fn execute_one(
     app: &AppContext,
     call: &ToolCallRequest,
     timeout: Duration,
+    cancellation: &CancellationToken,
 ) -> Result<ToolResult, String> {
     let arguments = parse_arguments(&call.arguments)?;
     let Some(tool) = app.tools.get(&call.name) else {
         return Err(format!("unknown tool '{}'", call.name));
     };
-    match tokio::time::timeout(timeout, tool.execute(arguments, app)).await {
-        Ok(result) => result,
-        Err(_) => Err(format!(
-            "tool '{}' timed out after {}s",
-            call.name,
-            timeout.as_secs()
-        )),
-    }
+    let child_token = cancellation.child_token();
+    let permit = tokio::select! {
+        biased;
+        _ = cancellation.cancelled() => return Err("turn cancelled".into()),
+        permit = app.tool_semaphore.clone().acquire_owned() => {
+            permit.map_err(|_| "tool execution limit is closed".to_string())?
+        }
+    };
+    let execution = tool.execute(arguments, app, &child_token);
+    tokio::pin!(execution);
+    let deadline = tokio::time::sleep(timeout);
+    tokio::pin!(deadline);
+    let result = tokio::select! {
+        biased;
+        _ = cancellation.cancelled() => {
+            child_token.cancel();
+            let _ = execution.await;
+            Err("turn cancelled".to_string())
+        }
+        result = &mut execution => result,
+        _ = &mut deadline => {
+            child_token.cancel();
+            let _ = execution.await;
+            Err(format!("tool '{}' timed out after {}s", call.name, timeout.as_secs()))
+        }
+    };
+    drop(permit);
+    result
 }
 
 /// Keep oversized tool output out of the prompt.
@@ -588,9 +624,12 @@ mod tests {
             &self,
             _args: serde_json::Value,
             _ctx: &AppContext,
+            cancellation: &CancellationToken,
         ) -> Result<ToolResult, String> {
-            tokio::time::sleep(Duration::from_secs(30)).await;
-            Ok(ToolResult::text("done"))
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(30)) => Ok(ToolResult::text("done")),
+                _ = cancellation.cancelled() => Err("cancelled".into()),
+            }
         }
     }
 
@@ -612,6 +651,7 @@ mod tests {
             &self,
             _args: serde_json::Value,
             _ctx: &AppContext,
+            _cancellation: &CancellationToken,
         ) -> Result<ToolResult, String> {
             tokio::time::timeout(Duration::from_secs(5), self.0.wait())
                 .await
@@ -629,6 +669,7 @@ mod tests {
             &app,
             &call("c1", "echo", r#"{"message":"hi"}"#),
             Duration::from_secs(5),
+            &CancellationToken::new(),
         )
         .await
         .expect("echo should succeed");
@@ -638,9 +679,14 @@ mod tests {
     #[tokio::test]
     async fn unknown_tool_is_an_error() {
         let app = app_with(crate::tools::EchoTool);
-        let err = execute_one(&app, &call("c1", "missing", "{}"), Duration::from_secs(5))
-            .await
-            .unwrap_err();
+        let err = execute_one(
+            &app,
+            &call("c1", "missing", "{}"),
+            Duration::from_secs(5),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
         assert!(err.contains("unknown tool"), "{err}");
     }
 
@@ -648,15 +694,25 @@ mod tests {
     async fn argument_parsing_rules() {
         let app = app_with(crate::tools::EchoTool);
         // Garbage JSON is an error, not a panic.
-        let err = execute_one(&app, &call("c1", "echo", "{broken"), Duration::from_secs(5))
-            .await
-            .unwrap_err();
+        let err = execute_one(
+            &app,
+            &call("c1", "echo", "{broken"),
+            Duration::from_secs(5),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
         assert!(err.contains("malformed JSON"), "{err}");
         // Empty arguments mean `{}` (valid for argument-less tools); echo
         // then rejects the missing `message`.
-        let err = execute_one(&app, &call("c1", "echo", "  "), Duration::from_secs(5))
-            .await
-            .unwrap_err();
+        let err = execute_one(
+            &app,
+            &call("c1", "echo", "  "),
+            Duration::from_secs(5),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
         assert!(err.contains("message"), "{err}");
     }
 
@@ -664,14 +720,135 @@ mod tests {
     async fn tool_timeout_fires_promptly() {
         let app = app_with(SleepTool);
         let start = std::time::Instant::now();
-        let err = execute_one(&app, &call("c1", "sleep", "{}"), Duration::from_millis(100))
-            .await
-            .unwrap_err();
+        let err = execute_one(
+            &app,
+            &call("c1", "sleep", "{}"),
+            Duration::from_millis(100),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
         assert!(err.contains("timed out"), "{err}");
         assert!(start.elapsed() < Duration::from_secs(5));
     }
 
     // -- execute_tool_calls fan-out ------------------------------------------
+
+    #[tokio::test]
+    async fn tool_fanout_obeys_semaphore_limit() {
+        struct ActiveTool(Arc<AtomicUsize>, Arc<AtomicUsize>);
+        #[async_trait::async_trait]
+        impl crate::tools::Tool for ActiveTool {
+            fn name(&self) -> &str {
+                "active"
+            }
+            fn description(&self) -> &str {
+                "tracks active calls"
+            }
+            fn input_schema(&self) -> serde_json::Value {
+                serde_json::json!({"type":"object"})
+            }
+            async fn execute(
+                &self,
+                _args: serde_json::Value,
+                _ctx: &AppContext,
+                cancellation: &CancellationToken,
+            ) -> Result<ToolResult, String> {
+                let active = self.0.fetch_add(1, Ordering::SeqCst) + 1;
+                self.1.fetch_max(active, Ordering::SeqCst);
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_millis(30)) => {},
+                    _ = cancellation.cancelled() => {},
+                }
+                self.0.fetch_sub(1, Ordering::SeqCst);
+                Ok(ToolResult::text("ok"))
+            }
+        }
+
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(ActiveTool(active, peak.clone())));
+        let app = AppContext::with_execution(
+            std::env::temp_dir(),
+            Arc::new(registry),
+            Arc::new(crate::execution::SubprocessBackend),
+            Arc::new(tokio::sync::Semaphore::new(2)),
+        );
+        let calls: Vec<_> = (0..8)
+            .map(|i| call(&format!("c{i}"), "active", "{}"))
+            .collect();
+        let outcomes = execute_tool_calls(
+            &app,
+            &calls,
+            &CancellationToken::new(),
+            Duration::from_secs(3),
+            |_, _| {},
+        )
+        .await;
+        assert!(outcomes.iter().all(Result::is_ok));
+        assert_eq!(peak.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn cancellation_waits_for_tool_cleanup_before_releasing_slot() {
+        struct CleanupTool(Arc<AtomicUsize>);
+        #[async_trait::async_trait]
+        impl crate::tools::Tool for CleanupTool {
+            fn name(&self) -> &str {
+                "cleanup"
+            }
+            fn description(&self) -> &str {
+                "simulates cancellation cleanup"
+            }
+            fn input_schema(&self) -> serde_json::Value {
+                serde_json::json!({"type":"object"})
+            }
+            async fn execute(
+                &self,
+                _args: serde_json::Value,
+                _ctx: &AppContext,
+                cancellation: &CancellationToken,
+            ) -> Result<ToolResult, String> {
+                cancellation.cancelled().await;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                self.0.store(1, Ordering::SeqCst);
+                Err("cancelled after cleanup".into())
+            }
+        }
+
+        let cleaned = Arc::new(AtomicUsize::new(0));
+        let base = app_with(CleanupTool(cleaned.clone()));
+        let app = AppContext::with_execution(
+            base.workdir.clone(),
+            base.tools.clone(),
+            base.execution.clone(),
+            Arc::new(tokio::sync::Semaphore::new(1)),
+        );
+        let token = CancellationToken::new();
+        let task_token = token.clone();
+        let task_app = app.clone();
+        let task = tokio::spawn(async move {
+            execute_one(
+                &task_app,
+                &call("c1", "cleanup", "{}"),
+                Duration::from_secs(3),
+                &task_token,
+            )
+            .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        token.cancel();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!task.is_finished(), "turn must wait for backend cleanup");
+        assert_eq!(cleaned.load(Ordering::SeqCst), 0);
+        assert_eq!(app.tool_semaphore.available_permits(), 0);
+
+        assert!(task.await.unwrap().unwrap_err().contains("cancelled"));
+        assert_eq!(cleaned.load(Ordering::SeqCst), 1);
+        assert_eq!(app.tool_semaphore.available_permits(), 1);
+    }
 
     #[tokio::test]
     async fn independent_calls_run_in_parallel() {

@@ -12,6 +12,7 @@ pub mod builtin;
 pub mod config;
 pub mod context;
 pub mod error;
+pub mod execution;
 pub mod llm;
 pub mod prompt;
 pub mod session;

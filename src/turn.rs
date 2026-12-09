@@ -68,10 +68,11 @@ struct PartialToolCall {
     arguments: String,
 }
 
-/// How the streaming phase of one LLM call ended.
+/// How the streaming phase of one LLM call ended. Deadlines are enforced by
+/// the LLM client (see [`crate::llm::Deadline`]) and surface as a failed
+/// stream carrying [`AgentError::Timeout`].
 enum StreamEnd {
     Cancelled,
-    TimedOut,
     Eof,
     Failed(AgentError),
 }
@@ -146,14 +147,16 @@ pub async fn run_turn(
             Prepared::Cancelled => return Ok(TurnOutcome::Cancelled),
         };
 
-        // Opening the HTTP stream races cancellation as well.
+        // One absolute deadline for this LLM call: it starts before `send()`
+        // and is carried through headers and the whole stream, so a slow
+        // provider cannot spend the budget before the first byte arrives.
+        let deadline = tokio::time::Instant::now() + bound.state.config.llm_timeout;
+        // Opening the HTTP stream (including waiting for headers) races
+        // cancellation as well.
         let mut stream = tokio::select! {
-            opened = bound.state.llm.stream_chat(llm_messages, &tool_specs) => opened?,
+            opened = bound.state.llm.stream_chat(deadline, llm_messages, &tool_specs) => opened?,
             _ = token.cancelled() => return Ok(TurnOutcome::Cancelled),
         };
-
-        let deadline = tokio::time::sleep(bound.state.config.llm_timeout);
-        tokio::pin!(deadline);
 
         let mut content = String::new();
         let mut tool_calls: BTreeMap<usize, PartialToolCall> = BTreeMap::new();
@@ -166,7 +169,6 @@ pub async fn run_turn(
         let stream_end = loop {
             tokio::select! {
                 _ = token.cancelled() => break StreamEnd::Cancelled,
-                _ = &mut deadline => break StreamEnd::TimedOut,
                 item = stream.next() => match item {
                     None => break StreamEnd::Eof,
                     Some(Err(err)) => break StreamEnd::Failed(err),
@@ -211,7 +213,6 @@ pub async fn run_turn(
 
         match stream_end {
             StreamEnd::Cancelled => return Ok(TurnOutcome::Cancelled),
-            StreamEnd::TimedOut => return Err(AgentError::Timeout),
             StreamEnd::Failed(err) => {
                 // A cancellation racing the error wins: report `cancelled`.
                 if token.is_cancelled() {

@@ -17,6 +17,7 @@
 use std::fmt::Write as _;
 use std::time::Duration;
 
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
@@ -335,21 +336,20 @@ async fn summarize_chunk(
         ChatMessage::system(SUMMARY_INSTRUCTION),
         ChatMessage::user(body),
     ];
-    let request = llm.complete(messages, cfg.summary_max_tokens as u32);
+    // The client owns one absolute deadline covering send, headers and the
+    // whole body; start it here, not after headers arrive.
+    let deadline = Instant::now() + llm_timeout;
+    let request = llm.complete(deadline, messages, cfg.summary_max_tokens as u32);
     let result = tokio::select! {
         _ = token.cancelled() => return ChunkOutcome::Cancelled,
-        result = tokio::time::timeout(llm_timeout, request) => result,
+        result = request => result,
     };
     match result {
-        Err(_) => {
-            warn!("context summary request timed out");
-            ChunkOutcome::Failed
-        }
-        Ok(Err(err)) => {
+        Err(err) => {
             warn!(err = %err, "context summary request failed");
             ChunkOutcome::Failed
         }
-        Ok(Ok(text)) => {
+        Ok(text) => {
             let text = text.trim();
             if text.is_empty() {
                 warn!("context summary was empty");

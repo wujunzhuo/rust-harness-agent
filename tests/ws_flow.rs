@@ -71,6 +71,8 @@ enum Scripted {
         code: u16,
         retry_after_secs: Option<u64>,
     },
+    /// Accept the request but delay response headers past the LLM deadline.
+    DelayHeaders { delay_ms: u64 },
 }
 
 #[derive(Clone)]
@@ -85,7 +87,9 @@ async fn chat_completions(State(mock): State<MockLlm>, body: String) -> Response
     let request: Value = serde_json::from_str(&body).expect("mock received invalid JSON");
     mock.requests.lock().unwrap().push(request);
 
-    match mock.script.lock().unwrap().pop_front() {
+    // Drop the guard before matching: one scripted branch awaits a delay.
+    let scripted = mock.script.lock().unwrap().pop_front();
+    match scripted {
         Some(Scripted::Status {
             code,
             retry_after_secs,
@@ -97,6 +101,10 @@ async fn chat_completions(State(mock): State<MockLlm>, body: String) -> Response
             builder
                 .body(Body::from("mock: scripted failure"))
                 .expect("build status response")
+        }
+        Some(Scripted::DelayHeaders { delay_ms }) => {
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            sse_response(vec![text_chunk_event("too late")], 0)
         }
         Some(Scripted::Text {
             chunks,
@@ -268,6 +276,16 @@ fn write_apps_dir(apps: Vec<Value>) -> PathBuf {
 async fn start_test_env(script: Vec<Scripted>) -> TestEnv {
     let (llm_base_url, mock) = start_mock_llm(script).await;
     let apps_dir = write_apps_dir(vec![app_spec("test", TEST_TOKEN, &llm_base_url)]);
+    let ws_url = start_acp_server(apps_dir).await;
+    TestEnv { ws_url, mock }
+}
+
+/// Like [`start_test_env`], but with a short configured LLM deadline.
+async fn start_test_env_with_timeout(script: Vec<Scripted>, timeout_secs: u64) -> TestEnv {
+    let (llm_base_url, mock) = start_mock_llm(script).await;
+    let mut spec = app_spec("test", TEST_TOKEN, &llm_base_url);
+    spec["llm"]["timeoutSecs"] = json!(timeout_secs);
+    let apps_dir = write_apps_dir(vec![spec]);
     let ws_url = start_acp_server(apps_dir).await;
     TestEnv { ws_url, mock }
 }
@@ -645,6 +663,39 @@ async fn rate_limit_maps_to_identifiable_jsonrpc_error() {
             let data = error.data.as_ref().expect("error carries data");
             assert_eq!(data["reason"], json!("rate_limited"));
             assert_eq!(data["retryAfterMs"], json!(2000));
+
+            Ok(())
+        })
+    })
+    .await;
+}
+
+#[serial]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn llm_timeout_covers_response_headers() {
+    // The provider accepts the request but takes 3s to send headers, while
+    // the app's configured deadline is 1s. The prompt must fail at ~1s with
+    // reason "timeout", not hang until the headers eventually arrive.
+    let env =
+        start_test_env_with_timeout(vec![Scripted::DelayHeaders { delay_ms: 3_000 }], 1).await;
+
+    connect_collecting(&env.ws_url, |cx, _updates| {
+        Box::pin(async move {
+            let session_id = authenticate_and_new_session(&cx, TEST_TOKEN).await;
+            let start = tokio::time::Instant::now();
+            let error = cx
+                .send_request(PromptRequest::new(session_id, vec![text_block("hi")]))
+                .block_task()
+                .await
+                .unwrap_err();
+
+            assert_eq!(error.code.value(), -32603);
+            let data = error.data.as_ref().expect("error carries data");
+            assert_eq!(data["reason"], json!("timeout"));
+            assert!(
+                start.elapsed() < Duration::from_secs(3),
+                "prompt ignored the configured LLM deadline"
+            );
 
             Ok(())
         })

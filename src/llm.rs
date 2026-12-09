@@ -5,10 +5,11 @@
 //!
 //! This module owns the wire protocol only: building the request, parsing the
 //! SSE event stream into [`LlmDelta`]s, and classifying HTTP/transport
-//! failures into [`AgentError`]s. Cancellation and overall deadlines are the
-//! caller's responsibility — dropping the returned stream aborts the request,
-//! and callers typically race it against a [`tokio_util::sync::CancellationToken`]
-//! and `tokio::time::timeout` in [`crate::turn`].
+//! failures into [`AgentError`]s. Callers pass one absolute [`Deadline`] that
+//! bounds *every* phase — request upload, response headers, error bodies and
+//! the whole stream — so a provider that accepts a connection but stalls
+//! before responding can never outlive the configured LLM timeout. Cancellation
+//! stays with the caller: dropping the returned stream aborts the request.
 
 use std::pin::Pin;
 use std::task::{Context as TaskContext, Poll};
@@ -20,10 +21,15 @@ use futures::stream::{StreamExt, unfold};
 use reqwest::Client;
 use reqwest::StatusCode;
 use serde_json::{Value, json};
+use tokio::time::Instant;
 
 use crate::config::AppConfig;
 use crate::context::{ChatMessage, Role};
 use crate::error::AgentError;
+
+/// Absolute instant by which one LLM request must be completely finished.
+/// Created once by the caller and shared by every I/O phase in this module.
+pub type Deadline = Instant;
 
 /// One incremental piece of a streamed assistant response.
 #[derive(Debug, Clone, PartialEq)]
@@ -51,9 +57,11 @@ pub struct LlmClient {
 
 impl LlmClient {
     pub fn new(config: &AppConfig) -> Self {
-        // No request-level `.timeout()`: that deadline would also cut off long
-        // streaming bodies. Connection setup is bounded via connect_timeout;
-        // the overall stream deadline lives in the turn loop.
+        // No request-level `.timeout()`: a single absolute deadline (passed
+        // by the caller) covers send, headers, error bodies and the stream,
+        // so the whole request gets one consistent budget. `connect_timeout`
+        // is only a short safety cap for connection setup; if the caller's
+        // deadline is shorter, it wins.
         let http = Client::builder()
             .connect_timeout(Duration::from_secs(15))
             .build()
@@ -64,7 +72,7 @@ impl LlmClient {
         }
     }
 
-    /// Stream one chat completion for `messages`.
+    /// Stream one chat completion for `messages` under `deadline`.
     ///
     /// `tools` are pre-serialized OpenAI-format tool definitions (see
     /// [`crate::tools::ToolRegistry::openai_specs`]); an empty slice omits the
@@ -73,13 +81,15 @@ impl LlmClient {
     /// Returns a stream of deltas. The stream ends after the provider's
     /// `[DONE]` marker or a closed body. Errors are [`AgentError`]s with
     /// provider failures already classified (rate limit / auth / timeout /
-    /// generic).
+    /// generic). `deadline` is absolute and covers the request from `send()`
+    /// through the last streamed byte.
     pub async fn stream_chat(
         &self,
+        deadline: Deadline,
         messages: Vec<ChatMessage>,
         tools: &[Value],
     ) -> Result<Pin<Box<dyn Stream<Item = Result<LlmDelta, AgentError>> + Send>>, AgentError> {
-        self.stream_chat_with(messages, tools, None).await
+        self.stream_chat_with(deadline, messages, tools, None).await
     }
 
     /// Like [`Self::stream_chat`], optionally bounding the reply length.
@@ -90,6 +100,7 @@ impl LlmClient {
     /// `Transfer-Encoding: chunked`.
     pub async fn stream_chat_with(
         &self,
+        deadline: Deadline,
         messages: Vec<ChatMessage>,
         tools: &[Value],
         max_tokens: Option<u32>,
@@ -105,7 +116,13 @@ impl LlmClient {
             request = request.bearer_auth(&self.config.llm_api_key);
         }
 
-        let response = request.send().await.map_err(classify_transport)?;
+        // One deadline governs every await below. In particular, a provider
+        // that accepts the TCP connection but never sends response headers is
+        // cut off here instead of hanging the turn forever.
+        let response = match tokio::time::timeout_at(deadline, request.send()).await {
+            Ok(result) => result.map_err(classify_transport)?,
+            Err(_) => return Err(AgentError::Timeout),
+        };
         let status = response.status();
 
         if status == StatusCode::TOO_MANY_REQUESTS {
@@ -119,7 +136,12 @@ impl LlmClient {
         }
 
         if !status.is_success() {
-            let detail = response.text().await.unwrap_or_default();
+            // Error bodies are untrusted too: the status is already known, so
+            // a stalled body must not keep the request alive past `deadline`.
+            let detail = match tokio::time::timeout_at(deadline, response.text()).await {
+                Ok(text) => text.unwrap_or_default(),
+                Err(_) => String::new(),
+            };
             let detail = detail.chars().take(500).collect::<String>();
             return Err(
                 if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
@@ -134,21 +156,23 @@ impl LlmClient {
         }
 
         Ok(Box::pin(unfold(
-            SseState::new(response.bytes_stream()),
+            SseState::new(response.bytes_stream(), deadline),
             |mut state| async move { state.next_item().await.map(|item| (item, state)) },
         )))
     }
 
     /// Non-streaming convenience: consume a streamed completion and return the
-    /// accumulated assistant text. Used for context summaries. Dropping the
-    /// returned future aborts the underlying request.
+    /// accumulated assistant text under `deadline`. Used for context summaries.
+    /// The same absolute deadline covers send, headers and the body; dropping
+    /// the returned future aborts the underlying request.
     pub async fn complete(
         &self,
+        deadline: Deadline,
         messages: Vec<ChatMessage>,
         max_tokens: u32,
     ) -> Result<String, AgentError> {
         let mut stream = self
-            .stream_chat_with(messages, &[], Some(max_tokens))
+            .stream_chat_with(deadline, messages, &[], Some(max_tokens))
             .await?;
         let mut text = String::new();
         while let Some(item) = stream.next().await {
@@ -383,23 +407,29 @@ fn deltas_from_chunk(chunk: &Value) -> Vec<LlmDelta> {
 /// Byte-stream state machine behind [`LlmClient::stream_chat`].
 ///
 /// Buffers partial SSE lines, serves one [`LlmDelta`] per poll (extra deltas
-/// from a multi-delta line are queued in `pending`), and stops at `[DONE]`
-/// or EOF. Dropping the state drops the underlying HTTP response, which
-/// aborts the request — that is how cancellation interrupts the stream.
+/// from a multi-delta line are queued in `pending`), and stops at `[DONE]`,
+/// EOF or the shared request `deadline`. Dropping the state drops the
+/// underlying HTTP response, which aborts the request — that is how
+/// cancellation interrupts the stream.
 struct SseState {
     bytes: Pin<Box<dyn Stream<Item = reqwest::Result<bytes::Bytes>> + Send>>,
     buffer: String,
     pending: std::vec::IntoIter<LlmDelta>,
     finished: bool,
+    deadline: Deadline,
 }
 
 impl SseState {
-    fn new(bytes: impl Stream<Item = reqwest::Result<bytes::Bytes>> + Send + 'static) -> Self {
+    fn new(
+        bytes: impl Stream<Item = reqwest::Result<bytes::Bytes>> + Send + 'static,
+        deadline: Deadline,
+    ) -> Self {
         Self {
             bytes: Box::pin(bytes),
             buffer: String::new(),
             pending: Vec::new().into_iter(),
             finished: false,
+            deadline,
         }
     }
 
@@ -432,8 +462,17 @@ impl SseState {
                 }
             }
 
-            // 2. Otherwise pull more bytes.
-            match self.bytes.next().await {
+            // 2. Otherwise pull more bytes, still under the same absolute
+            //    deadline that covered `send()` (not a fresh timer per chunk).
+            let next = match tokio::time::timeout_at(self.deadline, self.bytes.next()).await {
+                Ok(next) => next,
+                Err(_) => {
+                    self.finished = true;
+                    self.pending = Vec::new().into_iter();
+                    return Some(Err(AgentError::Timeout));
+                }
+            };
+            match next {
                 Some(Ok(chunk)) => {
                     self.buffer.push_str(&String::from_utf8_lossy(&chunk));
                 }
@@ -460,6 +499,11 @@ impl SseState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::Router;
+    use axum::body::Body;
+    use axum::response::Response;
+    use axum::routing::post;
+    use tokio::net::TcpListener;
 
     #[test]
     fn text_chunk_yields_text_delta() {
@@ -613,5 +657,153 @@ mod tests {
             wire[3],
             json!({"role": "tool", "tool_call_id": "c1", "content": "hi"})
         );
+    }
+
+    // -- deadline coverage ---------------------------------------------------
+
+    fn test_client(base_url: &str) -> LlmClient {
+        let config = AppConfig {
+            llm_base_url: base_url.into(),
+            llm_api_key: String::new(),
+            llm_model: "test-model".into(),
+            llm_timeout: Duration::from_secs(60),
+            tool_timeout: Duration::from_secs(60),
+            context: crate::context::ContextConfig::default(),
+            system_prompt: String::new(),
+            max_tool_iterations: 1,
+            max_concurrent_tool_calls: crate::config::DEFAULT_MAX_CONCURRENT_TOOL_CALLS,
+        };
+        LlmClient::new(&config)
+    }
+
+    /// Serve one handler at the chat-completions path on a random port.
+    async fn start_server<H, F>(handler: H) -> String
+    where
+        H: Fn() -> F + Clone + Send + Sync + 'static,
+        F: std::future::Future<Output = Response> + Send + 'static,
+    {
+        let app = Router::new().route(
+            "/chat/completions",
+            post(move || async move { handler().await }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        format!("http://{addr}")
+    }
+
+    fn user_message() -> Vec<ChatMessage> {
+        vec![ChatMessage::user("hi")]
+    }
+
+    #[tokio::test]
+    async fn deadline_covers_waiting_for_response_headers() {
+        // The connection is accepted but headers never arrive. The old code
+        // had no deadline here, so the turn could hang indefinitely.
+        let url = start_server(|| delayed_ok(Duration::from_secs(5))).await;
+        let client = test_client(&url);
+        let deadline = Instant::now() + Duration::from_millis(100);
+
+        let start = Instant::now();
+        let err = match client.stream_chat(deadline, user_message(), &[]).await {
+            Ok(_) => panic!("expected the deadline to fire"),
+            Err(err) => err,
+        };
+        assert_eq!(err, AgentError::Timeout);
+        assert!(start.elapsed() < Duration::from_secs(2), "{err}");
+    }
+
+    #[tokio::test]
+    async fn deadline_covers_error_body_read() {
+        // Status headers arrive promptly, but the error body never finishes.
+        // The status is already known, so we must still answer promptly.
+        let url = start_server(|| async {
+            Response::builder()
+                .status(StatusCode::INTERNAL_SERVER_ERROR)
+                .body(Body::from_stream(
+                    futures::stream::once(async {
+                        Ok::<_, std::io::Error>(Bytes::from_static(b"partial "))
+                    })
+                    .chain(futures::stream::pending()),
+                ))
+                .unwrap()
+        })
+        .await;
+        let client = test_client(&url);
+        let deadline = Instant::now() + Duration::from_millis(100);
+
+        let start = Instant::now();
+        let err = match client.stream_chat(deadline, user_message(), &[]).await {
+            Ok(_) => panic!("expected the deadline to fire"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(
+                err,
+                AgentError::LlmProvider {
+                    status: Some(500),
+                    ..
+                }
+            ),
+            "{err}"
+        );
+        assert!(start.elapsed() < Duration::from_secs(2), "{err}");
+    }
+
+    #[tokio::test]
+    async fn deadline_covers_stream_body_from_request_start() {
+        // Headers arrive immediately, then the SSE body stalls. The deadline
+        // must be the absolute one created before `send()`, not a fresh timer
+        // started when the first byte was read.
+        let url = start_server(|| async {
+            Response::builder()
+                .header(reqwest::header::CONTENT_TYPE, "text/event-stream")
+                .body(Body::from_stream(
+                    futures::stream::once(async {
+                        Ok::<_, std::io::Error>(Bytes::from_static(b": keep-alive\n\n"))
+                    })
+                    .chain(futures::stream::pending()),
+                ))
+                .unwrap()
+        })
+        .await;
+        let client = test_client(&url);
+        let deadline = Instant::now() + Duration::from_millis(100);
+
+        let start = Instant::now();
+        let mut stream = client
+            .stream_chat(deadline, user_message(), &[])
+            .await
+            .expect("headers should arrive before the deadline");
+        let item = stream
+            .next()
+            .await
+            .expect("a stalled stream reports an error item");
+        assert_eq!(item.unwrap_err(), AgentError::Timeout);
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn complete_uses_the_same_deadline() {
+        // Summary requests go through `complete()`; they are covered too.
+        let url = start_server(|| delayed_ok(Duration::from_secs(5))).await;
+        let client = test_client(&url);
+        let deadline = Instant::now() + Duration::from_millis(100);
+
+        let start = Instant::now();
+        let err = client
+            .complete(deadline, user_message(), 32)
+            .await
+            .unwrap_err();
+        assert_eq!(err, AgentError::Timeout);
+        assert!(start.elapsed() < Duration::from_secs(2), "{err}");
+    }
+
+    /// Helper for the delayed-header tests: return a response after `delay`.
+    async fn delayed_ok(delay: Duration) -> Response {
+        tokio::time::sleep(delay).await;
+        Response::builder().body(Body::from("ok")).unwrap()
     }
 }

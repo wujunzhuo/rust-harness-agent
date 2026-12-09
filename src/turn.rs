@@ -34,6 +34,7 @@ use crate::error::AgentError;
 use crate::llm::LlmDelta;
 use crate::prompt::{Prepared, build_prompt};
 use crate::session::SessionRegistry;
+use crate::store::MessageModels;
 use crate::tokens::TokenCounter;
 use crate::tools::{AppContext, ToolResult};
 
@@ -102,8 +103,18 @@ pub async fn run_turn(
     token: CancellationToken,
 ) -> Result<TurnOutcome, AgentError> {
     let app_id = bound.app_id.as_str();
+    let request_model = bound.state.llm.model().to_string();
     sessions
-        .append(app_id, session_id, turn_id, ChatMessage::user(user_text))
+        .append_with_models(
+            app_id,
+            session_id,
+            turn_id,
+            ChatMessage::user(user_text),
+            MessageModels {
+                request_model: request_model.clone(),
+                response_model: None,
+            },
+        )
         .await?;
     // Per-turn tool context: the app's tool registry and execution backend.
     let ctx = AppContext::with_execution(
@@ -170,6 +181,7 @@ pub async fn run_turn(
         };
 
         let mut content = String::new();
+        let mut response_model: Option<String> = None;
         let mut tool_calls: BTreeMap<usize, PartialToolCall> = BTreeMap::new();
         // All chunks of one assistant message share this id; a new LLM call
         // (e.g. after tool results) starts a new message. Reasoning chunks use
@@ -184,6 +196,9 @@ pub async fn run_turn(
                     None => break StreamEnd::Eof,
                     Some(Err(err)) => break StreamEnd::Failed(err),
                     Some(Ok(delta)) => match delta {
+                        LlmDelta::Model(model) => {
+                            response_model = Some(model);
+                        }
                         LlmDelta::Reasoning(text) => {
                             send_thought_chunk(cx, &session_id, &thought_id, &text);
                         }
@@ -234,14 +249,20 @@ pub async fn run_turn(
             StreamEnd::Eof => {}
         }
 
+        let models = MessageModels {
+            request_model: request_model.clone(),
+            response_model,
+        };
+
         // Final answer: no tool calls requested.
         if tool_calls.is_empty() {
             sessions
-                .append(
+                .append_with_models(
                     app_id,
                     &session_id.0,
                     turn_id,
                     ChatMessage::assistant(content),
+                    models,
                 )
                 .await?;
             return Ok(TurnOutcome::EndTurn);
@@ -262,11 +283,12 @@ pub async fn run_turn(
             })
             .collect();
         sessions
-            .append(
+            .append_with_models(
                 app_id,
                 &session_id.0,
                 turn_id,
                 ChatMessage::assistant_with_tool_calls(content, calls.clone()),
+                models.clone(),
             )
             .await?;
 
@@ -292,7 +314,7 @@ pub async fn run_turn(
                 }
             };
             sessions
-                .append(app_id, &session_id.0, turn_id, message)
+                .append_with_models(app_id, &session_id.0, turn_id, message, models.clone())
                 .await?;
         }
     }

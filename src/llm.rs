@@ -34,6 +34,8 @@ pub type Deadline = Instant;
 /// One incremental piece of a streamed assistant response.
 #[derive(Debug, Clone, PartialEq)]
 pub enum LlmDelta {
+    /// Model name reported by the provider in a response chunk.
+    Model(String),
     /// A fragment of the model's reasoning/thinking output.
     Reasoning(String),
     /// A fragment of assistant text.
@@ -56,6 +58,11 @@ pub struct LlmClient {
 }
 
 impl LlmClient {
+    /// Model name sent in chat-completions requests.
+    pub fn model(&self) -> &str {
+        &self.config.llm_model
+    }
+
     pub fn new(config: &AppConfig) -> Self {
         // No request-level `.timeout()`: a single absolute deadline (passed
         // by the caller) covers send, headers, error bodies and the stream,
@@ -178,7 +185,8 @@ impl LlmClient {
         while let Some(item) = stream.next().await {
             match item? {
                 LlmDelta::Text(chunk) => text.push_str(&chunk),
-                LlmDelta::Reasoning(_)
+                LlmDelta::Model(_)
+                | LlmDelta::Reasoning(_)
                 | LlmDelta::ToolCallStart { .. }
                 | LlmDelta::ToolCallArguments { .. } => {}
             }
@@ -347,6 +355,10 @@ fn process_line(line: &str) -> Result<LineAction, AgentError> {
 /// Extract deltas from one parsed chat-completion chunk.
 fn deltas_from_chunk(chunk: &Value) -> Vec<LlmDelta> {
     let mut deltas = Vec::new();
+    // Providers report the serving model on the top level of each SSE chunk.
+    if let Some(model) = chunk.get("model").and_then(Value::as_str) {
+        deltas.push(LlmDelta::Model(model.to_string()));
+    }
     let Some(choices) = chunk.get("choices").and_then(Value::as_array) else {
         return deltas;
     };
@@ -505,6 +517,15 @@ mod tests {
     use axum::response::Response;
     use axum::routing::post;
     use tokio::net::TcpListener;
+
+    #[test]
+    fn model_field_yields_model_delta() {
+        let chunk = json!({"model": "served-model", "choices": []});
+        assert_eq!(
+            deltas_from_chunk(&chunk),
+            vec![LlmDelta::Model("served-model".into())]
+        );
+    }
 
     #[test]
     fn text_chunk_yields_text_delta() {

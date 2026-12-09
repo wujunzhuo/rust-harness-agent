@@ -145,6 +145,7 @@ fn text_chunk_event(text: &str) -> String {
     format!(
         "data: {}\n\n",
         json!({
+            "model": "mock-model",
             "choices": [{ "index": 0, "delta": { "content": text }, "finish_reason": null }]
         })
     )
@@ -1380,6 +1381,29 @@ async fn session_history_survives_a_server_restart() {
         },
     )
     .await;
+
+    // Model names from the request and the provider's SSE response are stored
+    // alongside the messages of the first turn.
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let rows: Vec<(String, String, Option<String>)> = conn
+            .prepare("SELECT role, request_model, response_model FROM messages ORDER BY seq")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .map(|row| row.unwrap())
+            .collect();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0], ("user".into(), "mock-model".into(), None));
+        assert_eq!(
+            rows[1],
+            (
+                "assistant".into(),
+                "mock-model".into(),
+                Some("mock-model".into())
+            )
+        );
+    }
 
     // A fresh process-level registry over the same SQLite file.
     // The app row already exists in the DB; do not seed it again.

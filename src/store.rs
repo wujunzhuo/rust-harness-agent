@@ -60,6 +60,15 @@ pub struct AppRow {
     pub config: String,
 }
 
+/// Model names associated with one stored message. `request_model` is the
+/// name sent to the provider; `response_model` is what the provider reported
+/// in its SSE response (absent when it does not report one).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MessageModels {
+    pub request_model: String,
+    pub response_model: Option<String>,
+}
+
 /// One message as it is stored: the same fields as
 /// [`crate::context::ChatMessage`] plus the turn it belongs to and a UTC
 /// creation timestamp. `seq` is assigned by the store on append.
@@ -76,6 +85,8 @@ pub struct StoredMessage {
     pub tool_name: Option<String>,
     /// ISO-8601 UTC, e.g. `2026-12-10T03:04:05.123Z`.
     pub created_at: String,
+    pub request_model: String,
+    pub response_model: Option<String>,
 }
 
 /// Consistent view of a session's history and checkpoint.
@@ -413,6 +424,8 @@ fn init_schema(conn: &Connection) -> Result<()> {
              tool_call_id TEXT,
              tool_name TEXT,
              created_at TEXT NOT NULL,
+             request_model TEXT NOT NULL,
+             response_model TEXT,
              PRIMARY KEY (app_id, session_id, seq)
          );
          CREATE INDEX IF NOT EXISTS sessions_last_seen ON sessions(last_seen_ms);
@@ -477,8 +490,9 @@ fn run(mut conn: Connection, mut rx: mpsc::Receiver<Command>) -> Result<()> {
                 )?;
                 tx.execute(
                     "INSERT INTO messages(app_id, session_id, turn_id, seq, role, content,
-                                          tool_calls, tool_call_id, tool_name, created_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                                          tool_calls, tool_call_id, tool_name, created_at,
+                                          request_model, response_model)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                     params![
                         app,
                         session,
@@ -490,6 +504,8 @@ fn run(mut conn: Connection, mut rx: mpsc::Receiver<Command>) -> Result<()> {
                         message.tool_call_id,
                         message.tool_name,
                         message.created_at,
+                        message.request_model,
+                        message.response_model,
                     ],
                 )?;
                 tx.execute(
@@ -592,7 +608,8 @@ fn snapshot(conn: &mut Connection, app: &str, session: &str) -> Result<Option<Sn
         |row| row.get::<_, Option<String>>(0),
     )?;
     let mut stmt = tx.prepare(
-        "SELECT turn_id, seq, role, content, tool_calls, tool_call_id, tool_name, created_at
+        "SELECT turn_id, seq, role, content, tool_calls, tool_call_id, tool_name, created_at,
+                request_model, response_model
          FROM messages WHERE app_id = ?1 AND session_id = ?2 ORDER BY seq",
     )?;
     let mut messages = Vec::new();
@@ -623,6 +640,8 @@ fn snapshot(conn: &mut Connection, app: &str, session: &str) -> Result<Option<Sn
             tool_call_id: row.get(5)?,
             tool_name: row.get(6)?,
             created_at: row.get(7)?,
+            request_model: row.get(8)?,
+            response_model: row.get(9)?,
         })
     })? {
         messages.push(row?);
@@ -685,6 +704,8 @@ mod tests {
             tool_call_id: None,
             tool_name: None,
             created_at: utc_now(),
+            request_model: "req-model".into(),
+            response_model: Some("resp-model".into()),
         }
     }
 
@@ -747,17 +768,36 @@ mod tests {
         store.close().await.unwrap();
 
         let conn = Connection::open(&path).unwrap();
-        let (turn_id, role, calls, created_at): (i64, String, String, String) = conn
+        let (turn_id, role, calls, created_at, request_model, response_model): (
+            i64,
+            String,
+            String,
+            String,
+            String,
+            Option<String>,
+        ) = conn
             .query_row(
-                "SELECT turn_id, role, tool_calls, created_at FROM messages",
+                "SELECT turn_id, role, tool_calls, created_at, request_model, response_model
+                 FROM messages",
                 [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
             )
             .unwrap();
         assert_eq!(turn_id, 2);
         assert_eq!(role, "assistant");
         assert!(calls.contains("echo hi"));
         assert!(created_at.ends_with('Z') && created_at.len() == 24);
+        assert_eq!(request_model, "req-model");
+        assert_eq!(response_model.as_deref(), Some("resp-model"));
     }
 
     #[tokio::test]

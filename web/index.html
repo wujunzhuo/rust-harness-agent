@@ -233,9 +233,36 @@ const assistantEls = new Map();   // messageId -> assistant segment (._raw, ._fr
 const thoughtEls = new Map();     // messageId -> reasoning block
 let lastAssistantEl = null;       // most recent assistant segment (for stop reason)
 
-// ---- persisted connection settings -------------------------------------
-$("wsUrl").value = localStorage.getItem("wsUrl") || "ws://127.0.0.1:8080/acp";
-$("appToken").value = localStorage.getItem("appToken") || "";
+// ---- per-tab state -------------------------------------------------------
+// sessionStorage is scoped to this tab: separate windows never share a
+// session id, token or transcript. No cross-tab sync/broadcast is used.
+const TAB_KEY = "harnessAgent.tab";
+let transcript = [];
+let restoring = false;
+let needsTranscriptRender = false;
+let reconnectTimer = null;
+let reconnectAttempt = 0;
+let intentionalClose = false;
+let connecting = false;
+
+function loadTab() {
+  try { return JSON.parse(sessionStorage.getItem(TAB_KEY) || "{}") || {}; }
+  catch (_) { return {}; }
+}
+function saveTab() {
+  try {
+    sessionStorage.setItem(TAB_KEY, JSON.stringify({
+      sessionId, transcript,
+      wsUrl: $("wsUrl").value, appToken: $("appToken").value,
+    }));
+  } catch (_) { /* storage disabled or full: the demo still works */ }
+}
+const saved = loadTab();
+$("wsUrl").value = saved.wsUrl || "ws://127.0.0.1:8080/acp";
+$("appToken").value = saved.appToken || "";
+sessionId = saved.sessionId || null;
+transcript = Array.isArray(saved.transcript) ? saved.transcript : [];
+needsTranscriptRender = transcript.length > 0;
 
 function setStatus(text, cls) {
   const el = $("status");
@@ -286,8 +313,64 @@ function addMsg(cls, text) {
   const follow = isNearBottom();
   const n = el("div", "msg " + cls, text);
   $("chat").appendChild(n);
+  if (!restoring) pushTranscript({ kind: cls, text });
   if (follow) scrollToBottom();
   return n;
+}
+
+function pushTranscript(rec) {
+  if (typeof rec.text === "string" && rec.text.length > 2000) {
+    rec.text = rec.text.slice(0, 2000) + "…";
+  }
+  transcript.push(rec);
+  if (transcript.length > 200) transcript = transcript.slice(-200);
+  saveTab();
+}
+
+// Streamed blocks are recorded once they finish, so the saved transcript
+// holds whole messages instead of partial chunks.
+function flushTranscript() {
+  for (const seg of assistantEls.values()) {
+    if (seg._raw && !seg._recorded) {
+      pushTranscript({ kind: "assistant", text: seg._raw });
+      seg._recorded = true;
+    }
+  }
+  for (const box of thoughtEls.values()) {
+    const text = box._body.textContent;
+    if (text && !box._recorded) {
+      pushTranscript({ kind: "thought", text });
+      box._recorded = true;
+    }
+  }
+}
+
+function renderTranscript() {
+  if (!transcript.length) return;
+  restoring = true;
+  for (const rec of transcript) {
+    const text = typeof rec.text === "string" ? rec.text : "";
+    if (rec.kind === "assistant") {
+      const seg = el("div", "msg assistant", "");
+      seg._raw = text;
+      $("chat").appendChild(seg);
+      renderAssistant(seg);
+      seg._recorded = true;
+    } else if (rec.kind === "thought") {
+      const box = addThought("replay");
+      box._body.textContent = text;
+      markThoughtDone(box);
+      box.classList.remove("expanded");
+      box._head.setAttribute("aria-expanded", "false");
+      box._recorded = true;
+    } else if (rec.kind === "tool") {
+      addMsg("system", "🔧 " + text);
+    } else {
+      addMsg(rec.kind || "system", text);
+    }
+  }
+  restoring = false;
+  scrollToBottom();
 }
 
 // ---- Markdown rendering (markdown-it) ------------------------------------
@@ -445,6 +528,7 @@ function addToolCall(u) {
 
   box._badge = badge;
   box._head = head;
+  box._title = title;
   box._summary = summary;
   box._sections = sections;
   $("chat").appendChild(box);
@@ -566,6 +650,13 @@ function handleUpdate(params) {
           u.status === "completed" ? (oneLine(detail) || "完成") : "运行中…";
       }
       if (u.rawInput !== undefined) setSection(box, "input", u.rawInput);
+      if ((u.status === "completed" || u.status === "failed") && !box._recorded) {
+        pushTranscript({
+          kind: "tool",
+          text: `${box._title}: ${box._summary.textContent}`.trim(),
+        });
+        box._recorded = true;
+      }
       if (follow) scrollToBottom();
       break;
     }
@@ -576,32 +667,53 @@ function handleUpdate(params) {
 }
 
 // ---- connection lifecycle -------------------------------------------------
-async function connect() {
+function cancelReconnect() {
+  if (reconnectTimer != null) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+  reconnectAttempt = 0;
+}
+
+function scheduleReconnect() {
+  if (reconnectTimer != null || intentionalClose) return;
+  reconnectAttempt += 1;
+  const wait = Math.min(500 * 2 ** Math.min(reconnectAttempt - 1, 4), 8000);
+  setStatus(`已断开 · ${(wait / 1000).toFixed(1)}s 后重连（第 ${reconnectAttempt} 次）`, "err");
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    openConnection(true);
+  }, wait);
+}
+
+/** Open a socket. `reuse` keeps this tab's session id instead of creating one. */
+async function openConnection(reuse) {
+  if (connecting) return;
   const url = $("wsUrl").value.trim();
   const token = $("appToken").value;
   if (!url || !token) { setStatus("请填写 WebSocket 地址和 App Token", "err"); return; }
-  localStorage.setItem("wsUrl", url);
-  localStorage.setItem("appToken", token);
 
-  if (ws) { try { ws.close(); } catch (_) {} ws = null; }
-  $("chat").innerHTML = "";
-  toolEls.clear();
-  assistantEls.clear();
-  thoughtEls.clear();
-  lastAssistantEl = null;
-  sessionId = null;
-  setStatus("连接中…", "pending");
+  connecting = true;
+  intentionalClose = false;
+  setStatus(reuse ? "重新连接中…" : "连接中…", "pending");
   $("connectBtn").disabled = true;
 
+  // A reconnect keeps the id from memory (seeded from this tab's storage).
+  if (!reuse) sessionId = null;
+  const showReattach = reuse && needsTranscriptRender;
+
+  let socket;
   try {
-    ws = new WebSocket(url);
+    socket = new WebSocket(url);
+    ws = socket;
   } catch (e) {
-    setStatus("无法创建连接：" + e.message, "err");
+    // A malformed URL is not transient: let the user fix it.
+    connecting = false;
+    intentionalClose = true;
     $("connectBtn").disabled = false;
+    setStatus("无法创建连接：" + e.message, "err");
     return;
   }
 
-  ws.onopen = async () => {
+  socket.onopen = async () => {
+    if (ws !== socket) return;
     try {
       await request("initialize", { protocolVersion: 1 });
       const auth = await request("authenticate", {
@@ -609,19 +721,41 @@ async function connect() {
         _meta: { token },
       });
       const appId = auth && auth._meta ? auth._meta.appId : "?";
-      const sess = await request("session/new", { cwd: ".", mcpServers: [] });
-      sessionId = sess.sessionId;
+      if (!sessionId) {
+        const sess = await request("session/new", { cwd: ".", mcpServers: [] });
+        sessionId = sess.sessionId;
+        transcript = [];
+        $("chat").innerHTML = "";
+        toolEls.clear(); assistantEls.clear(); thoughtEls.clear();
+        lastAssistantEl = null;
+        addMsg("system", `会话已创建：${sessionId}`);
+      }
+      saveTab();
+      reconnectAttempt = 0;
       setStatus(`已连接 · app: ${appId} · session: ${sessionId.slice(0, 8)}…`, "ok");
       $("sendBtn").disabled = false;
-      addMsg("system", `会话已创建：${sessionId}`);
+      $("connectBtn").disabled = false;
+      connecting = false;
+      if (needsTranscriptRender) {
+        // Replay first, then announce: the notice is recorded last and
+        // cannot be pulled into the replay loop as it grows.
+        renderTranscript();
+        needsTranscriptRender = false;
+        if (showReattach) addMsg("system", `已重新接入会话：${sessionId.slice(0, 8)}…`);
+      }
     } catch (e) {
+      // Auth/init failures are not transient: stop retrying.
+      intentionalClose = true;
       setStatus("初始化/认证失败：" + formatError(e), "err");
       addMsg("error", "认证失败：" + formatError(e));
-      try { ws.close(); } catch (_) {}
+      connecting = false;
+      $("connectBtn").disabled = false;
+      try { socket.close(); } catch (_) {}
     }
   };
 
-  ws.onmessage = (ev) => {
+  socket.onmessage = (ev) => {
+    if (ws !== socket) return;
     let msg;
     try { msg = JSON.parse(ev.data); } catch (_) { return; }
     if (msg.id !== undefined && pending.has(msg.id)) {
@@ -634,20 +768,63 @@ async function connect() {
     }
   };
 
-  ws.onclose = () => {
-    setStatus("已断开", "err");
+  socket.onclose = () => {
+    if (ws !== socket) return; // superseded by a newer connection
+    ws = null;
+    connecting = false;
+    flushTranscript();
     finishThoughts();
+    if (!intentionalClose) setStatus("已断开", "err");
     $("sendBtn").disabled = true;
     $("cancelBtn").disabled = true;
     $("connectBtn").disabled = false;
     // Fail any in-flight requests so the UI doesn't hang.
     for (const { reject } of pending.values()) reject({ code: 0, message: "连接已关闭" });
     pending.clear();
+    scheduleReconnect();
   };
-  ws.onerror = () => { /* onclose follows; status set there */ };
+  socket.onerror = () => { /* onclose follows; status set there */ };
+}
+
+/** User clicked Connect: explicitly start a fresh session for this tab. */
+async function connect() {
+  cancelReconnect();
+  intentionalClose = true;
+  if (ws) { try { ws.close(); } catch (_) {} ws = null; }
+  $("chat").innerHTML = "";
+  toolEls.clear();
+  assistantEls.clear();
+  thoughtEls.clear();
+  lastAssistantEl = null;
+  sessionId = null;
+  transcript = [];
+  needsTranscriptRender = false;
+  saveTab();
+  await openConnection(false);
 }
 
 // ---- sending turns ---------------------------------------------------------
+function promptOnce(text) {
+  return request("session/prompt", {
+    sessionId,
+    prompt: [{ type: "text", text }],
+  });
+}
+
+/** Stored id is stale (server restart / TTL): start a fresh tab session. */
+async function recoverSession(text) {
+  $("chat").innerHTML = "";
+  toolEls.clear(); assistantEls.clear(); thoughtEls.clear();
+  lastAssistantEl = null;
+  transcript = [];
+  needsTranscriptRender = false;
+  const sess = await request("session/new", { cwd: ".", mcpServers: [] });
+  sessionId = sess.sessionId;
+  saveTab();
+  addMsg("system", `原会话已失效（服务重启或已过期），已新建：${sessionId.slice(0, 8)}…`);
+  addMsg("user", text);
+}
+
 async function send() {
   const text = $("input").value.trim();
   if (!text || !sessionId || promptRunning || !ws || ws.readyState !== 1) return;
@@ -667,17 +844,21 @@ async function send() {
   $("cancelBtn").disabled = false;
 
   try {
-    const res = await request("session/prompt", {
-      sessionId,
-      prompt: [{ type: "text", text }],
-    });
+    let res;
+    try {
+      res = await promptOnce(text);
+    } catch (e) {
+      if (!e || !e.data || e.data.reason !== "session_not_found") throw e;
+      await recoverSession(text);
+      res = await promptOnce(text); // retry once on the fresh session
+    }
     finishAssistant(res && res.stopReason);
   } catch (e) {
     addMsg("error", "请求失败：" + formatError(e));
     finishThoughts();
   } finally {
     promptRunning = false;
-    $("sendBtn").disabled = false;
+    $("sendBtn").disabled = !(ws && ws.readyState === 1);
     $("cancelBtn").disabled = true;
     $("input").focus();
   }
@@ -685,6 +866,7 @@ async function send() {
 
 function finishAssistant(stopReason) {
   const follow = isNearBottom();
+  flushTranscript();
   // Flush any pending Markdown renders before the turn is declared done.
   for (const seg of assistantEls.values()) {
     if (seg._frame != null) { cancelAnimationFrame(seg._frame); seg._frame = null; }
@@ -709,6 +891,10 @@ $("cancelBtn").addEventListener("click", cancel);
 $("input").addEventListener("keydown", (e) => {
   if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); }
 });
+
+// Re-attach on reload. sessionStorage is per-tab, so each window keeps its
+// own session; there is deliberately no cross-tab coordination.
+if (sessionId && $("appToken").value) openConnection(true);
 </script>
 </body>
 </html>

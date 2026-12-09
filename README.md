@@ -72,7 +72,9 @@ cargo run                                    # 默认 127.0.0.1:8080
 ## Web 演示页
 
 `web/index.html` 是独立的纯前端页（无构建步骤），支持流式 Markdown、可折叠的
-推理过程、可展开/收起的工具调用卡片和取消。直接打开，或：
+推理过程、可展开/收起的工具调用卡片和取消。session id 和轻量 transcript 存在
+`sessionStorage`（按标签页隔离，不跨窗口共享），断线自动重连并重新接入原会话；
+刷新页面也会自动重接。直接打开，或：
 
 ```bash
 python3 web/serve.py   # http://localhost:8000，带 /health

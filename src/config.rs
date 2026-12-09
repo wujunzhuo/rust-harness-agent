@@ -34,8 +34,10 @@ pub struct ServerConfig {
     /// Directory holding one YAML file per app. Re-read on every `authenticate`.
     pub apps_dir: PathBuf,
     /// How long a session survives after its last activity before the GC
-    /// drops it.
+    /// drops it (and its SQLite rows).
     pub session_ttl: Duration,
+    /// Path of the SQLite file holding sessions, checkpoints and tool results.
+    pub db_path: PathBuf,
 }
 
 impl ServerConfig {
@@ -62,6 +64,7 @@ impl ServerConfig {
             bind_addr: file.bind_addr,
             apps_dir: file.apps_dir,
             session_ttl: Duration::from_secs(file.session_ttl_secs),
+            db_path: file.db_path,
         })
     }
 }
@@ -76,6 +79,8 @@ struct ServerConfigFile {
     apps_dir: PathBuf,
     #[serde(default = "default_session_ttl_secs")]
     session_ttl_secs: u64,
+    #[serde(default = "default_db_path")]
+    db_path: PathBuf,
 }
 
 impl Default for ServerConfigFile {
@@ -84,6 +89,7 @@ impl Default for ServerConfigFile {
             bind_addr: default_bind_addr(),
             apps_dir: default_apps_dir(),
             session_ttl_secs: default_session_ttl_secs(),
+            db_path: default_db_path(),
         }
     }
 }
@@ -97,7 +103,12 @@ fn default_apps_dir() -> PathBuf {
 }
 
 fn default_session_ttl_secs() -> u64 {
-    900
+    // Seven days: sessions now live in SQLite rather than only in memory.
+    604_800
+}
+
+fn default_db_path() -> PathBuf {
+    PathBuf::from("data/sessions.db")
 }
 
 /// What went wrong loading the config file.
@@ -131,8 +142,8 @@ pub struct AppConfig {
     /// Per-tool-call deadline: a call exceeding it is killed (bash children
     /// included) and its error fed back to the model.
     pub tool_timeout: Duration,
-    /// Context window policy: exact token budget, compression thresholds,
-    /// summary checkpointing and tool-result externalization.
+    /// Context window policy: exact token budget, compression thresholds
+    /// and summary checkpointing.
     pub context: ContextConfig,
     /// System prompt prepended to every LLM request (not stored in sessions).
     pub system_prompt: String,
@@ -160,7 +171,7 @@ mod tests {
     fn defaults_are_sane() {
         let file = ServerConfigFile::default();
         assert_eq!(file.bind_addr, "127.0.0.1:8080");
-        assert_eq!(file.session_ttl_secs, 900);
+        assert_eq!(file.session_ttl_secs, 604_800);
         assert_eq!(file.apps_dir, PathBuf::from("apps"));
     }
 
@@ -198,7 +209,7 @@ sessionTtlSecs: 60
         let text = include_str!("../config.example.yaml");
         let file: ServerConfigFile = serde_yaml_ng::from_str(text).expect("example config");
         assert_eq!(file.bind_addr, "127.0.0.1:8080");
-        assert_eq!(file.session_ttl_secs, 900);
+        assert_eq!(file.session_ttl_secs, 604_800);
         assert_eq!(file.apps_dir, PathBuf::from("apps"));
     }
 

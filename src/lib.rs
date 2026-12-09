@@ -7,7 +7,6 @@
 
 pub mod agent;
 pub mod apps;
-pub mod artifacts;
 pub mod builtin;
 pub mod config;
 pub mod context;
@@ -16,6 +15,7 @@ pub mod execution;
 pub mod llm;
 pub mod prompt;
 pub mod session;
+pub mod store;
 pub mod tokens;
 pub mod tools;
 pub mod turn;

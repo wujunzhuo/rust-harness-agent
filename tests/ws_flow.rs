@@ -306,6 +306,18 @@ async fn start_mock_llm(script: Vec<Scripted>) -> (String, MockLlm) {
     (format!("http://{addr}/v1"), mock)
 }
 
+/// ACP server backed by a specific SQLite file, for restart-recovery tests.
+async fn start_acp_server_with_db(apps_dir: PathBuf, db_path: PathBuf) -> String {
+    let server = ServerCtx::open(apps_dir, Duration::from_secs(900), &db_path).unwrap();
+    let app = AcpHttpServer::new(move || build_agent(server.clone())).into_router();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    format!("ws://{addr}")
+}
+
 /// Start the ACP server (single shared [`ServerCtx`], like main.rs) against
 /// the app files in `apps_dir`.
 async fn start_acp_server(apps_dir: PathBuf) -> String {
@@ -783,7 +795,7 @@ async fn tool_calls_are_executed_and_fed_back() {
         .iter()
         .map(|t| t["function"]["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names, vec!["bash", "tool_result_get"]);
+    assert_eq!(names, vec!["bash"]);
 
     // Second request carried the assistant tool-call + tool result messages.
     let messages = requests[1]["messages"].as_array().unwrap();
@@ -918,67 +930,6 @@ async fn reasoning_chunks_are_forwarded_as_agent_thoughts() {
 
 #[serial]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn large_tool_results_are_externalized_in_the_prompt() {
-    let (llm_base_url, mock) = start_mock_llm(vec![
-        Scripted::ToolCall {
-            calls: vec![ScriptedCall {
-                id: "call_big".into(),
-                name: "bash".into(),
-                arguments: json!({ "command": "seq 1 200" }).to_string(),
-            }],
-            fragment_size: 7,
-        },
-        Scripted::Text {
-            chunks: vec!["done".into()],
-            chunk_delay_ms: 0,
-        },
-    ])
-    .await;
-    let apps_dir = write_apps_dir(vec![json!({
-        "id": "test",
-        "token": TEST_TOKEN,
-        "llm": { "baseUrl": llm_base_url, "model": "mock-model", "apiKey": "test-key" },
-        "context": { "toolPreviewTokens": 20, "toolExternalizeTokens": 40 },
-        "maxToolIterations": 4
-    })]);
-    let ws_url = start_acp_server(apps_dir).await;
-    let env = TestEnv { ws_url, mock };
-
-    connect_collecting(&env.ws_url, |cx, _updates| {
-        Box::pin(async move {
-            let session_id = authenticate_and_new_session(&cx, TEST_TOKEN).await;
-            let response = cx
-                .send_request(PromptRequest::new(
-                    session_id,
-                    vec![text_block("run a big command")],
-                ))
-                .block_task()
-                .await
-                .unwrap();
-            assert_eq!(response.stop_reason, StopReason::EndTurn);
-            Ok(())
-        })
-    })
-    .await;
-
-    let requests = env.mock.requests.lock().unwrap();
-    assert_eq!(requests.len(), 2);
-    let messages = requests[1]["messages"].as_array().unwrap();
-    let tool = messages
-        .iter()
-        .find(|message| message["role"] == json!("tool"))
-        .expect("tool result message");
-    let content = tool["content"].as_str().unwrap();
-    assert!(content.contains("ref="), "{content}");
-    assert!(content.contains("characters omitted"), "{content}");
-    assert!(
-        !content.contains("\n200\n"),
-        "full output must not be injected: {content}"
-    );
-}
-
-#[serial]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn context_compression_summarizes_old_turns_into_a_checkpoint() {
     let long_reply = "detail ".repeat(600);
     let (llm_base_url, mock) = start_mock_llm(vec![
@@ -1013,9 +964,7 @@ async fn context_compression_summarizes_old_turns_into_a_checkpoint() {
             "maxTurns": 16,
             "compressAtRatio": 0.2,
             "summaryTargetRatio": 0.1,
-            "summaryMaxTokens": 100,
-            "toolPreviewTokens": 100,
-            "toolExternalizeTokens": 200
+            "summaryMaxTokens": 100
         }
     })]);
     let ws_url = start_acp_server(apps_dir).await;
@@ -1380,6 +1329,85 @@ async fn session_survives_reconnect_within_ttl() {
     assert_eq!(messages[1]["content"], json!("turn one"));
     assert_eq!(messages[2]["content"], json!("first"));
     assert_eq!(messages[3]["content"], json!("turn two"));
+}
+
+#[serial]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_history_survives_a_server_restart() {
+    let (llm_base_url, mock) = start_mock_llm(vec![
+        Scripted::Text {
+            chunks: vec!["first answer".into()],
+            chunk_delay_ms: 0,
+        },
+        Scripted::Text {
+            chunks: vec!["second answer".into()],
+            chunk_delay_ms: 0,
+        },
+    ])
+    .await;
+    let apps_dir = write_apps_dir(vec![app_spec("test", TEST_TOKEN, &llm_base_url)]);
+    let db_dir = tempfile::tempdir().unwrap();
+    let db_path = db_dir.path().join("sessions.db");
+    let saved_id: Arc<Mutex<Option<SessionId>>> = Arc::new(Mutex::new(None));
+
+    connect_collecting(
+        &start_acp_server_with_db(apps_dir.clone(), db_path.clone()).await,
+        |cx, _| {
+            let saved = saved_id.clone();
+            Box::pin(async move {
+                let session_id = authenticate_and_new_session(&cx, TEST_TOKEN).await;
+                let response = cx
+                    .send_request(PromptRequest::new(
+                        session_id.clone(),
+                        vec![text_block("first question")],
+                    ))
+                    .block_task()
+                    .await
+                    .unwrap();
+                assert_eq!(response.stop_reason, StopReason::EndTurn);
+                *saved.lock().unwrap() = Some(session_id);
+                Ok(())
+            })
+        },
+    )
+    .await;
+
+    // A fresh process-level registry over the same SQLite file.
+    connect_collecting(
+        &start_acp_server_with_db(apps_dir, db_path).await,
+        |cx, _| {
+            let saved = saved_id.clone();
+            Box::pin(async move {
+                initialize_and_authenticate(&cx, TEST_TOKEN).await;
+                let session_id = saved
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .expect("session id from first run");
+                let response = cx
+                    .send_request(PromptRequest::new(
+                        session_id,
+                        vec![text_block("second question")],
+                    ))
+                    .block_task()
+                    .await
+                    .unwrap();
+                assert_eq!(response.stop_reason, StopReason::EndTurn);
+                Ok(())
+            })
+        },
+    )
+    .await;
+
+    let requests = mock.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2, "both turns reached the LLM");
+    let messages = requests[1]["messages"].as_array().unwrap();
+    assert!(
+        messages
+            .iter()
+            .any(|message| message["content"] == json!("first answer")),
+        "the restarted server must replay the first turn: {messages:?}"
+    );
 }
 
 /// Short random id for unique temp paths (no tempfile dependency needed).

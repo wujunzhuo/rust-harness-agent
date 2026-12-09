@@ -16,3 +16,5 @@
 /config.yaml
 /apps/*
 !/apps/example.yaml
+# Persisted sessions (may contain tool output / conversation data)
+/data/

@@ -17,8 +17,6 @@ context:
   compressAtRatio: 0.8          # compress when history reaches this fraction of the budget (default 0.8)
   summaryTargetRatio: 0.6       # target budget fill after compression (default 0.6)
   summaryMaxTokens: 1024        # generated summary cap (default 1024)
-  toolPreviewTokens: 1024       # preview injected for an externalized tool result (default 1024)
-  toolExternalizeTokens: 2048   # results above this token count are written to disk (default 2048)
   tokenizer: cl100k_base        # cl100k_base (default) | o200k_base | p50k_base | r50k_base
   # tokenBudget: 100000         # optional explicit soft history budget
   # compressAtTokens: 90000     # optional absolute compression trigger (overrides the ratio)

@@ -29,8 +29,7 @@ use agent_client_protocol::v1::schema::{
 };
 
 use crate::agent::BoundApp;
-use crate::artifacts;
-use crate::context::{ChatMessage, ContextConfig, ToolCallRequest};
+use crate::context::{ChatMessage, ToolCallRequest};
 use crate::error::AgentError;
 use crate::llm::LlmDelta;
 use crate::prompt::{Prepared, build_prompt};
@@ -143,7 +142,24 @@ pub async fn run_turn(
         )
         .await?;
         let llm_messages = match prepared {
-            Prepared::Prompt(messages) => messages,
+            Prepared::Prompt {
+                messages,
+                interrupted,
+            } => {
+                if interrupted {
+                    // The stored history was unbalanced by a crash. Tell the
+                    // client in-band; the in-memory marker only aligns the
+                    // prompt and is never written back.
+                    let notice_id = MessageId::from(Uuid::now_v7().simple().to_string());
+                    send_chunk(
+                        cx,
+                        &session_id,
+                        &notice_id,
+                        crate::context::INTERRUPTED_TURN_NOTICE,
+                    );
+                }
+                messages
+            }
             Prepared::Cancelled => return Ok(TurnOutcome::Cancelled),
         };
 
@@ -269,27 +285,7 @@ pub async fn run_turn(
         }
         for (call, outcome) in calls.iter().zip(outcomes) {
             let message = match outcome {
-                Ok(result) => {
-                    // Full output stays on disk; only a preview enters context.
-                    let (text, reference, total_chars) = externalize_tool_result(
-                        &counter,
-                        context_cfg,
-                        &ctx.workdir,
-                        &call.name,
-                        result.text,
-                    )
-                    .await;
-                    match reference {
-                        Some(reference) => ChatMessage::tool_with_ref(
-                            &call.id,
-                            &call.name,
-                            text,
-                            reference,
-                            total_chars.unwrap_or(0),
-                        ),
-                        None => ChatMessage::tool(&call.id, &call.name, text),
-                    }
-                }
+                Ok(result) => ChatMessage::tool(&call.id, &call.name, result.text),
                 Err(message) => {
                     ChatMessage::tool(&call.id, &call.name, format!("error: {message}"))
                 }
@@ -410,37 +406,6 @@ async fn execute_one(
     };
     drop(permit);
     result
-}
-
-/// Keep oversized tool output out of the prompt.
-///
-/// Returns `(content_for_context, artifact_ref, total_chars)`. Small results
-/// (and `tool_result_get` itself, which is already paged) pass through. Large
-/// results are written to the session artifact store and replaced by a
-/// token-bounded preview that tells the model how to fetch the rest.
-async fn externalize_tool_result(
-    counter: &TokenCounter,
-    cfg: &ContextConfig,
-    workdir: &std::path::Path,
-    tool_name: &str,
-    text: String,
-) -> (String, Option<String>, Option<usize>) {
-    if tool_name == "tool_result_get" || counter.count(&text) <= cfg.tool_externalize_tokens {
-        return (text, None, None);
-    }
-    let total_chars = text.chars().count();
-    let reference = artifacts::new_ref();
-    if let Err(err) = artifacts::store(workdir, &reference, &text).await {
-        warn!(err = %err, "failed to externalize tool result; keeping it inline");
-        return (text, None, None);
-    }
-    let preview = counter.truncate(&text, cfg.tool_preview_tokens);
-    let omitted = total_chars.saturating_sub(preview.chars().count());
-    let content = format!(
-        "{preview}\n\n[... {omitted} characters omitted. Full output stored as \
-         ref={reference}; call tool_result_get with this ref to read more.]"
-    );
-    (content, Some(reference), Some(total_chars))
 }
 
 /// Parse accumulated argument fragments. Empty arguments mean "no arguments"
@@ -899,61 +864,5 @@ mod tests {
         assert_eq!(tool_title("echo", &args), "Run echo");
         assert_eq!(tool_kind("bash"), ToolKind::Execute);
         assert_eq!(tool_kind("echo"), ToolKind::Other);
-    }
-
-    // -- tool result externalization -----------------------------------------
-
-    fn externalize_cfg() -> ContextConfig {
-        ContextConfig {
-            tool_preview_tokens: 20,
-            tool_externalize_tokens: 40,
-            ..ContextConfig::default()
-        }
-    }
-
-    #[tokio::test]
-    async fn large_tool_results_are_externalized_with_a_preview_and_ref() {
-        let dir = tempfile::tempdir().unwrap();
-        let counter = TokenCounter::new(crate::tokens::TokenizerKind::Cl100kBase);
-        let text = "word ".repeat(200);
-        let total_chars = text.chars().count();
-        let (preview, reference, total) = externalize_tool_result(
-            &counter,
-            &externalize_cfg(),
-            dir.path(),
-            "bash",
-            text.clone(),
-        )
-        .await;
-        let reference = reference.expect("large result gets a ref");
-        assert_eq!(total, Some(total_chars));
-        assert!(preview.contains(&format!("ref={reference}")));
-        assert!(preview.contains("characters omitted"));
-
-        let stored = crate::artifacts::load_slice(dir.path(), &reference, 0, total_chars)
-            .await
-            .unwrap();
-        assert_eq!(stored.text, text);
-    }
-
-    #[tokio::test]
-    async fn small_results_and_tool_result_get_stay_inline() {
-        let dir = tempfile::tempdir().unwrap();
-        let counter = TokenCounter::new(crate::tokens::TokenizerKind::Cl100kBase);
-        let cfg = externalize_cfg();
-
-        let (small, reference, total) =
-            externalize_tool_result(&counter, &cfg, dir.path(), "bash", "ok".into()).await;
-        assert_eq!(small, "ok");
-        assert!(reference.is_none());
-        assert!(total.is_none());
-
-        // A paged read is already bounded; do not externalize it again.
-        let paged = "word ".repeat(200);
-        let (kept, reference, _) =
-            externalize_tool_result(&counter, &cfg, dir.path(), "tool_result_get", paged.clone())
-                .await;
-        assert_eq!(kept, paged);
-        assert!(reference.is_none());
     }
 }

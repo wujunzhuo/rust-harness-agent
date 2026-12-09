@@ -27,6 +27,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # Single YAML config file (server + apps). Parses JSON too.
 serde_yaml_ng = "0.10"
+# Session persistence: one SQLite file, owned by a dedicated storage thread.
+rusqlite = { version = "0.32", features = ["bundled"] }
 thiserror = "2"
 tokio = { version = "1", features = [
     "macros",

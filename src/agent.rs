@@ -15,7 +15,7 @@
 //! README for the method surface and wire format.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -36,7 +36,7 @@ use crate::config::AppConfig;
 use crate::error::AgentError;
 use crate::execution::{ExecutionBackend, SubprocessBackend};
 use crate::llm::LlmClient;
-use crate::session::SessionRegistry;
+use crate::session::{SessionError, SessionRegistry};
 use crate::tools::ToolRegistry;
 use crate::turn;
 
@@ -72,6 +72,22 @@ impl ServerCtx {
             execution: Arc::new(SubprocessBackend),
             tool_semaphores: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Production wiring: one SQLite file shared by the registry and tools.
+    pub fn open(
+        apps_dir: PathBuf,
+        session_ttl: Duration,
+        db_path: &Path,
+    ) -> Result<Self, SessionError> {
+        let sessions = SessionRegistry::open(db_path)?;
+        Ok(Self {
+            apps_dir,
+            sessions,
+            session_ttl,
+            execution: Arc::new(SubprocessBackend),
+            tool_semaphores: Arc::new(Mutex::new(HashMap::new())),
+        })
     }
 
     pub fn with_execution(mut self, execution: Arc<dyn ExecutionBackend>) -> Self {

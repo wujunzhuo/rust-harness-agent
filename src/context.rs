@@ -3,8 +3,8 @@
 //! History is append-only in a session. Before each LLM call the prompt
 //! builder (see [`crate::prompt`]) applies this policy, in order:
 //!
-//! 1. elide the oldest tool results (their full text stays retrievable via a
-//!    `tool_result_get` reference);
+//! 1. elide the oldest tool results in the prompt (the full text stays in
+//!    SQLite; the client is responsible for any longer-lived file storage);
 //! 2. summarize older turns into a per-session checkpoint (an LLM call) and
 //!    keep only a recent tail;
 //! 3. hard-trim the oldest remaining turns if even the summary + tail do not
@@ -32,12 +32,14 @@ pub const DEFAULT_COMPRESS_AT_RATIO: f64 = 0.8;
 pub const DEFAULT_SUMMARY_TARGET_RATIO: f64 = 0.6;
 /// Default size of a generated summary.
 pub const DEFAULT_SUMMARY_MAX_TOKENS: usize = 1_024;
-/// Default preview size injected for an externalized tool result.
-pub const DEFAULT_TOOL_PREVIEW_TOKENS: usize = 1_024;
-/// Default size above which a tool result is externalized.
-pub const DEFAULT_TOOL_EXTERNALIZE_TOKENS: usize = 2_048;
 /// How many of the newest tool results are never elided.
 pub const KEEP_RECENT_TOOL_RESULTS: usize = 4;
+
+/// In-memory assistant message added when a session is loaded after a turn
+/// was interrupted (e.g. by a restart). It keeps the history well-formed for
+/// the model without writing a repair back to storage.
+pub const INTERRUPTED_TURN_NOTICE: &str =
+    "[Previous turn was interrupted before it produced a final answer.]";
 
 /// Role of an internal chat message. Mirrors the OpenAI-compatible chat
 /// completions format used by [`crate::llm`].
@@ -75,12 +77,6 @@ pub struct ChatMessage {
     /// Tool result messages only: tool name (for display/logging).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_name: Option<String>,
-    /// Tool result messages only: reference id of the externalized full output.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tool_result_ref: Option<String>,
-    /// Tool result messages only: total character count of the full output.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tool_result_chars: Option<usize>,
 }
 
 impl ChatMessage {
@@ -91,8 +87,6 @@ impl ChatMessage {
             tool_calls: Vec::new(),
             tool_call_id: None,
             tool_name: None,
-            tool_result_ref: None,
-            tool_result_chars: None,
         }
     }
 
@@ -127,25 +121,6 @@ impl ChatMessage {
         msg.tool_name = Some(name.into());
         msg
     }
-
-    /// A tool result whose full text lives in the session artifact store.
-    pub fn tool_with_ref(
-        call_id: impl Into<String>,
-        name: impl Into<String>,
-        preview: impl Into<String>,
-        reference: impl Into<String>,
-        total_chars: usize,
-    ) -> Self {
-        let mut msg = Self::tool(call_id, name, preview);
-        msg.tool_result_ref = Some(reference.into());
-        msg.tool_result_chars = Some(total_chars);
-        msg
-    }
-
-    /// Whether this message carries an externalized tool result.
-    pub fn has_tool_ref(&self) -> bool {
-        self.tool_result_ref.is_some()
-    }
 }
 
 /// Context window policy, per app.
@@ -170,10 +145,6 @@ pub struct ContextConfig {
     pub summary_target_ratio: f64,
     /// Maximum tokens in a generated summary.
     pub summary_max_tokens: usize,
-    /// Preview size injected for an externalized tool result.
-    pub tool_preview_tokens: usize,
-    /// Tool results larger than this many tokens are externalized.
-    pub tool_externalize_tokens: usize,
     /// BPE encoding used for counting.
     pub tokenizer: crate::tokens::TokenizerKind,
 }
@@ -190,8 +161,6 @@ impl Default for ContextConfig {
             compress_at_tokens: None,
             summary_target_ratio: DEFAULT_SUMMARY_TARGET_RATIO,
             summary_max_tokens: DEFAULT_SUMMARY_MAX_TOKENS,
-            tool_preview_tokens: DEFAULT_TOOL_PREVIEW_TOKENS,
-            tool_externalize_tokens: DEFAULT_TOOL_EXTERNALIZE_TOKENS,
             tokenizer: crate::tokens::TokenizerKind::Cl100kBase,
         }
     }
@@ -311,7 +280,7 @@ pub fn retention_start(
 }
 
 /// Replace the content of all but the newest `keep_recent` tool results with a
-/// short stub that preserves the artifact reference.
+/// short stub. This only changes the assembled prompt; stored history is intact.
 pub fn elide_old_tool_results(messages: &[ChatMessage], keep_recent: usize) -> Vec<ChatMessage> {
     let tool_indices: Vec<usize> = messages
         .iter()
@@ -329,13 +298,7 @@ pub fn elide_old_tool_results(messages: &[ChatMessage], keep_recent: usize) -> V
         .map(|(i, msg)| {
             if i < cutoff && msg.role == Role::Tool && !msg.content.is_empty() {
                 let mut elided = msg.clone();
-                elided.content = match &msg.tool_result_ref {
-                    Some(reference) => format!(
-                        "[tool result elided to save context; ref={reference}; \
-                         call tool_result_get with this ref to read the full output]"
-                    ),
-                    None => "[tool result elided to save context]".to_string(),
-                };
+                elided.content = "[tool result elided to save context]".to_string();
                 elided
             } else {
                 msg.clone()
@@ -445,33 +408,20 @@ mod tests {
     }
 
     #[test]
-    fn tool_result_elision_keeps_recent_results_and_refs() {
+    fn tool_result_elision_keeps_the_newest_results() {
         let mut messages = Vec::new();
         for i in 0..6 {
-            messages.push(ChatMessage::tool_with_ref(
+            messages.push(ChatMessage::tool(
                 format!("c{i}"),
                 "bash",
                 format!("result {i}"),
-                format!("ref{i}"),
-                100,
             ));
         }
         let elided = elide_old_tool_results(&messages, 2);
-        assert!(elided[0].content.contains("ref=ref0"));
-        assert!(elided[0].content.contains("tool_result_get"));
+        assert_eq!(elided[0].content, "[tool result elided to save context]");
         assert_eq!(elided[4].content, "result 4");
         assert_eq!(elided[5].content, "result 5");
-        assert_eq!(elided[4].tool_result_ref.as_deref(), Some("ref4"));
-    }
-
-    #[test]
-    fn tool_results_without_refs_are_stubbed() {
-        let messages = vec![
-            ChatMessage::tool("c0", "bash", "x".repeat(100)),
-            ChatMessage::tool("c1", "bash", "recent"),
-        ];
-        let elided = elide_old_tool_results(&messages, 1);
-        assert_eq!(elided[0].content, "[tool result elided to save context]");
-        assert_eq!(elided[1].content, "recent");
+        // Elision is prompt-only: stored messages are untouched.
+        assert_eq!(messages[0].content, "result 0");
     }
 }

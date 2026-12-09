@@ -17,7 +17,7 @@ use crate::config::{AppConfig, DEFAULT_MAX_TOOL_ITERATIONS, DEFAULT_SYSTEM_PROMP
 use crate::context::{
     ContextConfig, DEFAULT_COMPRESS_AT_RATIO, DEFAULT_MAX_OUTPUT_TOKENS, DEFAULT_MAX_TURNS,
     DEFAULT_MODEL_WINDOW, DEFAULT_SAFETY_MARGIN_TOKENS, DEFAULT_SUMMARY_MAX_TOKENS,
-    DEFAULT_SUMMARY_TARGET_RATIO, DEFAULT_TOOL_EXTERNALIZE_TOKENS, DEFAULT_TOOL_PREVIEW_TOKENS,
+    DEFAULT_SUMMARY_TARGET_RATIO,
 };
 use crate::tokens::TokenizerKind;
 
@@ -285,10 +285,6 @@ struct ContextEntryJson {
     #[serde(default)]
     summary_max_tokens: Option<usize>,
     #[serde(default)]
-    tool_preview_tokens: Option<usize>,
-    #[serde(default)]
-    tool_externalize_tokens: Option<usize>,
-    #[serde(default)]
     tokenizer: Option<String>,
 }
 
@@ -323,12 +319,6 @@ impl ContextEntryJson {
             summary_max_tokens: self
                 .summary_max_tokens
                 .unwrap_or(DEFAULT_SUMMARY_MAX_TOKENS),
-            tool_preview_tokens: self
-                .tool_preview_tokens
-                .unwrap_or(DEFAULT_TOOL_PREVIEW_TOKENS),
-            tool_externalize_tokens: self
-                .tool_externalize_tokens
-                .unwrap_or(DEFAULT_TOOL_EXTERNALIZE_TOKENS),
             tokenizer,
         };
 
@@ -377,17 +367,6 @@ impl ContextEntryJson {
         if cfg.summary_max_tokens >= cfg.model_window.saturating_sub(reserved) {
             return Err(invalid(
                 "context.summaryMaxTokens leaves no room in the model window".into(),
-            ));
-        }
-        if cfg.tool_preview_tokens == 0 || cfg.tool_externalize_tokens == 0 {
-            return Err(invalid(
-                "context.toolPreviewTokens and toolExternalizeTokens must be greater than 0".into(),
-            ));
-        }
-        if cfg.tool_preview_tokens >= cfg.tool_externalize_tokens {
-            return Err(invalid(
-                "context.toolPreviewTokens must be smaller than context.toolExternalizeTokens"
-                    .into(),
             ));
         }
         Ok(cfg)
@@ -529,8 +508,6 @@ llm:
             "compressAtTokens": 90_000,
             "summaryTargetRatio": 0.7,
             "summaryMaxTokens": 2_048,
-            "toolPreviewTokens": 512,
-            "toolExternalizeTokens": 1_024,
             "tokenizer": "o200k_base"
         });
         entry["systemPrompt"] = json!("custom");
@@ -549,8 +526,6 @@ llm:
         assert_eq!(ctx.compress_at_tokens, Some(90_000));
         assert_eq!(ctx.summary_target_ratio, 0.7);
         assert_eq!(ctx.summary_max_tokens, 2_048);
-        assert_eq!(ctx.tool_preview_tokens, 512);
-        assert_eq!(ctx.tool_externalize_tokens, 1_024);
         assert_eq!(ctx.tokenizer, TokenizerKind::O200kBase);
         assert_eq!(acme.config.system_prompt, "custom");
     }
@@ -574,8 +549,6 @@ llm:
             json!({ "compressAtTokens": 0 }),
             json!({ "summaryTargetRatio": 0.0 }),
             json!({ "summaryMaxTokens": 0 }),
-            json!({ "toolPreviewTokens": 0 }),
-            json!({ "toolPreviewTokens": 2_000, "toolExternalizeTokens": 2_000 }),
             json!({ "tokenizer": "nope" }),
         ];
         for context in cases {

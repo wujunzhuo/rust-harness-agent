@@ -44,7 +44,14 @@ async fn main() -> Result<(), Box<dyn Error>> {
         "harness-agent starting"
     );
 
-    let server = ServerCtx::new(config.apps_dir.clone(), config.session_ttl);
+    if let Some(parent) = config
+        .db_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let server = ServerCtx::open(config.apps_dir.clone(), config.session_ttl, &config.db_path)?;
 
     // Session GC: drop sessions idle past the TTL and without a turn slot.
     // Sessions survive disconnects so a reconnect within the TTL can reuse
@@ -71,7 +78,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
     // The SDK installs `GET /health` by default; keep it explicit so the
     // endpoint survives option changes (the 404 in the demo came from the
     // Python static server, not from this router).
-    let app = AcpHttpServer::new(move || build_agent(server.clone()))
+    let agent_server = server.clone();
+    let app = AcpHttpServer::new(move || build_agent(agent_server.clone()))
         .with_options(
             ServerOptions::default()
                 .with_cors(CorsOptions::allow_any_origin())
@@ -85,5 +93,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
             let _ = tokio::signal::ctrl_c().await;
         })
         .await?;
+    // Graceful shutdown: the server has stopped accepting work, so drain
+    // queued writes before the process exits.
+    server.sessions.close().await?;
     Ok(())
 }

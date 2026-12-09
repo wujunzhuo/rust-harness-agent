@@ -2,8 +2,8 @@
 //!
 //! The policy is intentionally ordered and observable:
 //!
-//! 1. **Elide old tool results** — their full text is already on disk; the
-//!    prompt keeps a stub with the artifact reference.
+//! 1. **Elide old tool results** — the prompt keeps a stub; the full text
+//!    stays in SQLite, and longer-lived file storage is the client's job.
 //! 2. **Summarize old turns** — everything older than the retained tail is
 //!    compressed by an LLM into a rolling per-session checkpoint. The summary
 //!    is prepended to the prompt and the raw messages stop being sent.
@@ -33,9 +33,22 @@ use crate::tokens::TokenCounter;
 /// Result of preparing one prompt.
 #[derive(Debug)]
 pub enum Prepared {
-    Prompt(Vec<ChatMessage>),
+    Prompt {
+        messages: Vec<ChatMessage>,
+        /// A turn interrupted by a restart was aligned in memory; the caller
+        /// should tell the client before streaming the new answer.
+        interrupted: bool,
+    },
     /// The turn's cancellation token fired during summary generation.
     Cancelled,
+}
+
+/// The in-memory marker added by [`crate::session::SessionRegistry::snapshot`]
+/// when a session is loaded after an interrupted turn.
+fn interrupted(history: &[ChatMessage]) -> bool {
+    history
+        .iter()
+        .any(|msg| msg.content == crate::context::INTERRUPTED_TURN_NOTICE)
 }
 
 const SUMMARY_INSTRUCTION: &str = "You compress the earlier part of a coding-agent conversation into a compact summary. Preserve: the user's goals and constraints; important decisions; file paths and commands; tool-result reference ids (ref=...) that may still be needed; and open TODOs. Do not invent facts. Output only the summary, with no preamble.";
@@ -79,6 +92,7 @@ pub async fn build_prompt(
         .map(|checkpoint| checkpoint.covered_messages.min(history.len()))
         .unwrap_or(0);
     let active = &history[covered..];
+    let was_interrupted = interrupted(&history);
     let mut summary = checkpoint
         .as_ref()
         .map(|checkpoint| checkpoint.summary.clone())
@@ -92,7 +106,10 @@ pub async fn build_prompt(
 
     // Fast path: no policy threshold reached.
     if active_tokens < threshold && active_tokens <= budget && turn_count(active) <= cfg.max_turns {
-        return Ok(Prepared::Prompt(assemble(&system, &summary, active)));
+        return Ok(Prepared::Prompt {
+            messages: assemble(&system, &summary, active),
+            interrupted: was_interrupted,
+        });
     }
 
     // Step 1: elide old tool results. If that alone is enough, stop here.
@@ -102,7 +119,10 @@ pub async fn build_prompt(
         .saturating_add(summary_tokens);
     if elided_tokens < threshold && elided_tokens <= budget && turn_count(&elided) <= cfg.max_turns
     {
-        return Ok(Prepared::Prompt(assemble(&system, &summary, &elided)));
+        return Ok(Prepared::Prompt {
+            messages: assemble(&system, &summary, &elided),
+            interrupted: was_interrupted,
+        });
     }
 
     // Step 2: split off an old prefix to summarize and a recent tail to keep.
@@ -114,7 +134,10 @@ pub async fn build_prompt(
         // budget is smaller than the newest turn) and is unnecessary;
         // otherwise the newest turn alone is oversized.
         if elided_tokens <= hard_budget && turn_count(&elided) <= cfg.max_turns {
-            return Ok(Prepared::Prompt(assemble(&system, &summary, &elided)));
+            return Ok(Prepared::Prompt {
+                messages: assemble(&system, &summary, &elided),
+                interrupted: was_interrupted,
+            });
         }
         return Err(overflow_error(
             &counter,
@@ -206,7 +229,10 @@ pub async fn build_prompt(
     let mut out = Vec::with_capacity(history_messages.len() + 1);
     out.push(system);
     out.extend(history_messages);
-    Ok(Prepared::Prompt(out))
+    Ok(Prepared::Prompt {
+        messages: out,
+        interrupted: was_interrupted,
+    })
 }
 
 fn assemble(system: &ChatMessage, summary: &str, tail: &[ChatMessage]) -> Vec<ChatMessage> {
@@ -379,18 +405,7 @@ fn render_message(out: &mut String, msg: &ChatMessage) {
         Role::Tool => {
             let name = msg.tool_name.as_deref().unwrap_or("tool");
             let id = msg.tool_call_id.as_deref().unwrap_or("?");
-            match &msg.tool_result_ref {
-                Some(reference) => {
-                    let _ = writeln!(
-                        out,
-                        "TOOL {name} (call {id}, ref={reference}): {}",
-                        msg.content
-                    );
-                }
-                None => {
-                    let _ = writeln!(out, "TOOL {name} (call {id}): {}", msg.content);
-                }
-            }
+            let _ = writeln!(out, "TOOL {name} (call {id}): {}", msg.content);
         }
     }
 }
@@ -453,7 +468,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let Prepared::Prompt(messages) = prepared else {
+        let Prepared::Prompt { messages, .. } = prepared else {
             panic!("expected a prompt");
         };
         assert_eq!(messages.len(), 3);
@@ -499,7 +514,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let Prepared::Prompt(messages) = prepared else {
+        let Prepared::Prompt { messages, .. } = prepared else {
             panic!("expected a prompt");
         };
         assert_eq!(messages.len(), 2);
@@ -597,7 +612,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let Prepared::Prompt(messages) = prepared else {
+        let Prepared::Prompt { messages, .. } = prepared else {
             panic!("expected a prompt");
         };
         assert_eq!(messages.len(), 2);

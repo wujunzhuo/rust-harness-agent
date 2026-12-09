@@ -109,12 +109,12 @@ FIFO、退出时 drain）。以后换后端只需实现该 trait，不需要改 
 三个表：`apps`（app 配置）、`sessions`（checkpoint + `last_seen_ms`）、`messages`。
 `messages` 每行是一条消息，列有 `app_id`、`session_id`、`turn_id`、`seq`、
 `role`（`system` / `developer` / `user` / `assistant` / `tool`）、`content`、
-`tool_calls`（JSON 数组）、`tool_call_id`、`tool_name`、`created_at`、
-`request_model`、`response_model`。
+`tool_calls`（JSON 数组）、`tool_call_id`、`tool_name`、`created_at`、`model`。
 其中 `turn_id` 是 session 内从 1 递增的轮次号，同一轮的用户消息、工具调用、
 工具结果和最终回复共用它；`seq` 才是消息顺序号；`created_at` 是 ISO-8601 UTC
-文本（如 `2026-12-10T03:04:05.123Z`）。`request_model` 是请求里发送的模型名，
-`response_model` 是 provider 在 SSE 响应中报告的模型名（未报告时为 NULL）。
+文本（如 `2026-12-10T03:04:05.123Z`）。`model` 是这条消息对应的模型名：
+user / tool 等请求侧消息记请求的模型名，assistant 消息记 provider 在 SSE 响应中
+报告的模型名；未报告或未写入时为 NULL，不做回退。
 压缩/裁剪只影响发给模型的 prompt，库里的原始消息不变。
 
 旧版 `messages` 表（只有 `json` 列）不会自动迁移：升级前需手工删除它，

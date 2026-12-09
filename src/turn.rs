@@ -34,7 +34,6 @@ use crate::error::AgentError;
 use crate::llm::LlmDelta;
 use crate::prompt::{Prepared, build_prompt};
 use crate::session::SessionRegistry;
-use crate::store::MessageModels;
 use crate::tokens::TokenCounter;
 use crate::tools::{AppContext, ToolResult};
 
@@ -105,15 +104,12 @@ pub async fn run_turn(
     let app_id = bound.app_id.as_str();
     let request_model = bound.state.llm.model().to_string();
     sessions
-        .append_with_models(
+        .append_with_model(
             app_id,
             session_id,
             turn_id,
             ChatMessage::user(user_text),
-            MessageModels {
-                request_model: request_model.clone(),
-                response_model: None,
-            },
+            Some(request_model.clone()),
         )
         .await?;
     // Per-turn tool context: the app's tool registry and execution backend.
@@ -249,20 +245,15 @@ pub async fn run_turn(
             StreamEnd::Eof => {}
         }
 
-        let models = MessageModels {
-            request_model: request_model.clone(),
-            response_model,
-        };
-
         // Final answer: no tool calls requested.
         if tool_calls.is_empty() {
             sessions
-                .append_with_models(
+                .append_with_model(
                     app_id,
                     &session_id.0,
                     turn_id,
                     ChatMessage::assistant(content),
-                    models,
+                    response_model,
                 )
                 .await?;
             return Ok(TurnOutcome::EndTurn);
@@ -283,12 +274,12 @@ pub async fn run_turn(
             })
             .collect();
         sessions
-            .append_with_models(
+            .append_with_model(
                 app_id,
                 &session_id.0,
                 turn_id,
                 ChatMessage::assistant_with_tool_calls(content, calls.clone()),
-                models.clone(),
+                response_model,
             )
             .await?;
 
@@ -314,7 +305,13 @@ pub async fn run_turn(
                 }
             };
             sessions
-                .append_with_models(app_id, &session_id.0, turn_id, message, models.clone())
+                .append_with_model(
+                    app_id,
+                    &session_id.0,
+                    turn_id,
+                    message,
+                    Some(request_model.clone()),
+                )
                 .await?;
         }
     }

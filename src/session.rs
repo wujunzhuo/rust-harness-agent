@@ -25,7 +25,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::context::{ChatMessage, INTERRUPTED_TURN_NOTICE, Role, SummaryCheckpoint};
-use crate::store::{MessageModels, SqliteStore, Store, StoredMessage};
+use crate::store::{SqliteStore, Store, StoredMessage};
 
 /// Errors returned by [`SessionRegistry`].
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -137,7 +137,7 @@ impl SessionRegistry {
         Ok(id)
     }
 
-    /// Append a message without LLM model metadata (tests / direct wiring).
+    /// Append a message without a model name (tests / direct wiring).
     pub async fn append(
         &self,
         app_id: &str,
@@ -145,20 +145,20 @@ impl SessionRegistry {
         turn_id: u64,
         msg: ChatMessage,
     ) -> Result<(), SessionError> {
-        self.append_with_models(app_id, session_id, turn_id, msg, MessageModels::default())
+        self.append_with_model(app_id, session_id, turn_id, msg, None)
             .await
     }
 
-    /// Append a message with the model names from the LLM call that produced
-    /// it. All messages of a turn share its `turn_id`; the store assigns `seq`
-    /// and the caller supplies the UTC creation time.
-    pub async fn append_with_models(
+    /// Append a message with the model name for its side of the conversation:
+    /// the requested model for user/tool messages, the provider-reported model
+    /// for assistant messages. All messages of a turn share its `turn_id`.
+    pub async fn append_with_model(
         &self,
         app_id: &str,
         session_id: &str,
         turn_id: u64,
         msg: ChatMessage,
-        models: MessageModels,
+        model: Option<String>,
     ) -> Result<(), SessionError> {
         let exists = self
             .store
@@ -177,8 +177,7 @@ impl SessionRegistry {
             tool_call_id: msg.tool_call_id,
             tool_name: msg.tool_name,
             created_at: crate::store::utc_now(),
-            request_model: models.request_model,
-            response_model: models.response_model,
+            model,
         };
         self.store
             .append(app_id, session_id, &stored, now_millis())

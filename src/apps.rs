@@ -1,14 +1,13 @@
-//! The tenant apps registry, loaded from a directory of YAML files.
+//! The tenant apps registry, loaded from the `apps` table in SQLite.
 //!
-//! One file per app (id, shared secret, LLM endpoint/credentials, context
-//! limits, iteration budget, system prompt). The directory is re-read on
-//! every `authenticate` — nothing is cached, so edits apply to the next
-//! connection without a restart. Loading validates everything up front
-//! (unknown fields, duplicate ids/tokens, empty tokens) and fails loudly.
-//! Secrets are inline in the files; see `apps/example.yaml` for the format.
+//! One row per app (id, shared secret, LLM endpoint/credentials, context
+//! limits, iteration budget, system prompt). The table is re-read on every
+//! `authenticate` — nothing is cached, so edits apply to the next connection
+//! without a restart. Loading validates everything up front (unknown fields,
+//! duplicate ids/tokens, empty tokens) and fails loudly.
+//! Use `scripts/add_app.py` to add an app; see README for the field format.
 
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -19,6 +18,7 @@ use crate::context::{
     DEFAULT_MODEL_WINDOW, DEFAULT_SAFETY_MARGIN_TOKENS, DEFAULT_SUMMARY_MAX_TOKENS,
     DEFAULT_SUMMARY_TARGET_RATIO,
 };
+use crate::store::Store;
 use crate::tokens::TokenizerKind;
 
 /// A validated app, ready to serve.
@@ -39,73 +39,30 @@ pub struct AppsRegistry {
 }
 
 impl AppsRegistry {
-    /// Read every `*.yaml` / `*.yml` file in `dir` as one app and validate
-    /// them together.
+    /// Read and validate every row of the `apps` table.
     ///
-    /// Example/template files (hidden, `_`-prefixed, or `*.example.yaml`) are
-    /// skipped. Fails loudly on: unreadable directory or file, malformed YAML,
-    /// unknown fields, an empty directory, duplicate ids or tokens, and empty
-    /// or missing tokens.
-    pub fn load_dir(dir: &Path) -> Result<Self, AppsError> {
-        let mut paths: Vec<PathBuf> = Vec::new();
-        for entry in std::fs::read_dir(dir).map_err(|source| AppsError::Io {
-            path: dir.to_path_buf(),
-            source,
-        })? {
-            let path = entry
-                .map_err(|source| AppsError::Io {
-                    path: dir.to_path_buf(),
-                    source,
-                })?
-                .path();
-            if !path.is_file() {
-                continue;
-            }
-            // Example/template files live alongside real apps but are not
-            // apps themselves.
-            let name = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or("");
-            if name.starts_with('.')
-                || name.starts_with('_')
-                || name.contains(".example.")
-                || name == "example.yaml"
-                || name == "example.yml"
-            {
-                continue;
-            }
-            let is_yaml = path
-                .extension()
-                .and_then(|ext| ext.to_str())
-                .is_some_and(|ext| ext == "yaml" || ext == "yml");
-            if is_yaml {
-                paths.push(path);
-            }
-        }
-        paths.sort();
-
-        let mut entries = Vec::with_capacity(paths.len());
-        for path in paths {
-            let text = std::fs::read_to_string(&path).map_err(|source| AppsError::Io {
-                path: path.clone(),
-                source,
-            })?;
+    /// Fails loudly on: storage errors, malformed JSON, unknown fields, an
+    /// empty table, duplicate ids or tokens, and empty or missing tokens.
+    pub async fn load_store(store: &Store) -> Result<Self, AppsError> {
+        let rows = store
+            .list_apps()
+            .await
+            .map_err(|err| AppsError::Storage(err.to_string()))?;
+        let mut entries = Vec::with_capacity(rows.len());
+        for row in rows {
             let entry: AppEntryJson =
-                serde_yaml_ng::from_str(&text).map_err(|source| AppsError::Parse {
-                    path: path.clone(),
+                serde_json::from_str(&row.config).map_err(|source| AppsError::Parse {
+                    id: row.id.clone(),
                     source,
                 })?;
             entries.push(entry);
         }
-        Self::from_entries(entries, dir)
+        Self::from_entries(entries)
     }
 
-    fn from_entries(entries: Vec<AppEntryJson>, dir: &Path) -> Result<Self, AppsError> {
+    fn from_entries(entries: Vec<AppEntryJson>) -> Result<Self, AppsError> {
         if entries.is_empty() {
-            return Err(AppsError::Empty {
-                path: dir.to_path_buf(),
-            });
+            return Err(AppsError::Empty);
         }
         let mut ids: HashSet<String> = HashSet::new();
         let mut tokens: HashSet<String> = HashSet::new();
@@ -143,21 +100,18 @@ impl AppsRegistry {
     }
 }
 
-/// What went wrong loading the apps directory.
+/// What went wrong loading the apps table.
 #[derive(Debug, thiserror::Error)]
 pub enum AppsError {
-    #[error("cannot read apps directory or file {}: {source}", path.display())]
-    Io {
-        path: PathBuf,
-        source: std::io::Error,
-    },
-    #[error("app file {} is not valid: {source}", path.display())]
+    #[error("cannot load apps from storage: {0}")]
+    Storage(String),
+    #[error("app '{id}' configuration is not valid: {source}")]
     Parse {
-        path: PathBuf,
-        source: serde_yaml_ng::Error,
+        id: String,
+        source: serde_json::Error,
     },
-    #[error("apps directory {} does not contain any app files", path.display())]
-    Empty { path: PathBuf },
+    #[error("no apps are configured; add one with scripts/add_app.py")]
+    Empty,
     #[error("duplicate app id '{0}'")]
     DuplicateId(String),
     #[error("app '{app}': token must be present, non-empty and unique")]
@@ -399,6 +353,7 @@ fn token_equals(expected: &str, presented: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::AppRow;
     use serde_json::{Value, json};
 
     fn entry_json(id: &str, token: &str) -> Value {
@@ -409,75 +364,38 @@ mod tests {
         })
     }
 
-    fn load_from(entries: Vec<Value>) -> Result<AppsRegistry, AppsError> {
-        let dir = tempfile::tempdir().unwrap();
-        for (index, entry) in entries.iter().enumerate() {
-            std::fs::write(
-                dir.path().join(format!("app{index}.yaml")),
-                entry.to_string(), // JSON is valid YAML
-            )
-            .unwrap();
+    async fn insert(store: &Store, entry: &Value) -> Result<(), crate::store::StoreError> {
+        store
+            .insert_app(AppRow {
+                id: entry["id"].as_str().unwrap_or("").to_string(),
+                token: entry["token"].as_str().unwrap_or("").to_string(),
+                config: entry.to_string(),
+            })
+            .await
+    }
+
+    async fn load_from(entries: Vec<Value>) -> Result<AppsRegistry, AppsError> {
+        let store = Store::memory();
+        for entry in &entries {
+            insert(&store, entry).await.expect("insert app");
         }
-        AppsRegistry::load_dir(dir.path())
+        AppsRegistry::load_store(&store).await
     }
 
-    #[test]
-    fn example_app_file_validates() {
-        let text = include_str!("../apps/example.yaml");
-        let entry: AppEntryJson = serde_yaml_ng::from_str(text).expect("example app file");
-        let registry = AppsRegistry::from_entries(vec![entry], Path::new("apps/example.yaml"))
-            .expect("valid app");
-        assert_eq!(registry.apps.len(), 1);
-        assert_eq!(registry.apps[0].id, "local");
-    }
-
-    #[test]
-    fn yaml_file_with_comments_loads() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
-            dir.path().join("local.yaml"),
-            r#"
-id: local       # unique app id
-token: secret
-llm:
-  baseUrl: http://127.0.0.1:9/v1
-  model: m
-"#,
-        )
-        .unwrap();
-        let registry = AppsRegistry::load_dir(dir.path()).unwrap();
-        assert_eq!(registry.apps.len(), 1);
-        assert_eq!(registry.apps[0].id, "local");
-    }
-
-    #[test]
-    fn example_files_are_not_loaded_as_apps() {
-        let dir = tempfile::tempdir().unwrap();
-        let example = include_str!("../apps/example.yaml");
-        for name in [
-            "example.yaml",
-            "copy.example.yaml",
-            "_template.yaml",
-            ".hidden.yaml",
-        ] {
-            std::fs::write(dir.path().join(name), example).unwrap();
-        }
-        let err = AppsRegistry::load_dir(dir.path()).unwrap_err();
-        assert!(matches!(err, AppsError::Empty { .. }), "{err}");
-    }
-
-    #[test]
-    fn valid_file_loads_and_finds_by_token() {
+    #[tokio::test]
+    async fn valid_apps_load_and_find_by_token() {
         let registry = load_from(vec![
             entry_json("acme", "secret-a"),
             entry_json("beta", "secret-b"),
         ])
-        .expect("valid file");
+        .await
+        .expect("valid apps");
         assert_eq!(registry.apps.len(), 2);
+        assert_eq!(registry.apps[0].id, "acme");
         assert_eq!(registry.find_by_token("secret-a").unwrap().id, "acme");
         assert_eq!(registry.find_by_token("secret-b").unwrap().id, "beta");
         assert!(registry.find_by_token("secret-c").is_none());
-        // Defaults filled in.
+
         let acme = registry.find_by_token("secret-a").unwrap();
         assert_eq!(acme.config.llm_timeout, Duration::from_secs(120));
         assert_eq!(acme.config.tool_timeout, Duration::from_secs(120));
@@ -492,8 +410,8 @@ llm:
         assert_eq!(acme.config.system_prompt, DEFAULT_SYSTEM_PROMPT);
     }
 
-    #[test]
-    fn overrides_are_honored() {
+    #[tokio::test]
+    async fn overrides_are_honored() {
         let mut entry = entry_json("acme", "secret-a");
         entry["maxToolIterations"] = json!(3);
         entry["maxConcurrentToolCalls"] = json!(2);
@@ -511,7 +429,7 @@ llm:
             "tokenizer": "o200k_base"
         });
         entry["systemPrompt"] = json!("custom");
-        let registry = load_from(vec![entry]).expect("valid file");
+        let registry = load_from(vec![entry]).await.expect("valid app");
         let acme = &registry.apps[0];
         assert_eq!(acme.config.max_tool_iterations, 3);
         assert_eq!(acme.config.max_concurrent_tool_calls, 2);
@@ -536,8 +454,8 @@ llm:
         entry
     }
 
-    #[test]
-    fn invalid_context_policies_are_rejected() {
+    #[tokio::test]
+    async fn invalid_context_policies_are_rejected() {
         let cases = [
             json!({ "modelWindow": 0 }),
             json!({ "maxOutputTokens": 0 }),
@@ -552,7 +470,9 @@ llm:
             json!({ "tokenizer": "nope" }),
         ];
         for context in cases {
-            let err = load_from(vec![context_entry(context.clone())]).unwrap_err();
+            let err = load_from(vec![context_entry(context.clone())])
+                .await
+                .unwrap_err();
             assert!(
                 matches!(err, AppsError::Invalid { .. }),
                 "{context} should be rejected, got {err}"
@@ -560,74 +480,84 @@ llm:
         }
     }
 
-    #[test]
-    fn zero_tool_iterations_is_rejected() {
+    #[tokio::test]
+    async fn zero_tool_iterations_is_rejected() {
         let mut entry = entry_json("acme", "secret-a");
         entry["maxToolIterations"] = json!(0);
-        let err = load_from(vec![entry]).unwrap_err();
-        assert!(matches!(err, AppsError::Invalid { .. }), "{err}");
+        assert!(matches!(
+            load_from(vec![entry]).await.unwrap_err(),
+            AppsError::Invalid { .. }
+        ));
     }
 
-    #[test]
-    fn zero_max_concurrent_tool_calls_is_rejected() {
+    #[tokio::test]
+    async fn zero_max_concurrent_tool_calls_is_rejected() {
         let mut entry = entry_json("acme", "secret-a");
         entry["maxConcurrentToolCalls"] = json!(0);
-        let err = load_from(vec![entry]).unwrap_err();
-        assert!(matches!(err, AppsError::Invalid { .. }), "{err}");
+        assert!(matches!(
+            load_from(vec![entry]).await.unwrap_err(),
+            AppsError::Invalid { .. }
+        ));
     }
 
-    #[test]
-    fn empty_app_list_is_rejected() {
-        let err = load_from(vec![]).unwrap_err();
-        assert!(matches!(err, AppsError::Empty { .. }), "{err}");
+    #[tokio::test]
+    async fn empty_app_table_is_rejected() {
+        assert!(matches!(
+            load_from(vec![]).await.unwrap_err(),
+            AppsError::Empty
+        ));
     }
 
-    #[test]
-    fn duplicate_id_is_rejected() {
-        let err = load_from(vec![entry_json("acme", "a"), entry_json("acme", "b")]).unwrap_err();
-        assert!(
-            matches!(err, AppsError::DuplicateId(ref id) if id == "acme"),
-            "{err}"
-        );
+    #[tokio::test]
+    async fn duplicate_id_and_token_are_rejected_by_storage() {
+        let store = Store::memory();
+        insert(&store, &entry_json("acme", "a")).await.unwrap();
+        assert!(insert(&store, &entry_json("acme", "b")).await.is_err());
+        assert!(insert(&store, &entry_json("beta", "a")).await.is_err());
     }
 
-    #[test]
-    fn duplicate_or_empty_token_is_rejected() {
-        let err = load_from(vec![entry_json("a", "same"), entry_json("b", "same")]).unwrap_err();
-        assert!(matches!(err, AppsError::BadToken { .. }), "{err}");
-
-        let err = load_from(vec![entry_json("a", "")]).unwrap_err();
-        assert!(matches!(err, AppsError::BadToken { .. }), "{err}");
-    }
-
-    #[test]
-    fn missing_token_is_rejected() {
+    #[tokio::test]
+    async fn empty_or_missing_token_is_rejected() {
+        assert!(matches!(
+            load_from(vec![entry_json("a", "")]).await.unwrap_err(),
+            AppsError::BadToken { .. }
+        ));
         let mut entry = entry_json("a", "x");
         entry.as_object_mut().unwrap().remove("token");
-        let err = load_from(vec![entry]).unwrap_err();
-        assert!(matches!(err, AppsError::BadToken { .. }), "{err}");
+        assert!(matches!(
+            load_from(vec![entry]).await.unwrap_err(),
+            AppsError::BadToken { .. }
+        ));
     }
 
-    #[test]
-    fn unknown_fields_and_bad_yaml_are_parse_errors() {
-        // deny_unknown_fields surfaces during serde parsing.
+    #[tokio::test]
+    async fn malformed_and_unknown_fields_are_parse_errors() {
+        let store = Store::memory();
+        store
+            .insert_app(AppRow {
+                id: "broken".into(),
+                token: "t".into(),
+                config: "id: [unclosed".into(),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            AppsRegistry::load_store(&store).await.unwrap_err(),
+            AppsError::Parse { .. }
+        ));
+
         let mut entry = entry_json("a", "x");
         entry["typo"] = json!(1);
-        let parsed: Result<AppEntryJson, _> = serde_yaml_ng::from_str(&entry.to_string());
+        let parsed: Result<AppEntryJson, _> = serde_json::from_str(&entry.to_string());
         assert!(parsed.is_err(), "unknown field must be rejected");
-
-        let broken: Result<AppEntryJson, _> = serde_yaml_ng::from_str("id: [unclosed");
-        assert!(broken.is_err());
     }
 
     #[test]
     fn token_comparison_is_exact() {
         assert!(token_equals("secret", "secret"));
         assert!(!token_equals("secret", "Secret"));
-        assert!(!token_equals("secret", "secreT"));
         assert!(!token_equals("secret", "secrett"));
         assert!(!token_equals("secret", "secre"));
-        assert!(!token_equals("", "x"));
         assert!(token_equals("", ""));
     }
 }

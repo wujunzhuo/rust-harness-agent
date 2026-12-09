@@ -2,10 +2,11 @@
 //!
 //! Architecture: a single axum router exposing the multi-tenant ACP v1 agent
 //! at `/acp` (WebSocket + HTTP/SSE) plus `/health`. Every connection
-//! authenticates against one tenant app; server-level settings come from a
-//! JSON config file (see [`harness_agent::config`]) and per-app settings from
-//! the config file (see [`harness_agent::apps`]). A background task garbage
-//! collects idle sessions past the configured TTL.
+//! authenticates against one tenant app; server-level settings come from
+//! `config.yaml` (see [`harness_agent::config`]) while apps, sessions and
+//! checkpoints live in SQLite (see [`harness_agent::apps`] and
+//! [`harness_agent::store`]). A background task garbage-collects idle sessions
+//! past the configured TTL.
 
 use std::error::Error;
 use std::path::Path;
@@ -32,17 +33,6 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .init();
 
     let config = ServerConfig::load(Path::new(DEFAULT_CONFIG_PATH))?;
-    // Fail fast: an unreadable or invalid config means no client could ever
-    // authenticate, so refuse to start instead of failing per connection.
-    let registry = AppsRegistry::load_dir(&config.apps_dir)?;
-    let app_ids: Vec<&str> = registry.apps.iter().map(|app| app.id.as_str()).collect();
-    tracing::info!(
-        bind_addr = %config.bind_addr,
-        apps_dir = %config.apps_dir.display(),
-        apps = ?app_ids,
-        session_ttl_secs = config.session_ttl.as_secs(),
-        "harness-agent starting"
-    );
 
     if let Some(parent) = config
         .db_path
@@ -51,7 +41,18 @@ async fn main() -> Result<(), Box<dyn Error>> {
     {
         std::fs::create_dir_all(parent)?;
     }
-    let server = ServerCtx::open(config.apps_dir.clone(), config.session_ttl, &config.db_path)?;
+    let server = ServerCtx::open(config.session_ttl, &config.db_path)?;
+
+    // Fail fast: with no valid apps no client could ever authenticate.
+    let registry = AppsRegistry::load_store(&server.store).await?;
+    let app_ids: Vec<&str> = registry.apps.iter().map(|app| app.id.as_str()).collect();
+    tracing::info!(
+        bind_addr = %config.bind_addr,
+        db_path = %config.db_path.display(),
+        apps = ?app_ids,
+        session_ttl_secs = config.session_ttl.as_secs(),
+        "harness-agent starting"
+    );
 
     // Session GC: drop sessions idle past the TTL and without a turn slot.
     // Sessions survive disconnects so a reconnect within the TTL can reuse

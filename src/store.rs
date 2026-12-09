@@ -43,6 +43,15 @@ impl From<oneshot::error::RecvError> for StoreError {
     }
 }
 
+/// One persisted app configuration row. `config` is JSON in the app's wire
+/// format (camelCase fields); it is validated again on every load.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppRow {
+    pub id: String,
+    pub token: String,
+    pub config: String,
+}
+
 /// Consistent view of a session's history and checkpoint.
 #[derive(Debug, Clone)]
 pub struct Snapshot {
@@ -53,6 +62,13 @@ pub struct Snapshot {
 }
 
 enum Command {
+    ListApps {
+        reply: oneshot::Sender<Result<Vec<AppRow>>>,
+    },
+    InsertApp {
+        row: AppRow,
+        reply: oneshot::Sender<Result<()>>,
+    },
     Create {
         app: String,
         session: String,
@@ -137,6 +153,16 @@ impl Store {
         let (reply, rx) = oneshot::channel();
         self.send(make(reply)).await?;
         rx.await?
+    }
+
+    /// All configured apps, sorted by id.
+    pub async fn list_apps(&self) -> Result<Vec<AppRow>> {
+        self.read(|reply| Command::ListApps { reply }).await
+    }
+
+    /// Insert one app; fails if the id or token already exists.
+    pub async fn insert_app(&self, row: AppRow) -> Result<()> {
+        self.read(|reply| Command::InsertApp { row, reply }).await
     }
 
     pub async fn create(&self, app: &str, session: &str, now_ms: i64) -> Result<()> {
@@ -240,7 +266,12 @@ fn now_ms() -> i64 {
 
 fn init_schema(conn: &Connection) -> Result<()> {
     conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS sessions (
+        "CREATE TABLE IF NOT EXISTS apps (
+             id TEXT PRIMARY KEY,
+             token TEXT NOT NULL UNIQUE,
+             config TEXT NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS sessions (
              app_id TEXT NOT NULL,
              session_id TEXT NOT NULL,
              checkpoint TEXT,
@@ -262,6 +293,32 @@ fn init_schema(conn: &Connection) -> Result<()> {
 fn run(mut conn: Connection, mut rx: mpsc::Receiver<Command>) -> Result<()> {
     while let Some(command) = rx.blocking_recv() {
         match command {
+            Command::ListApps { reply } => {
+                let result = (|| -> Result<Vec<AppRow>> {
+                    let mut stmt =
+                        conn.prepare("SELECT id, token, config FROM apps ORDER BY id")?;
+                    let rows = stmt.query_map([], |row| {
+                        Ok(AppRow {
+                            id: row.get(0)?,
+                            token: row.get(1)?,
+                            config: row.get(2)?,
+                        })
+                    })?;
+                    rows.collect::<std::result::Result<Vec<_>, _>>()
+                        .map_err(Into::into)
+                })();
+                let _ = reply.send(result);
+            }
+            Command::InsertApp { row, reply } => {
+                let result = conn
+                    .execute(
+                        "INSERT INTO apps(id, token, config) VALUES (?1, ?2, ?3)",
+                        params![row.id, row.token, row.config],
+                    )
+                    .map(|_| ())
+                    .map_err(StoreError::from);
+                let _ = reply.send(result);
+            }
             Command::Create {
                 app,
                 session,
@@ -467,6 +524,26 @@ mod tests {
         assert_eq!(snapshot.messages[0]["content"], "hi");
         assert_eq!(snapshot.checkpoint.unwrap()["summary"], "s");
         assert!(store.snapshot("app", "other").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn apps_round_trip_and_survive_a_new_handle() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("apps.db");
+        let row = AppRow {
+            id: "local".into(),
+            token: "secret".into(),
+            config:
+                r#"{"id":"local","token":"secret","llm":{"baseUrl":"http://x/v1","model":"m"}}"#
+                    .into(),
+        };
+        {
+            let store = Store::open(&path).unwrap();
+            store.insert_app(row.clone()).await.unwrap();
+            store.close().await.unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.list_apps().await.unwrap(), vec![row]);
     }
 
     #[tokio::test]

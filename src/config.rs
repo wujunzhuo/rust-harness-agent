@@ -1,9 +1,9 @@
 //! Configuration: process-level settings and per-app runtime settings.
 //!
-//! Architecture: [`ServerConfig`] (bind address, apps directory, session TTL)
-//! is read once at startup from `config.yaml`. Each tenant app's runtime
-//! settings ([`AppConfig`]) live in one YAML file per app under that directory
-//! (see [`crate::apps`]) and are re-read on every `authenticate`.
+//! Architecture: [`ServerConfig`] (bind address, SQLite path, session TTL) is
+//! read once at startup from `config.yaml`. Each tenant app's runtime settings
+//! ([`AppConfig`]) live in the `apps` table of that SQLite file (see
+//! [`crate::apps`]) and are re-read on every `authenticate`.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -13,13 +13,10 @@ use serde::Deserialize;
 use crate::context::ContextConfig;
 
 /// Built-in system prompt for apps that do not set one.
-pub const DEFAULT_SYSTEM_PROMPT: &str = "You are a coding agent running on a server. You have a single `bash` tool: run shell commands in a temporary working directory to read, write and edit files, run programs, and accomplish tasks; verify your work as you go. Be concise.";
+pub const DEFAULT_SYSTEM_PROMPT: &str = "You are a general-purpose agent running on a server. Your only tool is `bash`, which runs a single shell command in a fresh temporary directory. There is no persistent workspace and no file-editing tool: use shell commands to inspect data, run programs and produce results, and verify your work as you go. Be concise.";
 
 /// Default path of the server config file (relative to the cwd).
 pub const DEFAULT_CONFIG_PATH: &str = "config.yaml";
-
-/// Default directory holding one YAML file per app.
-pub const DEFAULT_APPS_DIR: &str = "apps";
 
 /// Default upper bound on LLM round-trips inside one user turn.
 pub const DEFAULT_MAX_TOOL_ITERATIONS: usize = 32;
@@ -31,8 +28,6 @@ pub const DEFAULT_MAX_CONCURRENT_TOOL_CALLS: usize = 4;
 pub struct ServerConfig {
     /// Address the HTTP/WebSocket server binds to.
     pub bind_addr: String,
-    /// Directory holding one YAML file per app. Re-read on every `authenticate`.
-    pub apps_dir: PathBuf,
     /// How long a session survives after its last activity before the GC
     /// drops it (and its SQLite rows).
     pub session_ttl: Duration,
@@ -62,7 +57,6 @@ impl ServerConfig {
         };
         Ok(Self {
             bind_addr: file.bind_addr,
-            apps_dir: file.apps_dir,
             session_ttl: Duration::from_secs(file.session_ttl_secs),
             db_path: file.db_path,
         })
@@ -75,8 +69,6 @@ impl ServerConfig {
 struct ServerConfigFile {
     #[serde(default = "default_bind_addr")]
     bind_addr: String,
-    #[serde(default = "default_apps_dir")]
-    apps_dir: PathBuf,
     #[serde(default = "default_session_ttl_secs")]
     session_ttl_secs: u64,
     #[serde(default = "default_db_path")]
@@ -87,7 +79,6 @@ impl Default for ServerConfigFile {
     fn default() -> Self {
         Self {
             bind_addr: default_bind_addr(),
-            apps_dir: default_apps_dir(),
             session_ttl_secs: default_session_ttl_secs(),
             db_path: default_db_path(),
         }
@@ -96,10 +87,6 @@ impl Default for ServerConfigFile {
 
 fn default_bind_addr() -> String {
     "127.0.0.1:8080".to_string()
-}
-
-fn default_apps_dir() -> PathBuf {
-    PathBuf::from(DEFAULT_APPS_DIR)
 }
 
 fn default_session_ttl_secs() -> u64 {
@@ -172,7 +159,6 @@ mod tests {
         let file = ServerConfigFile::default();
         assert_eq!(file.bind_addr, "127.0.0.1:8080");
         assert_eq!(file.session_ttl_secs, 604_800);
-        assert_eq!(file.apps_dir, PathBuf::from("apps"));
     }
 
     #[test]
@@ -181,7 +167,6 @@ mod tests {
             .expect("missing config file should yield defaults");
         assert_eq!(cfg.bind_addr, "127.0.0.1:8080");
         assert!(cfg.session_ttl.as_secs() > 0);
-        assert_eq!(cfg.apps_dir, PathBuf::from("apps"));
     }
 
     #[test]
@@ -193,7 +178,6 @@ mod tests {
             r#"
 # server
 bindAddr: 0.0.0.0:9000
-appsDir: tenants
 sessionTtlSecs: 60
 "#,
         )
@@ -201,7 +185,6 @@ sessionTtlSecs: 60
         let cfg = ServerConfig::load(&path).unwrap();
         assert_eq!(cfg.bind_addr, "0.0.0.0:9000");
         assert_eq!(cfg.session_ttl, Duration::from_secs(60));
-        assert_eq!(cfg.apps_dir, PathBuf::from("tenants"));
     }
 
     #[test]
@@ -210,7 +193,6 @@ sessionTtlSecs: 60
         let file: ServerConfigFile = serde_yaml_ng::from_str(text).expect("example config");
         assert_eq!(file.bind_addr, "127.0.0.1:8080");
         assert_eq!(file.session_ttl_secs, 604_800);
-        assert_eq!(file.apps_dir, PathBuf::from("apps"));
     }
 
     #[test]

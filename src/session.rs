@@ -107,6 +107,11 @@ impl SessionRegistry {
         })
     }
 
+    /// Handle to the shared store (also used for the apps table).
+    pub fn store(&self) -> Arc<Store> {
+        self.store.clone()
+    }
+
     /// Drain queued writes and stop the storage thread.
     pub async fn close(&self) -> Result<(), SessionError> {
         self.store

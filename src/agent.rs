@@ -15,7 +15,7 @@
 //! README for the method surface and wire format.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -37,6 +37,7 @@ use crate::error::AgentError;
 use crate::execution::{ExecutionBackend, SubprocessBackend};
 use crate::llm::LlmClient;
 use crate::session::{SessionError, SessionRegistry};
+use crate::store::Store;
 use crate::tools::ToolRegistry;
 use crate::turn;
 
@@ -50,9 +51,9 @@ type AppSemaphoreRegistry = Arc<Mutex<HashMap<String, (usize, Arc<tokio::sync::S
 /// Process-level state shared by every connection's agent component.
 #[derive(Clone)]
 pub struct ServerCtx {
-    /// Directory of per-app YAML files. Re-read on every `authenticate`, so
-    /// operator edits apply to the next connection without a restart.
-    pub apps_dir: PathBuf,
+    /// SQLite store holding apps and sessions. The apps table is re-read on
+    /// every `authenticate`, so edits apply to the next connection.
+    pub store: Arc<Store>,
     /// Process-level session registry (app-scoped keys, TTL expiry).
     pub sessions: SessionRegistry,
     /// How long an idle session survives before the GC drops it.
@@ -64,30 +65,25 @@ pub struct ServerCtx {
 }
 
 impl ServerCtx {
-    pub fn new(apps_dir: PathBuf, session_ttl: Duration) -> Self {
+    pub fn new(session_ttl: Duration) -> Self {
+        Self::with_store(Store::memory(), session_ttl)
+    }
+
+    /// Use a shared store (tests and direct wiring).
+    pub fn with_store(store: Arc<Store>, session_ttl: Duration) -> Self {
         Self {
-            apps_dir,
-            sessions: SessionRegistry::new(),
+            sessions: SessionRegistry::with_store(store.clone()),
             session_ttl,
+            store,
             execution: Arc::new(SubprocessBackend),
             tool_semaphores: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
-    /// Production wiring: one SQLite file shared by the registry and tools.
-    pub fn open(
-        apps_dir: PathBuf,
-        session_ttl: Duration,
-        db_path: &Path,
-    ) -> Result<Self, SessionError> {
+    /// Production wiring: one SQLite file shared by apps and sessions.
+    pub fn open(session_ttl: Duration, db_path: &Path) -> Result<Self, SessionError> {
         let sessions = SessionRegistry::open(db_path)?;
-        Ok(Self {
-            apps_dir,
-            sessions,
-            session_ttl,
-            execution: Arc::new(SubprocessBackend),
-            tool_semaphores: Arc::new(Mutex::new(HashMap::new())),
-        })
+        Ok(Self::with_store(sessions.store(), session_ttl))
     }
 
     pub fn with_execution(mut self, execution: Arc<dyn ExecutionBackend>) -> Self {
@@ -305,10 +301,9 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
                     return Ok(());
                 }
 
-                // Re-read the config now: hot reload — app edits apply to the
-                // next connection without a restart. (Small file, blocking
-                // read is fine; validated at startup so breakage is loud.)
-                let registry = match AppsRegistry::load_dir(&auth_server.apps_dir) {
+                // Re-read the apps table now: hot reload — edits apply to the
+                // next connection without a restart.
+                let registry = match AppsRegistry::load_store(&auth_server.store).await {
                     Ok(registry) => registry,
                     Err(err) => {
                         tracing::error!(err = %err, "config load failed during authenticate");

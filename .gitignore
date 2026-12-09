@@ -14,7 +14,5 @@
 
 # Runtime configuration (inline tokens / API keys — never commit real values)
 /config.yaml
-/apps/*
-!/apps/example.yaml
-# Persisted sessions (may contain tool output / conversation data)
+# Persisted apps, sessions and checkpoints (may contain secrets / conversations)
 /data/

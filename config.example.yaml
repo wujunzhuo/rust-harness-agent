@@ -5,11 +5,9 @@
 # HTTP/WebSocket listen address.
 bindAddr: 127.0.0.1:8080
 
-# Directory containing one YAML file per app (see apps/example.yaml).
-appsDir: apps
-
-# SQLite file holding session history, checkpoints and tool results.
-# Parent directories are created automatically.
+# SQLite file holding apps, session history and checkpoints.
+# Parent directories are created automatically. Add apps with
+# `python3 scripts/add_app.py data/sessions.db <id> <token> <baseUrl> <model>`.
 dbPath: data/sessions.db
 
 # Idle session TTL in seconds. GC sweeps expired sessions every 60s and

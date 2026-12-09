@@ -34,6 +34,7 @@ use agent_client_protocol_http::{AcpHttpServer, HttpClient};
 use serial_test::serial;
 
 use harness_agent::agent::{ServerCtx, build_agent};
+use harness_agent::store::{AppRow, Store};
 
 // ---------------------------------------------------------------------------
 // Mock OpenAI-compatible LLM server
@@ -261,22 +262,25 @@ fn app_spec(id: &str, token: &str, base_url: &str) -> Value {
     })
 }
 
-/// Write one YAML file per app into a temp directory and return its path.
-/// JSON is valid YAML, so the test fixtures can stay compact.
-fn write_apps_dir(apps: Vec<Value>) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("harness-agent-apps-{}", uuid_like_id()));
-    std::fs::create_dir_all(&dir).expect("create apps dir");
-    for (index, app) in apps.iter().enumerate() {
-        std::fs::write(dir.join(format!("app{index}.yaml")), app.to_string())
-            .expect("write app file");
+/// Insert app rows into a store. JSON is the wire format kept in SQLite.
+async fn seed_apps(store: &Store, apps: Vec<Value>) {
+    for app in apps {
+        store
+            .insert_app(AppRow {
+                id: app["id"].as_str().unwrap_or("").to_string(),
+                token: app["token"].as_str().unwrap_or("").to_string(),
+                config: app.to_string(),
+            })
+            .await
+            .expect("seed app");
     }
-    dir
 }
 
 async fn start_test_env(script: Vec<Scripted>) -> TestEnv {
     let (llm_base_url, mock) = start_mock_llm(script).await;
-    let apps_dir = write_apps_dir(vec![app_spec("test", TEST_TOKEN, &llm_base_url)]);
-    let ws_url = start_acp_server(apps_dir).await;
+    let store = Store::memory();
+    seed_apps(&store, vec![app_spec("test", TEST_TOKEN, &llm_base_url)]).await;
+    let ws_url = start_acp_server(store).await;
     TestEnv { ws_url, mock }
 }
 
@@ -285,8 +289,9 @@ async fn start_test_env_with_timeout(script: Vec<Scripted>, timeout_secs: u64) -
     let (llm_base_url, mock) = start_mock_llm(script).await;
     let mut spec = app_spec("test", TEST_TOKEN, &llm_base_url);
     spec["llm"]["timeoutSecs"] = json!(timeout_secs);
-    let apps_dir = write_apps_dir(vec![spec]);
-    let ws_url = start_acp_server(apps_dir).await;
+    let store = Store::memory();
+    seed_apps(&store, vec![spec]).await;
+    let ws_url = start_acp_server(store).await;
     TestEnv { ws_url, mock }
 }
 
@@ -306,23 +311,19 @@ async fn start_mock_llm(script: Vec<Scripted>) -> (String, MockLlm) {
     (format!("http://{addr}/v1"), mock)
 }
 
-/// ACP server backed by a specific SQLite file, for restart-recovery tests.
-async fn start_acp_server_with_db(apps_dir: PathBuf, db_path: PathBuf) -> String {
-    let server = ServerCtx::open(apps_dir, Duration::from_secs(900), &db_path).unwrap();
-    let app = AcpHttpServer::new(move || build_agent(server.clone())).into_router();
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    });
-    format!("ws://{addr}")
+/// ACP server with a specific SQLite store, for restart-recovery tests.
+async fn start_acp_server_with_db(db_path: PathBuf, apps: Vec<Value>) -> String {
+    let server = ServerCtx::open(Duration::from_secs(900), &db_path).unwrap();
+    seed_apps(&server.store, apps).await;
+    spawn_acp_server(server).await
 }
 
-/// Start the ACP server (single shared [`ServerCtx`], like main.rs) against
-/// the app files in `apps_dir`.
-async fn start_acp_server(apps_dir: PathBuf) -> String {
-    let server = ServerCtx::new(apps_dir, Duration::from_secs(900));
-    // Same wiring as main.rs: one agent component per connection.
+/// Start the ACP server with an in-memory store (like main.rs, minus the file).
+async fn start_acp_server(store: Arc<Store>) -> String {
+    spawn_acp_server(ServerCtx::with_store(store, Duration::from_secs(900))).await
+}
+
+async fn spawn_acp_server(server: ServerCtx) -> String {
     let app = AcpHttpServer::new(move || build_agent(server.clone())).into_router();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -952,7 +953,7 @@ async fn context_compression_summarizes_old_turns_into_a_checkpoint() {
         },
     ])
     .await;
-    let apps_dir = write_apps_dir(vec![json!({
+    let apps = vec![json!({
         "id": "test",
         "token": TEST_TOKEN,
         "llm": { "baseUrl": llm_base_url, "model": "mock-model", "apiKey": "test-key" },
@@ -966,8 +967,10 @@ async fn context_compression_summarizes_old_turns_into_a_checkpoint() {
             "summaryTargetRatio": 0.1,
             "summaryMaxTokens": 100
         }
-    })]);
-    let ws_url = start_acp_server(apps_dir).await;
+    })];
+    let store = Store::memory();
+    seed_apps(&store, apps).await;
+    let ws_url = start_acp_server(store).await;
     let env = TestEnv { ws_url, mock };
 
     connect_collecting(&env.ws_url, |cx, _updates| {
@@ -1192,11 +1195,13 @@ async fn sessions_are_isolated_between_apps() {
         chunk_delay_ms: 0,
     }])
     .await;
-    let apps_dir = write_apps_dir(vec![
+    let apps = vec![
         app_spec("app-a", "token-a", &base_url_a),
         app_spec("app-b", "token-b", &base_url_b),
-    ]);
-    let ws_url = start_acp_server(apps_dir).await;
+    ];
+    let store = Store::memory();
+    seed_apps(&store, apps).await;
+    let ws_url = start_acp_server(store).await;
 
     // App A: create a session and run one turn.
     let session_id: Arc<Mutex<Option<SessionId>>> = Arc::new(Mutex::new(None));
@@ -1345,13 +1350,13 @@ async fn session_history_survives_a_server_restart() {
         },
     ])
     .await;
-    let apps_dir = write_apps_dir(vec![app_spec("test", TEST_TOKEN, &llm_base_url)]);
+    let apps = vec![app_spec("test", TEST_TOKEN, &llm_base_url)];
     let db_dir = tempfile::tempdir().unwrap();
     let db_path = db_dir.path().join("sessions.db");
     let saved_id: Arc<Mutex<Option<SessionId>>> = Arc::new(Mutex::new(None));
 
     connect_collecting(
-        &start_acp_server_with_db(apps_dir.clone(), db_path.clone()).await,
+        &start_acp_server_with_db(db_path.clone(), apps.clone()).await,
         |cx, _| {
             let saved = saved_id.clone();
             Box::pin(async move {
@@ -1373,30 +1378,28 @@ async fn session_history_survives_a_server_restart() {
     .await;
 
     // A fresh process-level registry over the same SQLite file.
-    connect_collecting(
-        &start_acp_server_with_db(apps_dir, db_path).await,
-        |cx, _| {
-            let saved = saved_id.clone();
-            Box::pin(async move {
-                initialize_and_authenticate(&cx, TEST_TOKEN).await;
-                let session_id = saved
-                    .lock()
-                    .unwrap()
-                    .clone()
-                    .expect("session id from first run");
-                let response = cx
-                    .send_request(PromptRequest::new(
-                        session_id,
-                        vec![text_block("second question")],
-                    ))
-                    .block_task()
-                    .await
-                    .unwrap();
-                assert_eq!(response.stop_reason, StopReason::EndTurn);
-                Ok(())
-            })
-        },
-    )
+    // The app row already exists in the DB; do not seed it again.
+    connect_collecting(&start_acp_server_with_db(db_path, vec![]).await, |cx, _| {
+        let saved = saved_id.clone();
+        Box::pin(async move {
+            initialize_and_authenticate(&cx, TEST_TOKEN).await;
+            let session_id = saved
+                .lock()
+                .unwrap()
+                .clone()
+                .expect("session id from first run");
+            let response = cx
+                .send_request(PromptRequest::new(
+                    session_id,
+                    vec![text_block("second question")],
+                ))
+                .block_task()
+                .await
+                .unwrap();
+            assert_eq!(response.stop_reason, StopReason::EndTurn);
+            Ok(())
+        })
+    })
     .await;
 
     let requests = mock.requests.lock().unwrap();
@@ -1408,14 +1411,4 @@ async fn session_history_survives_a_server_restart() {
             .any(|message| message["content"] == json!("first answer")),
         "the restarted server must replay the first turn: {messages:?}"
     );
-}
-
-/// Short random id for unique temp paths (no tempfile dependency needed).
-fn uuid_like_id() -> String {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    format!("{nanos:x}-{}", std::process::id())
 }

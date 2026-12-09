@@ -6,8 +6,9 @@
 - 官方 Rust SDK：`agent-client-protocol` + `agent-client-protocol-http`
 - 传输：`/acp`（WebSocket；同一端点也支持 HTTP/SSE 和 `DELETE` 关闭），`/health` 健康检查
 - 多租户：一个端点服务多个 app，用 ACP 原生 `authenticate` 绑定 app token
-- session 按 `(app_id, session_id)` 隔离，ID 为无连字符的 UUID v7；历史、摘要
-  checkpoint 存在一个 SQLite 文件里，断线和进程重启后（默认 7 天内）都能凭 id 续聊
+- 租户 app 和 session 都存在同一个 SQLite 文件里：app 表在每次认证时重读（热加载），
+  session 按 `(app_id, session_id)` 隔离，ID 为无连字符的 UUID v7；历史、摘要
+  checkpoint 落库，断线和进程重启后（默认 7 天内）都能凭 id 续聊
 - 服务端 agent loop：流式 LLM → 并行执行工具 → 结果回灌，直到最终回复
 - 工具执行后端通过 `ExecutionBackend` 注入，默认 `SubprocessBackend` 仅供演示；可扩展为容器/远程沙箱服务
 - 取消时尽快停止工具执行；turn 未完全退出前 session 仍拒绝新 prompt，turn id 单调递增
@@ -31,22 +32,54 @@
 
 ## 配置
 
-服务配置一个文件，每个 app 一个文件。示例见 `config.example.yaml` 和
-`apps/example.yaml`，字段含义与默认值都写在示例注释里。要点：
+服务只有一个 YAML 文件 `config.yaml`（示例 `config.example.yaml`）：
 
-- `config.yaml`：`bindAddr`、`appsDir`、`dbPath`、`sessionTtlSecs`，启动时读取
-- `appsDir` 目录下每个 `*.yaml` / `*.yml` 是一个 app（示例模板除外），配置
-  自己的 LLM、上下文预算、工具超时、系统提示词；token 和 apiKey 内联
-- app 文件在每次 `authenticate` 时重新读取（热加载）
+- `bindAddr`：监听地址
+- `dbPath`：SQLite 文件路径，app 表、会话历史、checkpoint 都在里面；父目录自动创建
+- `sessionTtlSecs`：空闲会话的保留期，默认 7 天（604800 秒），GC 每 60 秒清理
 
-`config.yaml` 和 `apps/` 下的真实 app 文件已在 `.gitignore` 中忽略。
+`config.yaml` 和 `data/` 已在 `.gitignore` 中忽略。
+
+## 添加 app
+
+app 以 JSON 存在 `dbPath` 指向的数据库的 `apps` 表里，用脚本添加：
+
+```bash
+python3 scripts/add_app.py data/sessions.db local dev-token \
+    https://api.deepseek.com/v1 deepseek-chat --api-key sk-... \
+    --context-json '{"modelWindow":131072,"maxOutputTokens":8192}'
+```
+
+字段（camelCase，省略即用默认值；未知字段会在加载时报错）：
+
+| 字段 | 默认值 | 含义 |
+| --- | --- | --- |
+| `id` / `token` | 必填 | 租户标识 / `authenticate` 用的共享密钥，各自唯一 |
+| `llm.baseUrl` / `llm.model` | 必填 | OpenAI 兼容端点（不含 `/chat/completions`）/ 模型名 |
+| `llm.apiKey` | 空 | Bearer token |
+| `llm.timeoutSecs` | 120 | 单次 LLM 请求的整体截止时间（含建连、响应头、流） |
+| `toolTimeoutSecs` | 120 | 单次工具调用超时 |
+| `maxToolIterations` | 32 | 一轮内 LLM/工具往返上限 |
+| `maxConcurrentToolCalls` | 4 | 单 app 同时执行的工具数 |
+| `context.modelWindow` | 32768 | 模型上下文窗口（token） |
+| `context.maxOutputTokens` | 4096 | 给回复预留的 token |
+| `context.safetyMarginTokens` | 512 | 窗口余量 |
+| `context.tokenBudget` | 自动 | 显式历史软预算 |
+| `context.maxTurns` | 64 | 保留的用户轮次 |
+| `context.compressAtRatio` / `compressAtTokens` | 0.8 / 无 | 压缩触发阈值 |
+| `context.summaryTargetRatio` / `summaryMaxTokens` | 0.6 / 1024 | 压缩目标与摘要上限 |
+| `context.tokenizer` | `cl100k_base` | 可选 `o200k_base`、`p50k_base`、`r50k_base` |
+| `systemPrompt` | 内置通用 agent 提示词（仅有 bash） | 系统提示 |
+
+`--extra-json` 可以合并任意顶层字段（如 `toolTimeoutSecs`），`--system-prompt-file`
+从文件读取系统提示。app 表在每次 `authenticate` 时重读，改完下一连接即生效。
 
 ## 运行
 
 ```bash
-cp config.example.yaml config.yaml          # 设置 appsDir、dbPath 等
-cp apps/example.yaml apps/local.yaml        # 填 token 和 LLM 地址
-cargo run                                   # 默认 127.0.0.1:8080
+cp config.example.yaml config.yaml      # 设置 dbPath 等
+python3 scripts/add_app.py ...           # 添加一个 app
+cargo run                               # 默认 127.0.0.1:8080
 ```
 
 客户端连接 `ws://127.0.0.1:8080/acp`，依次 `initialize`、`authenticate`，

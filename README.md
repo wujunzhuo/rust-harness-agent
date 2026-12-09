@@ -54,9 +54,9 @@ cargo run                                   # 默认 127.0.0.1:8080
 
 ## 工具
 
-- `bash`：`bash -c`，cwd 为该 session 的临时工作目录，返回 exit code 和
-  stdout/stderr；工作目录不跨重启保留，需要跨轮次引用的文件请放到客户端自己的
-  blob 存储
+- `bash`：`bash -c`，每次调用都在自己的临时目录里运行，返回 exit code 和
+  stdout/stderr；工作目录调用结束即删除，不跨调用保留。需要跨轮次引用的文件请
+  放到客户端自己的 blob 存储
 
 同一条 assistant 消息里的多个工具调用并行执行，最多 `maxConcurrentToolCalls` 个同时执行（app 级配置，默认 4）；单条模型回复最多接受 64 个调用；单轮工具循环上限 `maxToolIterations`（默认 32）。工具无审批、无沙箱，仅适合内网或受信环境。
 

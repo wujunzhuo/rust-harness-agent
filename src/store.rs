@@ -201,7 +201,7 @@ impl Store {
     }
 
     /// Delete rows idle longer than `ttl`, skipping sessions with a live turn.
-    /// Returns the deleted keys so the caller can clean up their workdirs.
+    /// Returns the deleted keys.
     pub async fn evict_expired(
         &self,
         now_ms: i64,

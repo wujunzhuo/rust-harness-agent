@@ -76,10 +76,8 @@ impl Tool for BashTool {
         cancellation: &tokio_util::sync::CancellationToken,
     ) -> Result<ToolResult, String> {
         let command = required_str(&args, "command")?;
-        let output = ctx
-            .execution
-            .execute(&command, &ctx.workdir, cancellation)
-            .await?;
+        // The backend owns its workspace; `bash` has no persistent cwd.
+        let output = ctx.execution.execute(&command, cancellation).await?;
 
         let stdout = truncate(&output.stdout, MAX_BASH_OUTPUT_CHARS);
         let stderr = truncate(&output.stderr, MAX_BASH_OUTPUT_CHARS);
@@ -104,43 +102,17 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::Arc;
 
-    /// Temporary working directory, removed on drop.
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new(tag: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!(
-                "harness-agent-test-{tag}-{}",
-                uuid::Uuid::now_v7().simple()
-            ));
-            std::fs::create_dir_all(&dir).expect("create temp dir");
-            Self(dir)
-        }
-
-        fn app(&self) -> AppContext {
-            let mut registry = crate::tools::ToolRegistry::new();
-            registry.register(Arc::new(BashTool));
-            AppContext::new(self.0.clone(), Arc::new(registry))
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    fn app() -> (TempDir, AppContext) {
-        let dir = TempDir::new("tool");
-        let app = dir.app();
-        (dir, app)
+    fn app() -> AppContext {
+        let mut registry = crate::tools::ToolRegistry::new();
+        registry.register(Arc::new(BashTool));
+        AppContext::new(Arc::new(registry))
     }
 
     // -- bash ---------------------------------------------------------------
 
     #[tokio::test]
     async fn bash_reports_exit_code_and_streams() {
-        let (_dir, ctx) = app();
+        let ctx = app();
         let tool = ctx.tools.get("bash").unwrap();
 
         let out = tool
@@ -167,19 +139,31 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bash_runs_in_workdir_and_requires_command() {
-        let (dir, ctx) = app();
+    async fn each_bash_call_gets_a_fresh_directory_and_requires_command() {
+        let ctx = app();
         let tool = ctx.tools.get("bash").unwrap();
-        let out = tool
+        let first = tool
             .execute(
                 json!({ "command": "pwd -P" }),
                 &ctx,
                 &tokio_util::sync::CancellationToken::new(),
             )
             .await
-            .unwrap();
-        let reported = PathBuf::from(out.text.lines().last().unwrap().trim());
-        assert_eq!(reported, dir.0.canonicalize().unwrap());
+            .unwrap()
+            .text;
+        let second = tool
+            .execute(
+                json!({ "command": "pwd -P" }),
+                &ctx,
+                &tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .unwrap()
+            .text;
+        let first_dir = PathBuf::from(first.lines().last().unwrap().trim());
+        let second_dir = PathBuf::from(second.lines().last().unwrap().trim());
+        assert_ne!(first_dir, second_dir, "each call has its own workspace");
+        assert!(!first_dir.exists(), "workspace is removed after the call");
 
         assert!(
             tool.execute(json!({}), &ctx, &tokio_util::sync::CancellationToken::new(),)

@@ -428,7 +428,7 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
 
                 // Keep the turn task alive after its connection disappears so
                 // cancellation can propagate through tools and their backends
-                // before the session slot/workdir becomes reusable.
+                // before the session slot becomes reusable.
                 tokio::spawn(async move {
                     let mut guard = TurnGuard {
                         token: task_token.clone(),
@@ -464,7 +464,7 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
                     };
                     let outcome = match outcome_rx.await {
                         Ok(outcome) => outcome,
-                        Err(_) => Err(AgentError::SessionWorkdir(
+                        Err(_) => Err(AgentError::Internal(
                             "turn task terminated unexpectedly".into(),
                         )),
                     };

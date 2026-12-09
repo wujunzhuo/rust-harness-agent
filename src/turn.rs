@@ -104,14 +104,8 @@ pub async fn run_turn(
     sessions
         .append(app_id, session_id, ChatMessage::user(user_text))
         .await?;
-    // Per-turn tool context: this session's temporary working directory plus
-    // the app's tool registry.
-    let workdir = sessions
-        .workdir(app_id, session_id)
-        .await
-        .ok_or_else(|| AgentError::SessionNotFound(session_id.to_string()))?;
+    // Per-turn tool context: the app's tool registry and execution backend.
     let ctx = AppContext::with_execution(
-        workdir,
         bound.tools.clone(),
         bound.execution.clone(),
         bound.tool_semaphore.clone(),
@@ -569,7 +563,7 @@ mod tests {
     fn app_with(tool: impl crate::tools::Tool + 'static) -> AppContext {
         let mut registry = ToolRegistry::new();
         registry.register(Arc::new(tool));
-        AppContext::new(std::env::temp_dir(), Arc::new(registry))
+        AppContext::new(Arc::new(registry))
     }
 
     /// Tool that sleeps forever unless the timeout drops it.
@@ -736,7 +730,6 @@ mod tests {
         let mut registry = ToolRegistry::new();
         registry.register(Arc::new(ActiveTool(active, peak.clone())));
         let app = AppContext::with_execution(
-            std::env::temp_dir(),
             Arc::new(registry),
             Arc::new(crate::execution::SubprocessBackend),
             Arc::new(tokio::sync::Semaphore::new(2)),
@@ -786,7 +779,6 @@ mod tests {
         let cleaned = Arc::new(AtomicUsize::new(0));
         let base = app_with(CleanupTool(cleaned.clone()));
         let app = AppContext::with_execution(
-            base.workdir.clone(),
             base.tools.clone(),
             base.execution.clone(),
             Arc::new(tokio::sync::Semaphore::new(1)),

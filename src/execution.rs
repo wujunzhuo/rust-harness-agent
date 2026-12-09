@@ -2,10 +2,11 @@
 //!
 //! The prototype ships with a local subprocess implementation. Production
 //! deployments can inject a sandbox or remote execution service by implementing
-//! [`ExecutionBackend`]. Implementations should react to cancellation. The
-//! default backend stops its local subprocess group on cancel and timeout.
+//! [`ExecutionBackend`]. Implementations own their workspace lifecycle; the
+//! default backend creates one temporary directory per call. Implementations
+//! should react to cancellation; the default stops its local subprocess group
+//! on cancel and timeout.
 
-use std::path::Path;
 use std::process::Stdio;
 
 use async_trait::async_trait;
@@ -21,13 +22,13 @@ pub struct ExecutionOutput {
     pub stderr: String,
 }
 
-/// Backend interface for executing a command in a session workspace.
+/// Backend interface for executing a command. Workspace setup is an
+/// implementation detail, not part of this interface.
 #[async_trait]
 pub trait ExecutionBackend: Send + Sync {
     async fn execute(
         &self,
         command: &str,
-        workdir: &Path,
         cancellation: &CancellationToken,
     ) -> Result<ExecutionOutput, String>;
 }
@@ -44,14 +45,16 @@ impl ExecutionBackend for SubprocessBackend {
     async fn execute(
         &self,
         command: &str,
-        workdir: &Path,
         cancellation: &CancellationToken,
     ) -> Result<ExecutionOutput, String> {
+        // One fresh workspace per call, removed on return (including cancel).
+        let workdir =
+            tempfile::tempdir().map_err(|err| format!("failed to create workdir: {err}"))?;
         let mut command_builder = Command::new("bash");
         command_builder
             .arg("-c")
             .arg(command)
-            .current_dir(workdir)
+            .current_dir(workdir.path())
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -115,28 +118,27 @@ mod tests {
     use std::time::Duration;
 
     #[tokio::test]
-    async fn subprocess_backend_runs_command_in_workdir() {
-        let dir = tempfile::tempdir().unwrap();
-        let result = SubprocessBackend
-            .execute("pwd -P", dir.path(), &CancellationToken::new())
+    async fn subprocess_backend_creates_a_workspace_per_call() {
+        let first = SubprocessBackend
+            .execute("pwd -P", &CancellationToken::new())
             .await
             .unwrap();
-        assert_eq!(result.exit_code, Some(0));
-        assert_eq!(
-            result.stdout.trim(),
-            dir.path().canonicalize().unwrap().to_string_lossy()
-        );
+        let second = SubprocessBackend
+            .execute("pwd -P", &CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(first.exit_code, Some(0));
+        assert_ne!(first.stdout.trim(), second.stdout.trim());
+        // The temporary directory is gone once the call has returned.
+        assert!(!std::path::Path::new(first.stdout.trim()).exists());
     }
 
     #[tokio::test]
     async fn subprocess_backend_observes_cancellation() {
         let cancellation = CancellationToken::new();
         let token = cancellation.clone();
-        let work = tokio::spawn(async move {
-            SubprocessBackend
-                .execute("sleep 30 & wait", Path::new("/tmp"), &token)
-                .await
-        });
+        let work =
+            tokio::spawn(async move { SubprocessBackend.execute("sleep 30 & wait", &token).await });
         tokio::time::sleep(Duration::from_millis(50)).await;
         cancellation.cancel();
         let result = tokio::time::timeout(Duration::from_secs(2), work)

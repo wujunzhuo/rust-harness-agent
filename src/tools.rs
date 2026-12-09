@@ -8,10 +8,10 @@
 //! Each agent instance ("app") owns its own [`ToolRegistry`]: registries are
 //! never global or shared between apps, so two connections cannot influence
 //! each other's tools. Every execution receives an [`AppContext`] carrying the
-//! session's temporary working directory and the app's tool registry.
+//! app's tool registry and execution backend. Tools that need a workspace
+//! create their own temporary directory for the duration of one call.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -20,11 +20,9 @@ use tokio::sync::Semaphore;
 
 use crate::execution::{ExecutionBackend, SubprocessBackend};
 
-/// Per-session execution context handed to every tool call.
+/// Per-app execution context handed to every tool call.
 #[derive(Clone)]
 pub struct AppContext {
-    /// Working directory for tool subprocesses: commands run with it as cwd.
-    pub workdir: PathBuf,
     /// This app's isolated tool registry.
     pub tools: Arc<ToolRegistry>,
     /// Pluggable command execution implementation.
@@ -34,9 +32,8 @@ pub struct AppContext {
 }
 
 impl AppContext {
-    pub fn new(workdir: impl Into<PathBuf>, tools: Arc<ToolRegistry>) -> Self {
+    pub fn new(tools: Arc<ToolRegistry>) -> Self {
         Self::with_execution(
-            workdir,
             tools,
             Arc::new(SubprocessBackend),
             Arc::new(Semaphore::new(
@@ -46,13 +43,11 @@ impl AppContext {
     }
 
     pub fn with_execution(
-        workdir: impl Into<PathBuf>,
         tools: Arc<ToolRegistry>,
         execution: Arc<dyn ExecutionBackend>,
         tool_semaphore: Arc<Semaphore>,
     ) -> Self {
         Self {
-            workdir: workdir.into(),
             tools,
             execution,
             tool_semaphore,
@@ -210,7 +205,7 @@ mod tests {
     fn echo_app() -> AppContext {
         let mut registry = ToolRegistry::new();
         registry.register(Arc::new(EchoTool));
-        AppContext::new("/work", Arc::new(registry))
+        AppContext::new(Arc::new(registry))
     }
 
     #[tokio::test]

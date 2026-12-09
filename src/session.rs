@@ -6,17 +6,17 @@
 //! the access capability). Two clients of the same app never see each other's
 //! sessions unless one presents the other's id.
 //!
-//! History, tool results and the compression checkpoint live in SQLite and are
-//! read on every access — there is no in-memory history cache. Only process-
-//! local state stays in memory: live turn handles (a cancellation token cannot
-//! be persisted) and session working-directory paths. A session therefore
-//! survives both disconnects and process restarts within its TTL.
+//! History and the compression checkpoint live in SQLite and are read on every
+//! access — there is no in-memory history cache. The only process-local state
+//! is live turn handles (a cancellation token cannot be persisted). Tools get
+//! their own temporary directories per call; sessions own no filesystem.
+//! A session therefore survives both disconnects and process restarts within
+//! its TTL.
 //!
 //! Idle sessions are expired by the server's GC task via
-//! [`SessionRegistry::evict_expired`], which deletes their rows and workdirs.
+//! [`SessionRegistry::evict_expired`], which deletes their rows.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -35,9 +35,6 @@ pub enum SessionError {
     NotFound(String),
     #[error("a prompt turn is already in progress for this session")]
     TurnInProgress,
-    /// The per-session working directory could not be created.
-    #[error("cannot create session workdir: {0}")]
-    Workdir(String),
     #[error("session storage error: {0}")]
     Storage(String),
 }
@@ -61,8 +58,6 @@ struct RegistryInner {
     /// Live turns. A cancelled turn keeps its slot until its task ends.
     turns: HashMap<(String, String), TurnHandle>,
     next_turn_id: u64,
-    /// Lazy working directories, recreated after a restart on first access.
-    workdirs: HashMap<(String, String), PathBuf>,
     /// Sessions created by this process: their snapshots are never "recovered".
     created: HashSet<(String, String)>,
     /// Loaded sessions whose first snapshot has been checked already, so an
@@ -124,34 +119,12 @@ impl SessionRegistry {
     pub async fn create(&self, app_id: &str) -> Result<String, SessionError> {
         // UUID v7 is time-ordered and `.simple()` omits the hyphens.
         let id = Uuid::now_v7().simple().to_string();
-        let workdir = workdir_path(app_id, &id);
-        tokio::fs::create_dir_all(&workdir)
-            .await
-            .map_err(|err| SessionError::Workdir(err.to_string()))?;
         self.store
             .create(app_id, &id, now_millis())
             .await
             .map_err(|err| SessionError::Storage(err.to_string()))?;
-        let mut inner = self.inner.lock().await;
-        inner.workdirs.insert(key(app_id, &id), workdir);
-        inner.created.insert(key(app_id, &id));
-        drop(inner);
+        self.inner.lock().await.created.insert(key(app_id, &id));
         Ok(id)
-    }
-
-    /// The session's working directory, creating it lazily after a restart.
-    pub async fn workdir(&self, app_id: &str, session_id: &str) -> Option<PathBuf> {
-        let key = key(app_id, session_id);
-        let mut inner = self.inner.lock().await;
-        if let Some(path) = inner.workdirs.get(&key) {
-            return Some(path.clone());
-        }
-        let path = workdir_path(app_id, session_id);
-        if tokio::fs::create_dir_all(&path).await.is_err() {
-            return None;
-        }
-        inner.workdirs.insert(key, path.clone());
-        Some(path)
     }
 
     /// Append a message to a session's history and mark it active.
@@ -319,9 +292,6 @@ impl SessionRegistry {
         let count = expired.len();
         let mut inner = self.inner.lock().await;
         for key in expired {
-            if let Some(workdir) = inner.workdirs.remove(&key) {
-                let _ = tokio::fs::remove_dir_all(workdir).await;
-            }
             inner.repair_checked.remove(&key);
             inner.created.remove(&key);
         }
@@ -335,16 +305,6 @@ fn now_millis() -> i64 {
 
 fn key(app_id: &str, session_id: &str) -> (String, String) {
     (app_id.to_string(), session_id.to_string())
-}
-
-fn workdir_path(app_id: &str, session_id: &str) -> PathBuf {
-    // App ids and session ids are operator/provider controlled; keep them out
-    // of path components by hashing the pair into a fixed-safe directory name.
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    key(app_id, session_id).hash(&mut hasher);
-    let name = format!("{:016x}", hasher.finish());
-    std::env::temp_dir().join(format!("harness-agent-wd-{name}"))
 }
 
 fn decode_messages(messages: Vec<Value>) -> Option<Vec<ChatMessage>> {
@@ -424,18 +384,6 @@ mod tests {
             Err(SessionError::NotFound(id.clone()))
         );
         assert!(registry.history("app-a", &id).await.is_some());
-    }
-
-    #[tokio::test]
-    async fn session_owns_a_working_directory() {
-        let registry = SessionRegistry::new();
-        let id = registry.create(APP).await.unwrap();
-        let wd = registry.workdir(APP, &id).await.expect("workdir");
-        assert!(wd.is_dir(), "workdir exists: {wd:?}");
-        assert_ne!(registry.workdir("other-app", &id).await, Some(wd.clone()));
-
-        assert_eq!(registry.evict_expired(Duration::ZERO).await, 1);
-        assert!(!wd.exists(), "workdir cleaned up after eviction: {wd:?}");
     }
 
     #[tokio::test]

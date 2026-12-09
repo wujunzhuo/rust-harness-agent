@@ -46,9 +46,9 @@ pub enum AgentError {
     /// The config file's apps section could not be loaded or failed validation.
     #[error("config file error: {0}")]
     AppsFile(String),
-    /// A session's working directory could not be created.
-    #[error("session workdir error: {0}")]
-    SessionWorkdir(String),
+    /// Unexpected internal failure (e.g. a detached task ended without a result).
+    #[error("internal error: {0}")]
+    Internal(String),
     /// The SQLite session store failed.
     #[error("session storage error: {0}")]
     Storage(String),
@@ -72,7 +72,7 @@ impl AgentError {
             Self::TurnInProgress => "turn_in_progress",
             Self::Unauthenticated { detail } => detail,
             Self::AppsFile(_) => "apps_file_error",
-            Self::SessionWorkdir(_) => "session_workdir_error",
+            Self::Internal(_) => "internal_error",
             Self::Storage(_) => "storage_error",
             Self::ContextOverflow { .. } => "context_overflow",
         }
@@ -87,7 +87,7 @@ impl AgentError {
             | Self::LlmProvider { .. }
             | Self::TurnInProgress
             | Self::AppsFile(_)
-            | Self::SessionWorkdir(_)
+            | Self::Internal(_)
             | Self::Storage(_)
             | Self::ContextOverflow { .. } => ErrorCode::INTERNAL_ERROR,
             Self::SessionNotFound(_) => ErrorCode::RESOURCE_NOT_FOUND,
@@ -113,8 +113,8 @@ impl From<AgentError> for AcpError {
                 data["status"] = json!(status);
             }
             AgentError::AppsFile(message)
-            | AgentError::SessionWorkdir(message)
-            | AgentError::Storage(message) => {
+            | AgentError::Storage(message)
+            | AgentError::Internal(message) => {
                 data["message"] = json!(message);
             }
             AgentError::ContextOverflow { needed, available } => {
@@ -132,7 +132,6 @@ impl From<SessionError> for AgentError {
         match err {
             SessionError::NotFound(id) => Self::SessionNotFound(id),
             SessionError::TurnInProgress => Self::TurnInProgress,
-            SessionError::Workdir(msg) => Self::SessionWorkdir(msg),
             SessionError::Storage(msg) => Self::Storage(msg),
         }
     }

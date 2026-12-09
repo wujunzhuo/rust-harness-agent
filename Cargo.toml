@@ -47,13 +47,12 @@ uuid = { version = "1", features = ["v7"] }
 # Provides tokio_util::sync::CancellationToken used to interrupt in-flight turns.
 tokio-util = "0.7"
 libc = "0.2"
+# Per-call temporary workspaces for the subprocess execution backend.
+tempfile = "3"
 # Exact BPE token counting for context budgeting (OpenAI-compatible encodings).
 tiktoken-rs = "0.12"
 
 [dev-dependencies]
-# Temporary dirs for unit/integration tests only; runtime session workdirs
-# are plain deterministic paths under the system temp dir.
-tempfile = "3"
 # Serializes the timing-sensitive end-to-end tests in tests/ws_flow.rs, which
 # each spin up a real mock LLM + ACP server; running them in parallel causes
 # CPU contention that makes a few of them flaky.

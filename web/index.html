@@ -898,7 +898,14 @@ function cancel() {
 $("connectBtn").addEventListener("click", connect);
 $("sendBtn").addEventListener("click", send);
 $("cancelBtn").addEventListener("click", cancel);
-$("input").addEventListener("keydown", (e) => {
+// Enter is also the IME's "confirm candidate" key: while composing, let the
+// browser handle it so Chinese input does not send the prompt mid-selection.
+const input = $("input");
+let composing = false;
+input.addEventListener("compositionstart", () => { composing = true; });
+input.addEventListener("compositionend", () => { composing = false; });
+input.addEventListener("keydown", (e) => {
+  if (composing || e.isComposing || e.keyCode === 229) return;
   if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); }
 });
 

@@ -181,11 +181,14 @@ mod tests {
     #[test]
     fn unauthenticated_maps_to_auth_required_with_detail_reason() {
         let err: AcpError = AgentError::Unauthenticated {
-            detail: "invalid_token",
+            detail: "invalid_api_key",
         }
         .into();
         assert_eq!(err.code.value(), -32000);
-        assert_eq!(err.data.as_ref().unwrap()["reason"], json!("invalid_token"));
+        assert_eq!(
+            err.data.as_ref().unwrap()["reason"],
+            json!("invalid_api_key")
+        );
     }
 
     #[test]

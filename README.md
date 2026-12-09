@@ -5,7 +5,7 @@
 
 - 官方 Rust SDK：`agent-client-protocol` + `agent-client-protocol-http`
 - 传输：`/acp`（WebSocket；同一端点也支持 HTTP/SSE 和 `DELETE` 关闭），`/health` 健康检查
-- 多租户：一个端点服务多个 app，用 ACP 原生 `authenticate` 绑定 app token
+- 多租户：一个端点服务多个 app，用 ACP 原生 `authenticate` 绑定 app API key
 - 租户 app 和 session 都存在同一个 SQLite 文件里：app 表在每次认证时重读（热加载），
   session 按 `(app_id, session_id)` 隔离，ID 为无连字符的 UUID v7；历史、摘要
   checkpoint 落库，断线和进程重启后（默认 7 天内）都能凭 id 续聊
@@ -19,7 +19,7 @@
 
 标准 ACP v1，不扩展方法。用到的标准方法：
 
-- `initialize` / `authenticate`（`app-token`，token 放在 `_meta.token`）
+- `initialize` / `authenticate`（`app-api-key`，API key 放在 `_meta.apiKey`）
 - `session/new` / `session/prompt` / `session/cancel`
 
 其余方法未注册，SDK 返回 `Method not found`。除 `initialize` / `authenticate`
@@ -28,7 +28,7 @@
 `agent_thought_chunk` 推送，不写入历史；取消以 `stopReason: "cancelled"` 收尾。
 
 错误只使用标准 JSON-RPC/ACP 码，`data.reason` 给出稳定判别子（如
-`invalid_token`、`timeout`、`turn_in_progress`、`context_overflow`）。
+`invalid_api_key`、`timeout`、`turn_in_progress`、`context_overflow`）。
 
 ## 配置
 
@@ -45,8 +45,8 @@
 app 以 JSON 存在 `dbPath` 指向的数据库的 `apps` 表里，用脚本添加：
 
 ```bash
-python3 scripts/add_app.py data/sessions.db local dev-token \
-    https://api.deepseek.com/v1 deepseek-chat --api-key sk-... \
+python3 scripts/add_app.py data/sessions.db local dev-api-key \
+    https://api.deepseek.com/v1 deepseek-chat --llm-api-key sk-... \
     --context-json '{"modelWindow":131072,"maxOutputTokens":8192}'
 ```
 
@@ -54,7 +54,7 @@ python3 scripts/add_app.py data/sessions.db local dev-token \
 
 | 字段 | 默认值 | 含义 |
 | --- | --- | --- |
-| `id` / `token` | 必填 | 租户标识 / `authenticate` 用的共享密钥，各自唯一 |
+| `id` / `apiKey` | 必填 | 租户标识 / `authenticate` 用的 API key，各自唯一 |
 | `llm.baseUrl` / `llm.model` | 必填 | OpenAI 兼容端点（不含 `/chat/completions`）/ 模型名 |
 | `llm.apiKey` | 空 | Bearer token |
 | `llm.timeoutSecs` | 120 | 单次 LLM 请求的整体截止时间（含建连、响应头、流） |

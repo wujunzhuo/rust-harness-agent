@@ -2,7 +2,7 @@
 //!
 //! Architecture: one agent component per connection, all sharing a
 //! [`ServerCtx`]. A connection starts unbound; `initialize` is reachable
-//! without auth (it advertises the `app-token` method), and `authenticate`
+//! without auth (it advertises the `app-api-key` method), and `authenticate`
 //! resolves the connection's app from the config file and fills a per-connection
 //! `Mutex<Option<BoundApp>>` slot. Every session method reads that slot and
 //! answers `auth_required` when it is empty. Sessions live in the process-level
@@ -42,8 +42,8 @@ use crate::tools::ToolRegistry;
 use crate::turn;
 
 /// The only auth method advertised in `initialize` and expected in
-/// `authenticate`. The app's shared secret travels in `_meta.token`.
-pub const AUTH_METHOD_ID: &str = "app-token";
+/// `authenticate`. The app's shared secret travels in `_meta.apiKey`.
+pub const AUTH_METHOD_ID: &str = "app-api-key";
 
 /// Per-app shared tool concurrency limiter.
 type AppSemaphoreRegistry = Arc<Mutex<HashMap<String, (usize, Arc<tokio::sync::Semaphore>)>>>;
@@ -255,10 +255,10 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
                     InitializeResponse::new(req.protocol_version)
                         .agent_capabilities(capabilities)
                         .auth_methods(vec![AuthMethod::Agent(
-                            AuthMethodAgent::new(AuthMethodId::new(AUTH_METHOD_ID), "App token")
+                            AuthMethodAgent::new(AuthMethodId::new(AUTH_METHOD_ID), "App API key")
                                 .description(
                                     "Identifies the tenant app; the shared secret \
-                                 travels in authenticate's _meta.token",
+                                 travels in authenticate's _meta.apiKey",
                                 ),
                         )])
                         .agent_info(Implementation::new(
@@ -283,18 +283,18 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
                     );
                     return Ok(());
                 }
-                // The app's shared secret arrives in `_meta.token` (ACP
+                // The app's shared secret arrives in `_meta.apiKey` (ACP
                 // reserves `_meta` for exactly this kind of extension).
                 let presented = req
                     .meta
                     .as_ref()
-                    .and_then(|meta| meta.get("token"))
+                    .and_then(|meta| meta.get("apiKey"))
                     .and_then(Value::as_str)
                     .unwrap_or("");
                 if presented.is_empty() {
                     let _ = responder.respond_with_error(
                         AgentError::Unauthenticated {
-                            detail: "missing_token",
+                            detail: "missing_api_key",
                         }
                         .into(),
                     );
@@ -312,10 +312,10 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
                         return Ok(());
                     }
                 };
-                let Some(loaded) = registry.find_by_token(presented) else {
+                let Some(loaded) = registry.find_by_api_key(presented) else {
                     let _ = responder.respond_with_error(
                         AgentError::Unauthenticated {
-                            detail: "invalid_token",
+                            detail: "invalid_api_key",
                         }
                         .into(),
                     );
@@ -323,7 +323,7 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
                 };
 
                 // One binding per connection: a second `authenticate` (even
-                // with a valid token) is rejected.
+                // with a valid API key) is rejected.
                 let mut slot = auth_binding.lock().unwrap();
                 if slot.is_some() {
                     let _ = responder.respond_with_error(
@@ -531,16 +531,16 @@ mod tests {
     fn initialize_response_carries_auth_method_on_the_wire() {
         let resp = InitializeResponse::new(agent_client_protocol::schema::ProtocolVersion::V1)
             .auth_methods(vec![AuthMethod::Agent(AuthMethodAgent::new(
-                AuthMethodId::new("app-token"),
-                "App token",
+                AuthMethodId::new("app-api-key"),
+                "App API key",
             ))]);
         let json = serde_json::to_value(&resp).unwrap();
         let methods = json["authMethods"]
             .as_array()
             .expect("authMethods should be an array");
         assert_eq!(methods.len(), 1, "{json}");
-        assert_eq!(methods[0]["id"], json!("app-token"));
-        assert_eq!(methods[0]["name"], json!("App token"));
+        assert_eq!(methods[0]["id"], json!("app-api-key"));
+        assert_eq!(methods[0]["name"], json!("App API key"));
     }
 
     #[test]

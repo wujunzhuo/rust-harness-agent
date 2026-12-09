@@ -252,13 +252,13 @@ struct TestEnv {
 }
 
 /// The test app's shared secret (see [`app_spec`]).
-const TEST_TOKEN: &str = "test-token";
+const TEST_API_KEY: &str = "test-api-key";
 
 /// One config entry pointing at a mock LLM.
-fn app_spec(id: &str, token: &str, base_url: &str) -> Value {
+fn app_spec(id: &str, api_key: &str, base_url: &str) -> Value {
     json!({
         "id": id,
-        "token": token,
+        "apiKey": api_key,
         "llm": { "baseUrl": base_url, "model": "mock-model", "apiKey": "test-key" },
     })
 }
@@ -269,7 +269,7 @@ async fn seed_apps(store: &dyn Store, apps: Vec<Value>) {
         store
             .insert_app(AppRow {
                 id: app["id"].as_str().unwrap_or("").to_string(),
-                token: app["token"].as_str().unwrap_or("").to_string(),
+                api_key: app["apiKey"].as_str().unwrap_or("").to_string(),
                 config: app.to_string(),
             })
             .await
@@ -282,7 +282,7 @@ async fn start_test_env(script: Vec<Scripted>) -> TestEnv {
     let store = SqliteStore::memory();
     seed_apps(
         store.as_ref(),
-        vec![app_spec("test", TEST_TOKEN, &llm_base_url)],
+        vec![app_spec("test", TEST_API_KEY, &llm_base_url)],
     )
     .await;
     let ws_url = start_acp_server(store).await;
@@ -292,7 +292,7 @@ async fn start_test_env(script: Vec<Scripted>) -> TestEnv {
 /// Like [`start_test_env`], but with a short configured LLM deadline.
 async fn start_test_env_with_timeout(script: Vec<Scripted>, timeout_secs: u64) -> TestEnv {
     let (llm_base_url, mock) = start_mock_llm(script).await;
-    let mut spec = app_spec("test", TEST_TOKEN, &llm_base_url);
+    let mut spec = app_spec("test", TEST_API_KEY, &llm_base_url);
     spec["llm"]["timeoutSecs"] = json!(timeout_secs);
     let store = SqliteStore::memory();
     seed_apps(store.as_ref(), vec![spec]).await;
@@ -443,28 +443,28 @@ fn tool_call_updates(updates: &Updates, tool_call_id: &str) -> Vec<ToolCallUpdat
         .collect()
 }
 
-/// An `authenticate` request carrying `token` in `_meta.token`.
-fn authenticate_request(token: &str) -> AuthenticateRequest {
+/// An `authenticate` request carrying an API key in `_meta.apiKey`.
+fn authenticate_request(api_key: &str) -> AuthenticateRequest {
     let mut meta = serde_json::Map::new();
-    meta.insert("token".to_string(), json!(token));
-    AuthenticateRequest::new(AuthMethodId::new("app-token")).meta(meta)
+    meta.insert("apiKey".to_string(), json!(api_key));
+    AuthenticateRequest::new(AuthMethodId::new("app-api-key")).meta(meta)
 }
 
 /// `initialize` + `authenticate`: binds the connection to the test app.
-async fn initialize_and_authenticate(cx: &ConnectionTo<Agent>, token: &str) {
+async fn initialize_and_authenticate(cx: &ConnectionTo<Agent>, api_key: &str) {
     cx.send_request(InitializeRequest::new(ProtocolVersion::V1))
         .block_task()
         .await
         .unwrap();
-    cx.send_request(authenticate_request(token))
+    cx.send_request(authenticate_request(api_key))
         .block_task()
         .await
         .unwrap();
 }
 
 /// `initialize` + `authenticate` + `session/new`; returns the new session id.
-async fn authenticate_and_new_session(cx: &ConnectionTo<Agent>, token: &str) -> SessionId {
-    initialize_and_authenticate(cx, token).await;
+async fn authenticate_and_new_session(cx: &ConnectionTo<Agent>, api_key: &str) -> SessionId {
+    initialize_and_authenticate(cx, api_key).await;
     let new = cx
         .send_request(NewSessionRequest::new(std::env::temp_dir()))
         .block_task()
@@ -499,12 +499,12 @@ async fn initialize_advertises_minimal_capabilities() {
             assert!(!caps.prompt_capabilities.audio);
             assert!(!caps.prompt_capabilities.embedded_context);
 
-            // Exactly one auth method: the app-token agent method.
+            // Exactly one auth method: the app-api-key agent method.
             assert_eq!(init.auth_methods.len(), 1);
             match &init.auth_methods[0] {
                 AuthMethod::Agent(method) => {
-                    assert_eq!(&*method.id.0, "app-token");
-                    assert_eq!(method.name, "App token");
+                    assert_eq!(&*method.id.0, "app-api-key");
+                    assert_eq!(method.name, "App API key");
                 }
                 other => panic!("unexpected auth method: {other:?}"),
             }
@@ -520,7 +520,7 @@ async fn initialize_advertises_minimal_capabilities() {
             assert_eq!(data["reason"], json!("unauthenticated"));
 
             // After authenticating, session/new returns fresh session ids.
-            cx.send_request(authenticate_request(TEST_TOKEN))
+            cx.send_request(authenticate_request(TEST_API_KEY))
                 .block_task()
                 .await
                 .unwrap();
@@ -560,7 +560,7 @@ async fn prompt_streams_chunks_and_keeps_multi_turn_history() {
 
     connect_collecting(&env.ws_url, |cx, updates| {
         Box::pin(async move {
-            let session_id = authenticate_and_new_session(&cx, TEST_TOKEN).await;
+            let session_id = authenticate_and_new_session(&cx, TEST_API_KEY).await;
 
             // --- Turn 1: streaming + end_turn ---
             updates.lock().unwrap().clear();
@@ -617,7 +617,7 @@ async fn cancel_interrupts_stream_and_reports_cancelled() {
 
     connect_collecting(&env.ws_url, |cx, _updates| {
         Box::pin(async move {
-            let session_id = authenticate_and_new_session(&cx, TEST_TOKEN).await;
+            let session_id = authenticate_and_new_session(&cx, TEST_API_KEY).await;
 
             // Kick the prompt off in a spawned task so this future can send
             // the cancel notification while the turn streams.
@@ -667,7 +667,7 @@ async fn rate_limit_maps_to_identifiable_jsonrpc_error() {
 
     connect_collecting(&env.ws_url, |cx, _updates| {
         Box::pin(async move {
-            let session_id = authenticate_and_new_session(&cx, TEST_TOKEN).await;
+            let session_id = authenticate_and_new_session(&cx, TEST_API_KEY).await;
             let error = cx
                 .send_request(PromptRequest::new(
                     session_id.clone(),
@@ -699,7 +699,7 @@ async fn llm_timeout_covers_response_headers() {
 
     connect_collecting(&env.ws_url, |cx, _updates| {
         Box::pin(async move {
-            let session_id = authenticate_and_new_session(&cx, TEST_TOKEN).await;
+            let session_id = authenticate_and_new_session(&cx, TEST_API_KEY).await;
             let start = tokio::time::Instant::now();
             let error = cx
                 .send_request(PromptRequest::new(session_id, vec![text_block("hi")]))
@@ -744,7 +744,7 @@ async fn tool_calls_are_executed_and_fed_back() {
 
     connect_collecting(&env.ws_url, |cx, updates| {
         Box::pin(async move {
-            let session_id = authenticate_and_new_session(&cx, TEST_TOKEN).await;
+            let session_id = authenticate_and_new_session(&cx, TEST_API_KEY).await;
             let response = cx
                 .send_request(PromptRequest::new(
                     session_id.clone(),
@@ -859,7 +859,7 @@ async fn parallel_tool_calls_are_fanned_out_and_reported() {
 
     connect_collecting(&env.ws_url, |cx, updates| {
         Box::pin(async move {
-            let session_id = authenticate_and_new_session(&cx, TEST_TOKEN).await;
+            let session_id = authenticate_and_new_session(&cx, TEST_API_KEY).await;
             let response = cx
                 .send_request(PromptRequest::new(
                     session_id.clone(),
@@ -919,7 +919,7 @@ async fn reasoning_chunks_are_forwarded_as_agent_thoughts() {
 
     connect_collecting(&env.ws_url, |cx, updates| {
         Box::pin(async move {
-            let session_id = authenticate_and_new_session(&cx, TEST_TOKEN).await;
+            let session_id = authenticate_and_new_session(&cx, TEST_API_KEY).await;
             let response = cx
                 .send_request(PromptRequest::new(session_id, vec![text_block("go")]))
                 .block_task()
@@ -960,7 +960,7 @@ async fn context_compression_summarizes_old_turns_into_a_checkpoint() {
     .await;
     let apps = vec![json!({
         "id": "test",
-        "token": TEST_TOKEN,
+        "apiKey": TEST_API_KEY,
         "llm": { "baseUrl": llm_base_url, "model": "mock-model", "apiKey": "test-key" },
         "context": {
             "modelWindow": 4096,
@@ -980,7 +980,7 @@ async fn context_compression_summarizes_old_turns_into_a_checkpoint() {
 
     connect_collecting(&env.ws_url, |cx, _updates| {
         Box::pin(async move {
-            let session_id = authenticate_and_new_session(&cx, TEST_TOKEN).await;
+            let session_id = authenticate_and_new_session(&cx, TEST_API_KEY).await;
             let first = cx
                 .send_request(PromptRequest::new(
                     session_id.clone(),
@@ -1112,7 +1112,7 @@ async fn unauthenticated_session_methods_are_rejected() {
                 .unwrap();
 
             // The connection still works after authenticating.
-            let session_id = authenticate_and_new_session(&cx, TEST_TOKEN).await;
+            let session_id = authenticate_and_new_session(&cx, TEST_API_KEY).await;
             assert!(!session_id.to_string().is_empty());
 
             Ok(())
@@ -1123,7 +1123,7 @@ async fn unauthenticated_session_methods_are_rejected() {
 
 #[serial]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn authenticate_rejects_bad_tokens() {
+async fn authenticate_rejects_bad_api_keys() {
     let env = start_test_env(vec![]).await;
     connect_collecting(&env.ws_url, |cx, _updates| {
         Box::pin(async move {
@@ -1132,7 +1132,7 @@ async fn authenticate_rejects_bad_tokens() {
                 .await
                 .unwrap();
 
-            // Wrong token.
+            // Wrong API key.
             let error = cx
                 .send_request(authenticate_request("wrong-token"))
                 .block_task()
@@ -1140,20 +1140,20 @@ async fn authenticate_rejects_bad_tokens() {
                 .unwrap_err();
             assert_eq!(error.code.value(), -32000);
             let data = error.data.as_ref().expect("error carries data");
-            assert_eq!(data["reason"], json!("invalid_token"));
+            assert_eq!(data["reason"], json!("invalid_api_key"));
 
-            // Missing token (no `_meta`).
+            // Missing API key (no `_meta`).
             let error = cx
-                .send_request(AuthenticateRequest::new(AuthMethodId::new("app-token")))
+                .send_request(AuthenticateRequest::new(AuthMethodId::new("app-api-key")))
                 .block_task()
                 .await
                 .unwrap_err();
             let data = error.data.as_ref().expect("error carries data");
-            assert_eq!(data["reason"], json!("missing_token"));
+            assert_eq!(data["reason"], json!("missing_api_key"));
 
             // Unknown method id.
             let mut meta = serde_json::Map::new();
-            meta.insert("token".to_string(), json!(TEST_TOKEN));
+            meta.insert("apiKey".to_string(), json!(TEST_API_KEY));
             let error = cx
                 .send_request(AuthenticateRequest::new(AuthMethodId::new("nope")).meta(meta))
                 .block_task()
@@ -1162,10 +1162,10 @@ async fn authenticate_rejects_bad_tokens() {
             let data = error.data.as_ref().expect("error carries data");
             assert_eq!(data["reason"], json!("unknown_auth_method"));
 
-            // The correct token still works afterwards, and the response
+            // The correct API key still works afterwards, and the response
             // confirms which app the connection bound to.
             let response = cx
-                .send_request(authenticate_request(TEST_TOKEN))
+                .send_request(authenticate_request(TEST_API_KEY))
                 .block_task()
                 .await
                 .unwrap();
@@ -1174,7 +1174,7 @@ async fn authenticate_rejects_bad_tokens() {
 
             // A second authenticate on the same connection is rejected.
             let error = cx
-                .send_request(authenticate_request(TEST_TOKEN))
+                .send_request(authenticate_request(TEST_API_KEY))
                 .block_task()
                 .await
                 .unwrap_err();
@@ -1201,8 +1201,8 @@ async fn sessions_are_isolated_between_apps() {
     }])
     .await;
     let apps = vec![
-        app_spec("app-a", "token-a", &base_url_a),
-        app_spec("app-b", "token-b", &base_url_b),
+        app_spec("app-a", "key-a", &base_url_a),
+        app_spec("app-b", "key-b", &base_url_b),
     ];
     let store = SqliteStore::memory();
     seed_apps(store.as_ref(), apps).await;
@@ -1214,7 +1214,7 @@ async fn sessions_are_isolated_between_apps() {
     connect_collecting(&ws_url, move |cx, _updates| {
         let captured = captured.clone();
         Box::pin(async move {
-            initialize_and_authenticate(&cx, "token-a").await;
+            initialize_and_authenticate(&cx, "key-a").await;
             let new = cx
                 .send_request(NewSessionRequest::new(std::env::temp_dir()))
                 .block_task()
@@ -1240,7 +1240,7 @@ async fn sessions_are_isolated_between_apps() {
     // makes cross-app access structurally impossible.
     connect_collecting(&ws_url, move |cx, _updates| {
         Box::pin(async move {
-            initialize_and_authenticate(&cx, "token-b").await;
+            initialize_and_authenticate(&cx, "key-b").await;
             let error = cx
                 .send_request(PromptRequest::new(
                     session_id.clone(),
@@ -1299,7 +1299,7 @@ async fn session_survives_reconnect_within_ttl() {
     connect_collecting(&env.ws_url, move |cx, _updates| {
         let captured = captured.clone();
         Box::pin(async move {
-            let session_id = authenticate_and_new_session(&cx, TEST_TOKEN).await;
+            let session_id = authenticate_and_new_session(&cx, TEST_API_KEY).await;
             *captured.lock().unwrap() = Some(session_id.clone());
             let response = cx
                 .send_request(PromptRequest::new(session_id, vec![text_block("turn one")]))
@@ -1318,7 +1318,7 @@ async fn session_survives_reconnect_within_ttl() {
     let session_id = session_id.lock().unwrap().clone().expect("captured");
     connect_collecting(&env.ws_url, move |cx, _updates| {
         Box::pin(async move {
-            initialize_and_authenticate(&cx, TEST_TOKEN).await;
+            initialize_and_authenticate(&cx, TEST_API_KEY).await;
             let response = cx
                 .send_request(PromptRequest::new(session_id, vec![text_block("turn two")]))
                 .block_task()
@@ -1355,7 +1355,7 @@ async fn session_history_survives_a_server_restart() {
         },
     ])
     .await;
-    let apps = vec![app_spec("test", TEST_TOKEN, &llm_base_url)];
+    let apps = vec![app_spec("test", TEST_API_KEY, &llm_base_url)];
     let db_dir = tempfile::tempdir().unwrap();
     let db_path = db_dir.path().join("sessions.db");
     let saved_id: Arc<Mutex<Option<SessionId>>> = Arc::new(Mutex::new(None));
@@ -1365,7 +1365,7 @@ async fn session_history_survives_a_server_restart() {
         |cx, _| {
             let saved = saved_id.clone();
             Box::pin(async move {
-                let session_id = authenticate_and_new_session(&cx, TEST_TOKEN).await;
+                let session_id = authenticate_and_new_session(&cx, TEST_API_KEY).await;
                 let response = cx
                     .send_request(PromptRequest::new(
                         session_id.clone(),
@@ -1406,7 +1406,7 @@ async fn session_history_survives_a_server_restart() {
     connect_collecting(&start_acp_server_with_db(db_path, vec![]).await, |cx, _| {
         let saved = saved_id.clone();
         Box::pin(async move {
-            initialize_and_authenticate(&cx, TEST_TOKEN).await;
+            initialize_and_authenticate(&cx, TEST_API_KEY).await;
             let session_id = saved
                 .lock()
                 .unwrap()

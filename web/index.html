@@ -37,7 +37,7 @@
     border-color: var(--accent);
   }
   #wsUrl { flex: 1 1 240px; min-width: 200px; }
-  #appToken { flex: 0 1 180px; }
+  #appApiKey { flex: 0 1 180px; }
   button {
     background: var(--accent); color: #fff; border: 0; border-radius: 6px;
     padding: 7px 14px; font-size: 13px; cursor: pointer;
@@ -216,7 +216,7 @@
 <header>
   <h1>harness-agent</h1>
   <input id="wsUrl" spellcheck="false" placeholder="ws://127.0.0.1:8080/acp">
-  <input id="appToken" type="password" placeholder="App Token" spellcheck="false">
+  <input id="appApiKey" type="password" placeholder="App API Key" spellcheck="false">
   <button id="connectBtn">连接</button>
   <span id="status" class="status">未连接</span>
 </header>
@@ -245,7 +245,7 @@ let lastAssistantEl = null;       // most recent assistant segment (for stop rea
 
 // ---- per-tab state -------------------------------------------------------
 // sessionStorage is scoped to this tab: separate windows never share a
-// session id, token or transcript. No cross-tab sync/broadcast is used.
+// session id, API key or transcript. No cross-tab sync/broadcast is used.
 const TAB_KEY = "harnessAgent.tab";
 let transcript = [];
 let restoring = false;
@@ -263,13 +263,13 @@ function saveTab() {
   try {
     sessionStorage.setItem(TAB_KEY, JSON.stringify({
       sessionId, transcript,
-      wsUrl: $("wsUrl").value, appToken: $("appToken").value,
+      wsUrl: $("wsUrl").value, appApiKey: $("appApiKey").value,
     }));
   } catch (_) { /* storage disabled or full: the demo still works */ }
 }
 const saved = loadTab();
 $("wsUrl").value = saved.wsUrl || "ws://127.0.0.1:8080/acp";
-$("appToken").value = saved.appToken || "";
+$("appApiKey").value = saved.appApiKey || "";
 sessionId = saved.sessionId || null;
 transcript = Array.isArray(saved.transcript) ? saved.transcript : [];
 needsTranscriptRender = transcript.length > 0;
@@ -697,8 +697,8 @@ function scheduleReconnect() {
 async function openConnection(reuse) {
   if (connecting) return;
   const url = $("wsUrl").value.trim();
-  const token = $("appToken").value;
-  if (!url || !token) { setStatus("请填写 WebSocket 地址和 App Token", "err"); return; }
+  const apiKey = $("appApiKey").value;
+  if (!url || !apiKey) { setStatus("请填写 WebSocket 地址和 App API Key", "err"); return; }
 
   connecting = true;
   intentionalClose = false;
@@ -727,8 +727,8 @@ async function openConnection(reuse) {
     try {
       await request("initialize", { protocolVersion: 1 });
       const auth = await request("authenticate", {
-        methodId: "app-token",
-        _meta: { token },
+        methodId: "app-api-key",
+        _meta: { apiKey },
       });
       const appId = auth && auth._meta ? auth._meta.appId : "?";
       if (!sessionId) {
@@ -911,7 +911,7 @@ input.addEventListener("keydown", (e) => {
 
 // Re-attach on reload. sessionStorage is per-tab, so each window keeps its
 // own session; there is deliberately no cross-tab coordination.
-if (sessionId && $("appToken").value) openConnection(true);
+if (sessionId && $("appApiKey").value) openConnection(true);
 </script>
 </body>
 </html>

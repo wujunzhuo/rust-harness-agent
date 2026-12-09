@@ -2,15 +2,17 @@
 """Add one tenant app to harness-agent's SQLite database.
 
 Usage:
-    python3 scripts/add_app.py DB ID TOKEN BASE_URL MODEL [options]
+    python3 scripts/add_app.py DB ID API_KEY BASE_URL MODEL [options]
 
 Example:
-    python3 scripts/add_app.py data/sessions.db local dev-token \
-        https://api.deepseek.com/v1 deepseek-chat --api-key sk-... \
+    python3 scripts/add_app.py data/sessions.db local dev-api-key \
+        https://api.deepseek.com/v1 deepseek-chat --llm-api-key sk-... \
         --context-json '{"modelWindow":131072,"maxOutputTokens":8192}'
 
 The config stored in the `apps.config` column uses the same camelCase field
-names as the wire format. Omitted fields use server defaults:
+names as the wire format. `apiKey` is the auth secret sent in
+`authenticate._meta.apiKey`; `llm.apiKey` is the provider Bearer key.
+Omitted fields use server defaults:
 
   llm.timeoutSecs             120   overall LLM deadline (seconds)
   toolTimeoutSecs             120   per tool call deadline (seconds)
@@ -43,7 +45,7 @@ from pathlib import Path
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS apps (
     id TEXT PRIMARY KEY,
-    token TEXT NOT NULL UNIQUE,
+    api_key TEXT NOT NULL UNIQUE,
     config TEXT NOT NULL
 );
 """
@@ -68,10 +70,10 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("db", type=Path, help="path to the server's SQLite file")
     parser.add_argument("id", help="unique app id; namespaces sessions")
-    parser.add_argument("token", help="shared secret sent in authenticate _meta.token")
+    parser.add_argument("api_key", help="shared secret sent in authenticate _meta.apiKey")
     parser.add_argument("base_url", help="OpenAI-compatible base URL, without /chat/completions")
     parser.add_argument("model", help="model name passed to the provider")
-    parser.add_argument("--api-key", default=None, help="Bearer token for the provider")
+    parser.add_argument("--llm-api-key", default=None, help="Bearer token for the LLM provider")
     parser.add_argument("--context-json", default=None, help="JSON object merged into context")
     parser.add_argument("--extra-json", default=None, help="JSON object merged into the app config")
     parser.add_argument("--system-prompt-file", type=Path, default=None)
@@ -92,17 +94,17 @@ def merge(target: dict, raw: str | None, label: str) -> None:
 
 def main() -> int:
     args = parse_args()
-    if not args.id or not args.token:
-        raise SystemExit("id and token must be non-empty")
+    if not args.id or not args.api_key:
+        raise SystemExit("id and API key must be non-empty")
 
     llm = {
         "baseUrl": args.base_url,
         "model": args.model,
     }
-    if args.api_key is not None:
-        llm["apiKey"] = args.api_key
+    if args.llm_api_key is not None:
+        llm["apiKey"] = args.llm_api_key
 
-    config: dict = {"id": args.id, "token": args.token, "llm": llm}
+    config: dict = {"id": args.id, "apiKey": args.api_key, "llm": llm}
     if args.system_prompt_file is not None:
         config["systemPrompt"] = args.system_prompt_file.read_text(encoding="utf-8")
     merge_context(config, args.context_json)
@@ -113,11 +115,11 @@ def main() -> int:
         conn.execute(SCHEMA)
         try:
             conn.execute(
-                "INSERT INTO apps(id, token, config) VALUES (?, ?, ?)",
-                (args.id, args.token, json.dumps(config, ensure_ascii=False)),
+                "INSERT INTO apps(id, api_key, config) VALUES (?, ?, ?)",
+                (args.id, args.api_key, json.dumps(config, ensure_ascii=False)),
             )
         except sqlite3.IntegrityError as exc:
-            raise SystemExit(f"app id or token already exists: {exc}") from exc
+            raise SystemExit(f"app id or API key already exists: {exc}") from exc
 
     print(f"added app '{args.id}' to {args.db}")
     return 0

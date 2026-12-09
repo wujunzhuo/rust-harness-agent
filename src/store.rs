@@ -56,7 +56,7 @@ impl From<oneshot::error::RecvError> for StoreError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppRow {
     pub id: String,
-    pub token: String,
+    pub api_key: String,
     pub config: String,
 }
 
@@ -100,7 +100,7 @@ pub trait Store: Send + Sync {
     /// All configured apps, sorted by id.
     async fn list_apps(&self) -> Result<Vec<AppRow>>;
 
-    /// Insert one app; fails if the id or token already exists.
+    /// Insert one app; fails if the id or API key already exists.
     async fn insert_app(&self, row: AppRow) -> Result<()>;
 
     async fn create(&self, app: &str, session: &str, last_seen_ms: i64) -> Result<()>;
@@ -396,7 +396,7 @@ fn init_schema(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS apps (
              id TEXT PRIMARY KEY,
-             token TEXT NOT NULL UNIQUE,
+             api_key TEXT NOT NULL UNIQUE,
              config TEXT NOT NULL
          );
          CREATE TABLE IF NOT EXISTS sessions (
@@ -433,11 +433,11 @@ fn run(mut conn: Connection, mut rx: mpsc::Receiver<Command>) -> Result<()> {
             Command::ListApps { reply } => {
                 let result = (|| -> Result<Vec<AppRow>> {
                     let mut stmt =
-                        conn.prepare("SELECT id, token, config FROM apps ORDER BY id")?;
+                        conn.prepare("SELECT id, api_key, config FROM apps ORDER BY id")?;
                     let rows = stmt.query_map([], |row| {
                         Ok(AppRow {
                             id: row.get(0)?,
-                            token: row.get(1)?,
+                            api_key: row.get(1)?,
                             config: row.get(2)?,
                         })
                     })?;
@@ -449,8 +449,8 @@ fn run(mut conn: Connection, mut rx: mpsc::Receiver<Command>) -> Result<()> {
             Command::InsertApp { row, reply } => {
                 let result = conn
                     .execute(
-                        "INSERT INTO apps(id, token, config) VALUES (?1, ?2, ?3)",
-                        params![row.id, row.token, row.config],
+                        "INSERT INTO apps(id, api_key, config) VALUES (?1, ?2, ?3)",
+                        params![row.id, row.api_key, row.config],
                     )
                     .map(|_| ())
                     .map_err(StoreError::from);
@@ -801,9 +801,9 @@ mod tests {
         let path = dir.path().join("apps.db");
         let row = AppRow {
             id: "local".into(),
-            token: "secret".into(),
+            api_key: "secret".into(),
             config:
-                r#"{"id":"local","token":"secret","llm":{"baseUrl":"http://x/v1","model":"m"}}"#
+                r#"{"id":"local","apiKey":"secret","llm":{"baseUrl":"http://x/v1","model":"m"}}"#
                     .into(),
         };
         {

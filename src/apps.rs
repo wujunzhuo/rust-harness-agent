@@ -4,7 +4,7 @@
 //! limits, iteration budget, system prompt). The table is re-read on every
 //! `authenticate` — nothing is cached, so edits apply to the next connection
 //! without a restart. Loading validates everything up front (unknown fields,
-//! duplicate ids/tokens, empty tokens) and fails loudly.
+//! duplicate ids/API keys, empty keys) and fails loudly.
 //! Use `scripts/add_app.py` to add an app; see README for the field format.
 
 use std::collections::HashSet;
@@ -26,8 +26,8 @@ use crate::tokens::TokenizerKind;
 pub struct LoadedApp {
     /// Tenant identifier (unique, stable; namespaces its sessions).
     pub id: String,
-    /// Shared secret presented in `authenticate`'s `_meta.token`.
-    pub token: String,
+    /// Shared secret presented in `authenticate`'s `_meta.apiKey`.
+    pub api_key: String,
     /// Runtime configuration for this app.
     pub config: AppConfig,
 }
@@ -42,7 +42,7 @@ impl AppsRegistry {
     /// Read and validate every row of the `apps` table.
     ///
     /// Fails loudly on: storage errors, malformed JSON, unknown fields, an
-    /// empty table, duplicate ids or tokens, and empty or missing tokens.
+    /// empty table, duplicate ids or API keys, and empty or missing API keys.
     pub async fn load_store(store: &dyn Store) -> Result<Self, AppsError> {
         let rows = store
             .list_apps()
@@ -65,7 +65,7 @@ impl AppsRegistry {
             return Err(AppsError::Empty);
         }
         let mut ids: HashSet<String> = HashSet::new();
-        let mut tokens: HashSet<String> = HashSet::new();
+        let mut api_keys: HashSet<String> = HashSet::new();
         let mut apps = Vec::with_capacity(entries.len());
         for entry in entries {
             let app = entry.id.clone();
@@ -78,25 +78,25 @@ impl AppsRegistry {
             if !ids.insert(app.clone()) {
                 return Err(AppsError::DuplicateId(app));
             }
-            let token = entry.resolve_token()?;
-            if !tokens.insert(token.clone()) {
-                return Err(AppsError::BadToken { app });
+            let api_key = entry.resolve_api_key()?;
+            if !api_keys.insert(api_key.clone()) {
+                return Err(AppsError::BadApiKey { app });
             }
             let config = entry.into_config()?;
             apps.push(LoadedApp {
                 id: app,
-                token,
+                api_key,
                 config,
             });
         }
         Ok(Self { apps })
     }
 
-    /// The app whose token matches `presented`.
-    pub fn find_by_token(&self, presented: &str) -> Option<&LoadedApp> {
+    /// The app whose API key matches `presented`.
+    pub fn find_by_api_key(&self, presented: &str) -> Option<&LoadedApp> {
         self.apps
             .iter()
-            .find(|app| token_equals(&app.token, presented))
+            .find(|app| api_key_equals(&app.api_key, presented))
     }
 }
 
@@ -114,8 +114,8 @@ pub enum AppsError {
     Empty,
     #[error("duplicate app id '{0}'")]
     DuplicateId(String),
-    #[error("app '{app}': token must be present, non-empty and unique")]
-    BadToken { app: String },
+    #[error("app '{app}': API key must be present, non-empty and unique")]
+    BadApiKey { app: String },
     #[error("app '{app}': {message}")]
     Invalid { app: String, message: String },
 }
@@ -128,8 +128,8 @@ pub enum AppsError {
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct AppEntryJson {
     id: String,
-    /// Shared secret presented in `authenticate`'s `_meta.token`.
-    token: Option<String>,
+    /// Shared secret presented in `authenticate`'s `_meta.apiKey`.
+    api_key: Option<String>,
     llm: LlmEntryJson,
     #[serde(default)]
     context: ContextEntryJson,
@@ -144,11 +144,11 @@ struct AppEntryJson {
 }
 
 impl AppEntryJson {
-    /// The app token: must be present and non-empty.
-    fn resolve_token(&self) -> Result<String, AppsError> {
-        match self.token.clone().filter(|t| !t.is_empty()) {
-            Some(token) => Ok(token),
-            None => Err(AppsError::BadToken {
+    /// The app API key: must be present and non-empty.
+    fn resolve_api_key(&self) -> Result<String, AppsError> {
+        match self.api_key.clone().filter(|k| !k.is_empty()) {
+            Some(api_key) => Ok(api_key),
+            None => Err(AppsError::BadApiKey {
                 app: self.id.clone(),
             }),
         }
@@ -332,13 +332,13 @@ fn valid_ratio(value: f64) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// Token comparison
+// API key comparison
 // ---------------------------------------------------------------------------
 
-/// Constant-time token comparison: the byte loop is branch-free so token
+/// Constant-time API key comparison: the byte loop is branch-free so key
 /// content does not influence timing. (A length mismatch returns early —
 /// leaking only the length, which is acceptable for shared secrets.)
-fn token_equals(expected: &str, presented: &str) -> bool {
+fn api_key_equals(expected: &str, presented: &str) -> bool {
     let (a, b) = (expected.as_bytes(), presented.as_bytes());
     if a.len() != b.len() {
         return false;
@@ -356,10 +356,10 @@ mod tests {
     use crate::store::{AppRow, SqliteStore};
     use serde_json::{Value, json};
 
-    fn entry_json(id: &str, token: &str) -> Value {
+    fn entry_json(id: &str, api_key: &str) -> Value {
         json!({
             "id": id,
-            "token": token,
+            "apiKey": api_key,
             "llm": { "baseUrl": "http://127.0.0.1:9/v1", "model": "m" },
         })
     }
@@ -368,7 +368,7 @@ mod tests {
         store
             .insert_app(AppRow {
                 id: entry["id"].as_str().unwrap_or("").to_string(),
-                token: entry["token"].as_str().unwrap_or("").to_string(),
+                api_key: entry["apiKey"].as_str().unwrap_or("").to_string(),
                 config: entry.to_string(),
             })
             .await
@@ -383,7 +383,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn valid_apps_load_and_find_by_token() {
+    async fn valid_apps_load_and_find_by_api_key() {
         let registry = load_from(vec![
             entry_json("acme", "secret-a"),
             entry_json("beta", "secret-b"),
@@ -392,11 +392,11 @@ mod tests {
         .expect("valid apps");
         assert_eq!(registry.apps.len(), 2);
         assert_eq!(registry.apps[0].id, "acme");
-        assert_eq!(registry.find_by_token("secret-a").unwrap().id, "acme");
-        assert_eq!(registry.find_by_token("secret-b").unwrap().id, "beta");
-        assert!(registry.find_by_token("secret-c").is_none());
+        assert_eq!(registry.find_by_api_key("secret-a").unwrap().id, "acme");
+        assert_eq!(registry.find_by_api_key("secret-b").unwrap().id, "beta");
+        assert!(registry.find_by_api_key("secret-c").is_none());
 
-        let acme = registry.find_by_token("secret-a").unwrap();
+        let acme = registry.find_by_api_key("secret-a").unwrap();
         assert_eq!(acme.config.llm_timeout, Duration::from_secs(120));
         assert_eq!(acme.config.tool_timeout, Duration::from_secs(120));
         assert_eq!(acme.config.max_tool_iterations, DEFAULT_MAX_TOOL_ITERATIONS);
@@ -509,7 +509,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn duplicate_id_and_token_are_rejected_by_storage() {
+    async fn duplicate_id_and_api_key_are_rejected_by_storage() {
         let store = SqliteStore::memory();
         insert(store.as_ref(), &entry_json("acme", "a"))
             .await
@@ -527,16 +527,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn empty_or_missing_token_is_rejected() {
+    async fn empty_or_missing_api_key_is_rejected() {
         assert!(matches!(
             load_from(vec![entry_json("a", "")]).await.unwrap_err(),
-            AppsError::BadToken { .. }
+            AppsError::BadApiKey { .. }
         ));
         let mut entry = entry_json("a", "x");
-        entry.as_object_mut().unwrap().remove("token");
+        entry.as_object_mut().unwrap().remove("apiKey");
         assert!(matches!(
             load_from(vec![entry]).await.unwrap_err(),
-            AppsError::BadToken { .. }
+            AppsError::BadApiKey { .. }
         ));
     }
 
@@ -546,7 +546,7 @@ mod tests {
         store
             .insert_app(AppRow {
                 id: "broken".into(),
-                token: "t".into(),
+                api_key: "t".into(),
                 config: "id: [unclosed".into(),
             })
             .await
@@ -563,11 +563,11 @@ mod tests {
     }
 
     #[test]
-    fn token_comparison_is_exact() {
-        assert!(token_equals("secret", "secret"));
-        assert!(!token_equals("secret", "Secret"));
-        assert!(!token_equals("secret", "secrett"));
-        assert!(!token_equals("secret", "secre"));
-        assert!(token_equals("", ""));
+    fn api_key_comparison_is_exact() {
+        assert!(api_key_equals("secret", "secret"));
+        assert!(!api_key_equals("secret", "Secret"));
+        assert!(!api_key_equals("secret", "secrett"));
+        assert!(!api_key_equals("secret", "secre"));
+        assert!(api_key_equals("", ""));
     }
 }

@@ -3,8 +3,8 @@
 //! `bash` runs server-side with **no approval flow** and is intentionally
 //! unsandboxed for now: commands run as plain subprocesses of the agent
 //! process with the agent's own permissions (see README's security notes).
-//! Each session gets its own temporary working directory, which is the cwd
-//! for its `bash` commands and is removed when the session ends.
+//! Each command runs in a fresh temporary directory created by the execution
+//! backend, which is removed when the command finishes.
 //!
 //! Model-facing presentation is embedded in the result text: `bash` returns
 //! labeled `exit_code`/`stdout`/`stderr` sections, and oversized output is
@@ -51,7 +51,7 @@ impl Tool for BashTool {
     }
 
     fn description(&self) -> &str {
-        "Run a shell command via bash in the session's working directory. \
+        "Run a shell command via bash in a fresh temporary directory. \
          Returns the exit code plus stdout and stderr. Commands run directly \
          on the server without sandboxing."
     }

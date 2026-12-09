@@ -43,7 +43,7 @@ impl AppsRegistry {
     ///
     /// Fails loudly on: storage errors, malformed JSON, unknown fields, an
     /// empty table, duplicate ids or tokens, and empty or missing tokens.
-    pub async fn load_store(store: &Store) -> Result<Self, AppsError> {
+    pub async fn load_store(store: &dyn Store) -> Result<Self, AppsError> {
         let rows = store
             .list_apps()
             .await
@@ -353,7 +353,7 @@ fn token_equals(expected: &str, presented: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::AppRow;
+    use crate::store::{AppRow, SqliteStore};
     use serde_json::{Value, json};
 
     fn entry_json(id: &str, token: &str) -> Value {
@@ -364,7 +364,7 @@ mod tests {
         })
     }
 
-    async fn insert(store: &Store, entry: &Value) -> Result<(), crate::store::StoreError> {
+    async fn insert(store: &dyn Store, entry: &Value) -> Result<(), crate::store::StoreError> {
         store
             .insert_app(AppRow {
                 id: entry["id"].as_str().unwrap_or("").to_string(),
@@ -375,11 +375,11 @@ mod tests {
     }
 
     async fn load_from(entries: Vec<Value>) -> Result<AppsRegistry, AppsError> {
-        let store = Store::memory();
+        let store = SqliteStore::memory();
         for entry in &entries {
-            insert(&store, entry).await.expect("insert app");
+            insert(store.as_ref(), entry).await.expect("insert app");
         }
-        AppsRegistry::load_store(&store).await
+        AppsRegistry::load_store(store.as_ref()).await
     }
 
     #[tokio::test]
@@ -510,10 +510,20 @@ mod tests {
 
     #[tokio::test]
     async fn duplicate_id_and_token_are_rejected_by_storage() {
-        let store = Store::memory();
-        insert(&store, &entry_json("acme", "a")).await.unwrap();
-        assert!(insert(&store, &entry_json("acme", "b")).await.is_err());
-        assert!(insert(&store, &entry_json("beta", "a")).await.is_err());
+        let store = SqliteStore::memory();
+        insert(store.as_ref(), &entry_json("acme", "a"))
+            .await
+            .unwrap();
+        assert!(
+            insert(store.as_ref(), &entry_json("acme", "b"))
+                .await
+                .is_err()
+        );
+        assert!(
+            insert(store.as_ref(), &entry_json("beta", "a"))
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
@@ -532,7 +542,7 @@ mod tests {
 
     #[tokio::test]
     async fn malformed_and_unknown_fields_are_parse_errors() {
-        let store = Store::memory();
+        let store = SqliteStore::memory();
         store
             .insert_app(AppRow {
                 id: "broken".into(),
@@ -542,7 +552,7 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(
-            AppsRegistry::load_store(&store).await.unwrap_err(),
+            AppsRegistry::load_store(store.as_ref()).await.unwrap_err(),
             AppsError::Parse { .. }
         ));
 

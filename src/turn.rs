@@ -98,11 +98,12 @@ pub async fn run_turn(
     session_id: &str,
     user_text: &str,
     bound: &BoundApp,
+    turn_id: u64,
     token: CancellationToken,
 ) -> Result<TurnOutcome, AgentError> {
     let app_id = bound.app_id.as_str();
     sessions
-        .append(app_id, session_id, ChatMessage::user(user_text))
+        .append(app_id, session_id, turn_id, ChatMessage::user(user_text))
         .await?;
     // Per-turn tool context: the app's tool registry and execution backend.
     let ctx = AppContext::with_execution(
@@ -236,7 +237,12 @@ pub async fn run_turn(
         // Final answer: no tool calls requested.
         if tool_calls.is_empty() {
             sessions
-                .append(app_id, &session_id.0, ChatMessage::assistant(content))
+                .append(
+                    app_id,
+                    &session_id.0,
+                    turn_id,
+                    ChatMessage::assistant(content),
+                )
                 .await?;
             return Ok(TurnOutcome::EndTurn);
         }
@@ -259,6 +265,7 @@ pub async fn run_turn(
             .append(
                 app_id,
                 &session_id.0,
+                turn_id,
                 ChatMessage::assistant_with_tool_calls(content, calls.clone()),
             )
             .await?;
@@ -284,7 +291,9 @@ pub async fn run_turn(
                     ChatMessage::tool(&call.id, &call.name, format!("error: {message}"))
                 }
             };
-            sessions.append(app_id, &session_id.0, message).await?;
+            sessions
+                .append(app_id, &session_id.0, turn_id, message)
+                .await?;
         }
     }
 

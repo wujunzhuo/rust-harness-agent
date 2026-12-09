@@ -11,7 +11,7 @@
   checkpoint 落库，断线和进程重启后（默认 7 天内）都能凭 id 续聊
 - 服务端 agent loop：流式 LLM → 并行执行工具 → 结果回灌，直到最终回复
 - 工具执行后端通过 `ExecutionBackend` 注入，默认 `SubprocessBackend` 仅供演示；可扩展为容器/远程沙箱服务
-- 取消时尽快停止工具执行；turn 未完全退出前 session 仍拒绝新 prompt，turn id 单调递增
+- 取消时尽快停止工具执行；turn 未完全退出前 session 仍拒绝新 prompt；turn id 在 session 内单调递增并随每条消息落库
 - 精确 token 预算、摘要 checkpoint、大窗口流式请求
 - 内置 `bash`
 
@@ -100,6 +100,23 @@ cargo run                               # 默认 127.0.0.1:8080
   checkpoint）→ 硬裁剪；SQLite 中的原始历史不变
 - 系统提示和最新一轮永不被静默截断；放不下时返回 `context_overflow`
 - 请求体按消息逐条流式拼装，支持 128k+ 上下文
+
+## 存储
+
+持久化通过 `Store` trait 抽象，`SqliteStore` 是当前唯一实现（单写入线程、
+FIFO、退出时 drain）。以后换后端只需实现该 trait，不需要改 session / app 逻辑。
+
+三个表：`apps`（app 配置）、`sessions`（checkpoint + `last_seen_ms`）、`messages`。
+`messages` 每行是一条消息，列有 `app_id`、`session_id`、`turn_id`、`seq`、
+`role`（`system` / `developer` / `user` / `assistant` / `tool`）、`content`、
+`tool_calls`（JSON 数组）、`tool_call_id`、`tool_name`、`created_at`。
+其中 `turn_id` 是 session 内从 1 递增的轮次号，同一轮的用户消息、工具调用、
+工具结果和最终回复共用它；`seq` 才是消息顺序号；`created_at` 是 ISO-8601 UTC
+文本（如 `2026-12-10T03:04:05.123Z`）。压缩/裁剪只影响发给模型的 prompt，
+库里的原始消息不变。
+
+旧版 `messages` 表（只有 `json` 列）不会自动迁移：升级前需手工删除它，
+`sessions` / `apps` 表保留。
 
 ## Web 演示页
 

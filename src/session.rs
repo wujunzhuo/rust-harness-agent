@@ -20,13 +20,12 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use serde_json::Value;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::context::{ChatMessage, INTERRUPTED_TURN_NOTICE, Role, SummaryCheckpoint};
-use crate::store::Store;
+use crate::store::{SqliteStore, Store, StoredMessage};
 
 /// Errors returned by [`SessionRegistry`].
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -39,11 +38,12 @@ pub enum SessionError {
     Storage(String),
 }
 
-/// Identity of a live prompt turn: a registry-wide increasing id plus its
-/// cancellation token. Process-local only.
+/// Identity of a live prompt turn: the persisted per-session turn number plus
+/// its cancellation token. The token is process-local; `turn_id` is shared by
+/// every message the turn appends.
 #[derive(Debug, Clone)]
 pub struct TurnHandle {
-    id: u64,
+    turn_id: u64,
     token: CancellationToken,
 }
 
@@ -51,13 +51,17 @@ impl TurnHandle {
     pub fn token(&self) -> &CancellationToken {
         &self.token
     }
+
+    /// 1-based turn number within the session, also stored on every message.
+    pub fn turn_id(&self) -> u64 {
+        self.turn_id
+    }
 }
 
 #[derive(Debug, Default)]
 struct RegistryInner {
     /// Live turns. A cancelled turn keeps its slot until its task ends.
     turns: HashMap<(String, String), TurnHandle>,
-    next_turn_id: u64,
     /// Sessions created by this process: their snapshots are never "recovered".
     created: HashSet<(String, String)>,
     /// Loaded sessions whose first snapshot has been checked already, so an
@@ -68,7 +72,7 @@ struct RegistryInner {
 /// Shared session registry. Cheap to clone (an `Arc`).
 #[derive(Clone)]
 pub struct SessionRegistry {
-    store: Arc<Store>,
+    store: Arc<dyn Store>,
     inner: Arc<Mutex<RegistryInner>>,
 }
 
@@ -87,11 +91,11 @@ impl std::fmt::Debug for SessionRegistry {
 impl SessionRegistry {
     /// In-memory storage: useful for tests and for running without a DB file.
     pub fn new() -> Self {
-        Self::with_store(Store::memory())
+        Self::with_store(SqliteStore::memory())
     }
 
-    /// Use a specific store handle (used by `ServerCtx::open`).
-    pub fn with_store(store: Arc<Store>) -> Self {
+    /// Use a specific store backend (used by `ServerCtx::open`).
+    pub fn with_store(store: Arc<dyn Store>) -> Self {
         Self {
             store,
             inner: Arc::new(Mutex::new(RegistryInner::default())),
@@ -100,7 +104,8 @@ impl SessionRegistry {
 
     /// Persistent storage in the SQLite file at `path`.
     pub fn open(path: &std::path::Path) -> Result<Self, SessionError> {
-        let store = Store::open(path).map_err(|err| SessionError::Storage(err.to_string()))?;
+        let store =
+            SqliteStore::open(path).map_err(|err| SessionError::Storage(err.to_string()))?;
         Ok(Self {
             store,
             inner: Arc::new(Mutex::new(RegistryInner::default())),
@@ -108,7 +113,7 @@ impl SessionRegistry {
     }
 
     /// Handle to the shared store (also used for the apps table).
-    pub fn store(&self) -> Arc<Store> {
+    pub fn store(&self) -> Arc<dyn Store> {
         self.store.clone()
     }
 
@@ -132,11 +137,14 @@ impl SessionRegistry {
         Ok(id)
     }
 
-    /// Append a message to a session's history and mark it active.
+    /// Append a message to a session's history and mark it active. All
+    /// messages of a turn share its `turn_id`; the store assigns `seq` and the
+    /// caller supplies the UTC creation time.
     pub async fn append(
         &self,
         app_id: &str,
         session_id: &str,
+        turn_id: u64,
         msg: ChatMessage,
     ) -> Result<(), SessionError> {
         let exists = self
@@ -147,10 +155,18 @@ impl SessionRegistry {
         if !exists {
             return Err(SessionError::NotFound(session_id.to_string()));
         }
-        let value =
-            serde_json::to_value(&msg).map_err(|err| SessionError::Storage(err.to_string()))?;
+        let stored = StoredMessage {
+            turn_id,
+            seq: 0, // assigned by the store
+            role: msg.role,
+            content: msg.content,
+            tool_calls: msg.tool_calls,
+            tool_call_id: msg.tool_call_id,
+            tool_name: msg.tool_name,
+            created_at: crate::store::utc_now(),
+        };
         self.store
-            .append(app_id, session_id, &value, now_millis())
+            .append(app_id, session_id, &stored, now_millis())
             .await
             .map_err(|err| SessionError::Storage(err.to_string()))
     }
@@ -209,7 +225,7 @@ impl SessionRegistry {
         session_id: &str,
         checkpoint: SummaryCheckpoint,
     ) -> Result<(), SessionError> {
-        let value = serde_json::to_value(&checkpoint)
+        let value = serde_json::to_string(&checkpoint)
             .map_err(|err| SessionError::Storage(err.to_string()))?;
         self.store
             .set_checkpoint(app_id, session_id, &value)
@@ -236,12 +252,15 @@ impl SessionRegistry {
         if inner.turns.contains_key(&key) {
             return Err(SessionError::TurnInProgress);
         }
-        inner.next_turn_id = inner
-            .next_turn_id
-            .checked_add(1)
-            .expect("turn id exhausted");
+        // The storage channel is FIFO: every message of an earlier turn is
+        // committed before this read is answered, so MAX(turn_id)+1 is safe.
+        let turn_id = self
+            .store
+            .next_turn_id(app_id, session_id)
+            .await
+            .map_err(|err| SessionError::Storage(err.to_string()))?;
         let turn = TurnHandle {
-            id: inner.next_turn_id,
+            turn_id,
             token: CancellationToken::new(),
         };
         inner.turns.insert(key, turn.clone());
@@ -259,7 +278,7 @@ impl SessionRegistry {
         if inner
             .turns
             .get(&key)
-            .is_some_and(|current| current.id == turn.id)
+            .is_some_and(|current| current.turn_id == turn.turn_id)
         {
             inner.turns.remove(&key);
         }
@@ -312,12 +331,19 @@ fn key(app_id: &str, session_id: &str) -> (String, String) {
     (app_id.to_string(), session_id.to_string())
 }
 
-fn decode_messages(messages: Vec<Value>) -> Option<Vec<ChatMessage>> {
-    messages
-        .into_iter()
-        .map(serde_json::from_value::<ChatMessage>)
-        .collect::<Result<Vec<_>, _>>()
-        .ok()
+fn decode_messages(messages: Vec<StoredMessage>) -> Option<Vec<ChatMessage>> {
+    Some(
+        messages
+            .into_iter()
+            .map(|stored| ChatMessage {
+                role: stored.role,
+                content: stored.content,
+                tool_calls: stored.tool_calls,
+                tool_call_id: stored.tool_call_id,
+                tool_name: stored.tool_name,
+            })
+            .collect(),
+    )
 }
 
 /// A turn that ended without a final answer leaves the history unbalanced.
@@ -327,7 +353,7 @@ fn interrupted_turn(messages: &[ChatMessage]) -> bool {
         Some(msg) => match msg.role {
             Role::User | Role::Tool => true,
             Role::Assistant => !msg.tool_calls.is_empty(),
-            Role::System => false,
+            Role::System | Role::Developer => false,
         },
     }
 }
@@ -358,19 +384,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn messages_carry_turn_id_seq_and_utc_timestamp() {
+        let store = SqliteStore::memory();
+        let registry = SessionRegistry::with_store(store.clone());
+        let id = registry.create(APP).await.unwrap();
+
+        let first = registry.begin_turn(APP, &id).await.unwrap();
+        assert_eq!(first.turn_id(), 1);
+        registry
+            .append(APP, &id, first.turn_id(), ChatMessage::user("q1"))
+            .await
+            .unwrap();
+        registry
+            .append(APP, &id, first.turn_id(), ChatMessage::assistant("a1"))
+            .await
+            .unwrap();
+        registry.end_turn(APP, &id, &first).await;
+
+        let second = registry.begin_turn(APP, &id).await.unwrap();
+        assert_eq!(second.turn_id(), 2);
+        registry
+            .append(APP, &id, second.turn_id(), ChatMessage::user("q2"))
+            .await
+            .unwrap();
+
+        let snapshot = store.snapshot(APP, &id).await.unwrap().unwrap();
+        assert_eq!(
+            snapshot
+                .messages
+                .iter()
+                .map(|m| m.turn_id)
+                .collect::<Vec<_>>(),
+            vec![1, 1, 2]
+        );
+        assert_eq!(
+            snapshot.messages.iter().map(|m| m.seq).collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+        assert!(
+            snapshot
+                .messages
+                .iter()
+                .all(|m| m.created_at.len() == 24 && m.created_at.ends_with('Z'))
+        );
+    }
+
+    #[tokio::test]
     async fn append_preserves_order() {
         let registry = SessionRegistry::new();
         let id = registry.create(APP).await.unwrap();
         registry
-            .append(APP, &id, ChatMessage::user("q1"))
+            .append(APP, &id, 1, ChatMessage::user("q1"))
             .await
             .unwrap();
         registry
-            .append(APP, &id, ChatMessage::assistant("a1"))
+            .append(APP, &id, 1, ChatMessage::assistant("a1"))
             .await
             .unwrap();
         registry
-            .append(APP, &id, ChatMessage::user("q2"))
+            .append(APP, &id, 1, ChatMessage::user("q2"))
             .await
             .unwrap();
         let history = registry.history(APP, &id).await.unwrap();
@@ -385,7 +457,9 @@ mod tests {
         let id = registry.create("app-a").await.unwrap();
         assert!(registry.history("app-b", &id).await.is_none());
         assert_eq!(
-            registry.append("app-b", &id, ChatMessage::user("x")).await,
+            registry
+                .append("app-b", &id, 1, ChatMessage::user("x"))
+                .await,
             Err(SessionError::NotFound(id.clone()))
         );
         assert!(registry.history("app-a", &id).await.is_some());
@@ -415,7 +489,9 @@ mod tests {
 
         // Appending to an unknown session is an error; rows are app-scoped.
         assert_eq!(
-            registry.append(APP, "nope", ChatMessage::user("x")).await,
+            registry
+                .append(APP, "nope", 1, ChatMessage::user("x"))
+                .await,
             Err(SessionError::NotFound("nope".into()))
         );
     }
@@ -424,7 +500,9 @@ mod tests {
     async fn unknown_session_errors() {
         let registry = SessionRegistry::new();
         assert_eq!(
-            registry.append(APP, "nope", ChatMessage::user("x")).await,
+            registry
+                .append(APP, "nope", 1, ChatMessage::user("x"))
+                .await,
             Err(SessionError::NotFound("nope".into()))
         );
         assert!(registry.history(APP, "nope").await.is_none());
@@ -459,9 +537,13 @@ mod tests {
             registry.begin_turn(APP, &id).await.unwrap_err(),
             SessionError::TurnInProgress
         );
+        registry
+            .append(APP, &id, first.turn_id(), ChatMessage::user("q"))
+            .await
+            .unwrap();
         registry.end_turn(APP, &id, &first).await;
         let second = registry.begin_turn(APP, &id).await.unwrap();
-        assert!(second.id > first.id);
+        assert!(second.turn_id() > first.turn_id());
     }
 
     #[tokio::test]
@@ -470,17 +552,26 @@ mod tests {
         let id = registry.create(APP).await.unwrap();
         let first = registry.begin_turn(APP, &id).await.unwrap();
         first.token().cancel();
+        registry
+            .append(APP, &id, first.turn_id(), ChatMessage::user("q1"))
+            .await
+            .unwrap();
         registry.end_turn(APP, &id, &first).await;
 
         let second = registry.begin_turn(APP, &id).await.unwrap();
-        assert!(second.id > first.id);
+        assert!(second.turn_id() > first.turn_id());
+        registry
+            .append(APP, &id, second.turn_id(), ChatMessage::user("q2"))
+            .await
+            .unwrap();
+        // Stale end_turn must not clear the newer turn's slot.
         registry.end_turn(APP, &id, &first).await;
         assert_eq!(
             registry.begin_turn(APP, &id).await.unwrap_err(),
             SessionError::TurnInProgress
         );
         registry.end_turn(APP, &id, &second).await;
-        assert!(registry.begin_turn(APP, &id).await.unwrap().id > second.id);
+        assert!(registry.begin_turn(APP, &id).await.unwrap().turn_id() > second.turn_id());
     }
 
     #[tokio::test]
@@ -533,7 +624,7 @@ mod tests {
             let registry = SessionRegistry::open(&path).unwrap();
             let id = registry.create(APP).await.unwrap();
             registry
-                .append(APP, &id, ChatMessage::user("before restart"))
+                .append(APP, &id, 1, ChatMessage::user("before restart"))
                 .await
                 .unwrap();
             registry
@@ -565,7 +656,7 @@ mod tests {
             let id = registry.create(APP).await.unwrap();
             // A crash after the user message but before the answer.
             registry
-                .append(APP, &id, ChatMessage::user("unanswered"))
+                .append(APP, &id, 1, ChatMessage::user("unanswered"))
                 .await
                 .unwrap();
             registry.close().await.unwrap();

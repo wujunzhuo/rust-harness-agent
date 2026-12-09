@@ -34,7 +34,7 @@ use agent_client_protocol_http::{AcpHttpServer, HttpClient};
 use serial_test::serial;
 
 use harness_agent::agent::{ServerCtx, build_agent};
-use harness_agent::store::{AppRow, Store};
+use harness_agent::store::{AppRow, SqliteStore, Store};
 
 // ---------------------------------------------------------------------------
 // Mock OpenAI-compatible LLM server
@@ -263,7 +263,7 @@ fn app_spec(id: &str, token: &str, base_url: &str) -> Value {
 }
 
 /// Insert app rows into a store. JSON is the wire format kept in SQLite.
-async fn seed_apps(store: &Store, apps: Vec<Value>) {
+async fn seed_apps(store: &dyn Store, apps: Vec<Value>) {
     for app in apps {
         store
             .insert_app(AppRow {
@@ -278,8 +278,12 @@ async fn seed_apps(store: &Store, apps: Vec<Value>) {
 
 async fn start_test_env(script: Vec<Scripted>) -> TestEnv {
     let (llm_base_url, mock) = start_mock_llm(script).await;
-    let store = Store::memory();
-    seed_apps(&store, vec![app_spec("test", TEST_TOKEN, &llm_base_url)]).await;
+    let store = SqliteStore::memory();
+    seed_apps(
+        store.as_ref(),
+        vec![app_spec("test", TEST_TOKEN, &llm_base_url)],
+    )
+    .await;
     let ws_url = start_acp_server(store).await;
     TestEnv { ws_url, mock }
 }
@@ -289,8 +293,8 @@ async fn start_test_env_with_timeout(script: Vec<Scripted>, timeout_secs: u64) -
     let (llm_base_url, mock) = start_mock_llm(script).await;
     let mut spec = app_spec("test", TEST_TOKEN, &llm_base_url);
     spec["llm"]["timeoutSecs"] = json!(timeout_secs);
-    let store = Store::memory();
-    seed_apps(&store, vec![spec]).await;
+    let store = SqliteStore::memory();
+    seed_apps(store.as_ref(), vec![spec]).await;
     let ws_url = start_acp_server(store).await;
     TestEnv { ws_url, mock }
 }
@@ -314,12 +318,12 @@ async fn start_mock_llm(script: Vec<Scripted>) -> (String, MockLlm) {
 /// ACP server with a specific SQLite store, for restart-recovery tests.
 async fn start_acp_server_with_db(db_path: PathBuf, apps: Vec<Value>) -> String {
     let server = ServerCtx::open(Duration::from_secs(900), &db_path).unwrap();
-    seed_apps(&server.store, apps).await;
+    seed_apps(server.store.as_ref(), apps).await;
     spawn_acp_server(server).await
 }
 
 /// Start the ACP server with an in-memory store (like main.rs, minus the file).
-async fn start_acp_server(store: Arc<Store>) -> String {
+async fn start_acp_server(store: Arc<dyn Store>) -> String {
     spawn_acp_server(ServerCtx::with_store(store, Duration::from_secs(900))).await
 }
 
@@ -968,8 +972,8 @@ async fn context_compression_summarizes_old_turns_into_a_checkpoint() {
             "summaryMaxTokens": 100
         }
     })];
-    let store = Store::memory();
-    seed_apps(&store, apps).await;
+    let store = SqliteStore::memory();
+    seed_apps(store.as_ref(), apps).await;
     let ws_url = start_acp_server(store).await;
     let env = TestEnv { ws_url, mock };
 
@@ -1199,8 +1203,8 @@ async fn sessions_are_isolated_between_apps() {
         app_spec("app-a", "token-a", &base_url_a),
         app_spec("app-b", "token-b", &base_url_b),
     ];
-    let store = Store::memory();
-    seed_apps(&store, apps).await;
+    let store = SqliteStore::memory();
+    seed_apps(store.as_ref(), apps).await;
     let ws_url = start_acp_server(store).await;
 
     // App A: create a session and run one turn.

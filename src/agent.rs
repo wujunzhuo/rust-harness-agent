@@ -37,7 +37,7 @@ use crate::error::AgentError;
 use crate::execution::{ExecutionBackend, SubprocessBackend};
 use crate::llm::LlmClient;
 use crate::session::{SessionError, SessionRegistry};
-use crate::store::Store;
+use crate::store::{SqliteStore, Store};
 use crate::tools::ToolRegistry;
 use crate::turn;
 
@@ -53,7 +53,7 @@ type AppSemaphoreRegistry = Arc<Mutex<HashMap<String, (usize, Arc<tokio::sync::S
 pub struct ServerCtx {
     /// SQLite store holding apps and sessions. The apps table is re-read on
     /// every `authenticate`, so edits apply to the next connection.
-    pub store: Arc<Store>,
+    pub store: Arc<dyn Store>,
     /// Process-level session registry (app-scoped keys, TTL expiry).
     pub sessions: SessionRegistry,
     /// How long an idle session survives before the GC drops it.
@@ -66,11 +66,11 @@ pub struct ServerCtx {
 
 impl ServerCtx {
     pub fn new(session_ttl: Duration) -> Self {
-        Self::with_store(Store::memory(), session_ttl)
+        Self::with_store(SqliteStore::memory(), session_ttl)
     }
 
-    /// Use a shared store (tests and direct wiring).
-    pub fn with_store(store: Arc<Store>, session_ttl: Duration) -> Self {
+    /// Use a shared store backend (tests and direct wiring).
+    pub fn with_store(store: Arc<dyn Store>, session_ttl: Duration) -> Self {
         Self {
             sessions: SessionRegistry::with_store(store.clone()),
             session_ttl,
@@ -303,7 +303,7 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
 
                 // Re-read the apps table now: hot reload — edits apply to the
                 // next connection without a restart.
-                let registry = match AppsRegistry::load_store(&auth_server.store).await {
+                let registry = match AppsRegistry::load_store(auth_server.store.as_ref()).await {
                     Ok(registry) => registry,
                     Err(err) => {
                         tracing::error!(err = %err, "config load failed during authenticate");
@@ -439,6 +439,7 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
                         &task_session_id,
                         &text,
                         &task_bound,
+                        task_turn.turn_id(),
                         task_token,
                     )
                     .await;

@@ -47,9 +47,38 @@ pub const INTERRUPTED_TURN_NOTICE: &str =
 #[serde(rename_all = "snake_case")]
 pub enum Role {
     System,
+    Developer,
     User,
     Assistant,
     Tool,
+}
+
+impl Role {
+    /// Lowercase name used in the `messages.role` column.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Developer => "developer",
+            Self::User => "user",
+            Self::Assistant => "assistant",
+            Self::Tool => "tool",
+        }
+    }
+}
+
+impl std::str::FromStr for Role {
+    type Err = String;
+
+    fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
+        match value {
+            "system" => Ok(Self::System),
+            "developer" => Ok(Self::Developer),
+            "user" => Ok(Self::User),
+            "assistant" => Ok(Self::Assistant),
+            "tool" => Ok(Self::Tool),
+            other => Err(format!("unknown role: {other}")),
+        }
+    }
 }
 
 /// One tool invocation requested by the model.
@@ -92,6 +121,10 @@ impl ChatMessage {
 
     pub fn system(content: impl Into<String>) -> Self {
         Self::new(Role::System, content.into())
+    }
+
+    pub fn developer(content: impl Into<String>) -> Self {
+        Self::new(Role::Developer, content.into())
     }
 
     pub fn user(content: impl Into<String>) -> Self {

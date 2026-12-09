@@ -206,6 +206,7 @@ fn classify_transport(err: reqwest::Error) -> AgentError {
 pub fn message_to_wire(msg: &ChatMessage) -> Value {
     match msg.role {
         Role::System => json!({ "role": "system", "content": msg.content }),
+        Role::Developer => json!({ "role": "developer", "content": msg.content }),
         Role::User => json!({ "role": "user", "content": msg.content }),
         Role::Assistant => {
             if msg.tool_calls.is_empty() {

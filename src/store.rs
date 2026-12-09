@@ -1,19 +1,25 @@
-//! SQLite-backed session storage.
+//! Storage interface and its SQLite implementation.
 //!
-//! One dedicated thread owns the `rusqlite::Connection` and consumes commands
-//! from a bounded channel. Writes are fire-and-forget but stay ordered by the
-//! channel; reads carry a oneshot reply. This gives a single writer without
-//! putting SQLite locks inside the async runtime. `close()` queues a shutdown
-//! command and joins the thread, draining everything sent before it.
+//! [`Store`] is the interface used by the rest of the server, so persistence
+//! can be swapped out without touching sessions or tools. [`SqliteStore`] is
+//! the current implementation: one dedicated thread owns the
+//! `rusqlite::Connection` and consumes commands from a bounded channel. Writes
+//! are fire-and-forget but FIFO-ordered; reads carry oneshot replies.
+//! `close()` queues a shutdown command and joins the thread, draining
+//! everything sent before it.
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
+use std::time::{SystemTime, UNIX_EPOCH};
 
+use async_trait::async_trait;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
 use thiserror::Error;
 use tokio::sync::{mpsc, oneshot};
+
+use crate::context::{Role, ToolCallRequest};
 
 /// Result alias for storage operations.
 pub type Result<T> = std::result::Result<T, StoreError>;
@@ -27,6 +33,8 @@ pub enum StoreError {
     Sqlite(#[from] rusqlite::Error),
     #[error("JSON error: {0}")]
     Json(#[from] serde_json::Error),
+    #[error("invalid stored value: {0}")]
+    Decode(String),
     #[error("storage channel closed")]
     Channel,
 }
@@ -52,13 +60,77 @@ pub struct AppRow {
     pub config: String,
 }
 
+/// One message as it is stored: the same fields as
+/// [`crate::context::ChatMessage`] plus the turn it belongs to and a UTC
+/// creation timestamp. `seq` is assigned by the store on append.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoredMessage {
+    /// 1-based number of the user turn inside the session.
+    pub turn_id: u64,
+    /// Per-session message order, assigned by the store.
+    pub seq: i64,
+    pub role: Role,
+    pub content: String,
+    pub tool_calls: Vec<ToolCallRequest>,
+    pub tool_call_id: Option<String>,
+    pub tool_name: Option<String>,
+    /// ISO-8601 UTC, e.g. `2026-12-10T03:04:05.123Z`.
+    pub created_at: String,
+}
+
 /// Consistent view of a session's history and checkpoint.
 #[derive(Debug, Clone)]
 pub struct Snapshot {
-    /// Serialized [`crate::context::ChatMessage`] values, in order.
-    pub messages: Vec<Value>,
+    pub messages: Vec<StoredMessage>,
     /// Serialized [`crate::context::SummaryCheckpoint`], if any.
     pub checkpoint: Option<Value>,
+}
+
+/// Backend-independent storage interface.
+///
+/// All methods take `&self` so this is usable as `Arc<dyn Store>`. Writes are
+/// ordered by call order but need not be acknowledged on commit; reads are
+/// answered after prior writes have been applied.
+#[async_trait]
+pub trait Store: Send + Sync {
+    /// All configured apps, sorted by id.
+    async fn list_apps(&self) -> Result<Vec<AppRow>>;
+
+    /// Insert one app; fails if the id or token already exists.
+    async fn insert_app(&self, row: AppRow) -> Result<()>;
+
+    async fn create(&self, app: &str, session: &str, last_seen_ms: i64) -> Result<()>;
+
+    async fn append(
+        &self,
+        app: &str,
+        session: &str,
+        message: &StoredMessage,
+        last_seen_ms: i64,
+    ) -> Result<()>;
+
+    /// Next 1-based turn number for a session (max stored turn_id + 1).
+    async fn next_turn_id(&self, app: &str, session: &str) -> Result<u64>;
+
+    async fn set_checkpoint(&self, app: &str, session: &str, json: &str) -> Result<()>;
+
+    async fn snapshot(&self, app: &str, session: &str) -> Result<Option<Snapshot>>;
+
+    async fn exists(&self, app: &str, session: &str) -> Result<bool>;
+
+    async fn touch(&self, app: &str, session: &str, last_seen_ms: i64) -> Result<()>;
+
+    /// Delete sessions idle longer than `ttl`, skipping sessions with a live
+    /// turn. Returns the deleted keys.
+    async fn evict_expired(
+        &self,
+        now_ms: i64,
+        ttl_ms: i64,
+        live: Vec<(String, String)>,
+    ) -> Result<Vec<(String, String)>>;
+
+    /// Drain queued writes and stop the backing worker, if any.
+    async fn close(&self) -> Result<()>;
 }
 
 enum Command {
@@ -77,8 +149,13 @@ enum Command {
     Append {
         app: String,
         session: String,
-        json: String,
+        message: StoredMessage,
         last_seen_ms: i64,
+    },
+    NextTurnId {
+        app: String,
+        session: String,
+        reply: oneshot::Sender<Result<u64>>,
     },
     SetCheckpoint {
         app: String,
@@ -109,21 +186,20 @@ enum Command {
     Shutdown,
 }
 
-/// Clonable handle to the storage thread.
-pub struct Store {
+/// Clonable handle to the SQLite writer thread.
+pub struct SqliteStore {
     tx: mpsc::Sender<Command>,
     handle: Mutex<Option<JoinHandle<Result<()>>>>,
 }
 
-impl Store {
+impl SqliteStore {
     /// Open (or create) the SQLite file at `path` and start the writer thread.
     pub fn open(path: &Path) -> Result<Arc<Self>> {
         let conn = Connection::open(path).map_err(|err| StoreError::Open(err.to_string()))?;
         Self::from_connection(conn)
     }
 
-    /// Storage backed by an in-memory SQLite database. Used by tests and by
-    /// the no-persistence mode of [`crate::session::SessionRegistry`].
+    /// Storage backed by an in-memory SQLite database.
     pub fn memory() -> Arc<Self> {
         let conn = Connection::open_in_memory().expect("open in-memory sqlite");
         Self::from_connection(conn).expect("initialize in-memory sqlite")
@@ -154,61 +230,62 @@ impl Store {
         self.send(make(reply)).await?;
         rx.await?
     }
+}
 
-    /// All configured apps, sorted by id.
-    pub async fn list_apps(&self) -> Result<Vec<AppRow>> {
+#[async_trait]
+impl Store for SqliteStore {
+    async fn list_apps(&self) -> Result<Vec<AppRow>> {
         self.read(|reply| Command::ListApps { reply }).await
     }
 
-    /// Insert one app; fails if the id or token already exists.
-    pub async fn insert_app(&self, row: AppRow) -> Result<()> {
+    async fn insert_app(&self, row: AppRow) -> Result<()> {
         self.read(|reply| Command::InsertApp { row, reply }).await
     }
 
-    pub async fn create(&self, app: &str, session: &str, now_ms: i64) -> Result<()> {
+    async fn create(&self, app: &str, session: &str, last_seen_ms: i64) -> Result<()> {
         self.send(Command::Create {
             app: app.into(),
             session: session.into(),
-            last_seen_ms: now_ms,
+            last_seen_ms,
         })
         .await
     }
 
-    pub async fn append(
+    async fn append(
         &self,
         app: &str,
         session: &str,
-        message: &Value,
-        now_ms: i64,
+        message: &StoredMessage,
+        last_seen_ms: i64,
     ) -> Result<()> {
         self.send(Command::Append {
             app: app.into(),
             session: session.into(),
-            json: message.to_string(),
-            last_seen_ms: now_ms,
+            message: message.clone(),
+            last_seen_ms,
         })
         .await
     }
 
-    pub async fn set_checkpoint(&self, app: &str, session: &str, checkpoint: &Value) -> Result<()> {
+    async fn next_turn_id(&self, app: &str, session: &str) -> Result<u64> {
+        self.read(|reply| Command::NextTurnId {
+            app: app.into(),
+            session: session.into(),
+            reply,
+        })
+        .await
+    }
+
+    async fn set_checkpoint(&self, app: &str, session: &str, json: &str) -> Result<()> {
         self.send(Command::SetCheckpoint {
             app: app.into(),
             session: session.into(),
-            json: checkpoint.to_string(),
+            json: json.into(),
         })
         .await
     }
 
-    pub async fn touch(&self, app: &str, session: &str, now_ms: i64) -> Result<()> {
-        self.send(Command::Touch {
-            app: app.into(),
-            session: session.into(),
-            last_seen_ms: now_ms,
-        })
-        .await
-    }
-
-    pub async fn snapshot(&self, app: &str, session: &str) -> Result<Option<Snapshot>> {
+    async fn snapshot(&self, app: &str, session: &str) -> Result<Option<Snapshot>> {
         self.read(|reply| Command::Snapshot {
             app: app.into(),
             session: session.into(),
@@ -217,7 +294,7 @@ impl Store {
         .await
     }
 
-    pub async fn exists(&self, app: &str, session: &str) -> Result<bool> {
+    async fn exists(&self, app: &str, session: &str) -> Result<bool> {
         self.read(|reply| Command::Exists {
             app: app.into(),
             session: session.into(),
@@ -226,9 +303,16 @@ impl Store {
         .await
     }
 
-    /// Delete rows idle longer than `ttl`, skipping sessions with a live turn.
-    /// Returns the deleted keys.
-    pub async fn evict_expired(
+    async fn touch(&self, app: &str, session: &str, last_seen_ms: i64) -> Result<()> {
+        self.send(Command::Touch {
+            app: app.into(),
+            session: session.into(),
+            last_seen_ms,
+        })
+        .await
+    }
+
+    async fn evict_expired(
         &self,
         now_ms: i64,
         ttl_ms: i64,
@@ -243,8 +327,7 @@ impl Store {
         .await
     }
 
-    /// Drain the queue and join the writer thread. Safe to call on any clone.
-    pub async fn close(&self) -> Result<()> {
+    async fn close(&self) -> Result<()> {
         let handle = self.handle.lock().unwrap().take();
         if let Some(handle) = handle {
             let _ = self.send(Command::Shutdown).await;
@@ -264,7 +347,48 @@ fn now_ms() -> i64 {
         .as_millis() as i64
 }
 
+/// Current wall-clock time in milliseconds, used for persisted `last_seen`.
+pub fn now_millis() -> i64 {
+    now_ms()
+}
+
+/// Current UTC time as ISO-8601 with millisecond precision, e.g.
+/// `2026-12-10T03:04:05.123Z`.
+pub fn utc_now() -> String {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let secs = now.as_secs() as i64;
+    let millis = now.subsec_millis();
+    let days = secs.div_euclid(86_400);
+    let seconds_of_day = secs.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{millis:03}Z",
+        seconds_of_day / 3_600,
+        (seconds_of_day % 3_600) / 60,
+        seconds_of_day % 60
+    )
+}
+
+/// Days since 1970-01-01 -> (year, month, day), proleptic Gregorian.
+/// Howard Hinnant's `civil_from_days` algorithm.
+fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097; // [0, 146096]
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
+    let year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
+    let mp = (5 * doy + 2) / 153; // [0, 11]
+    let day = doy - (153 * mp + 2) / 5 + 1; // [1, 31]
+    let month = mp + if mp < 10 { 3 } else { -9 }; // [1, 12]
+    (year + i64::from(month <= 2), month, day)
+}
+
 fn init_schema(conn: &Connection) -> Result<()> {
+    // Schema creation only; converting an old database is a one-off manual
+    // action, not something the server does at startup.
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS apps (
              id TEXT PRIMARY KEY,
@@ -281,11 +405,19 @@ fn init_schema(conn: &Connection) -> Result<()> {
          CREATE TABLE IF NOT EXISTS messages (
              app_id TEXT NOT NULL,
              session_id TEXT NOT NULL,
+             turn_id INTEGER NOT NULL,
              seq INTEGER NOT NULL,
-             json TEXT NOT NULL,
+             role TEXT NOT NULL,
+             content TEXT NOT NULL,
+             tool_calls TEXT,
+             tool_call_id TEXT,
+             tool_name TEXT,
+             created_at TEXT NOT NULL,
              PRIMARY KEY (app_id, session_id, seq)
          );
-         CREATE INDEX IF NOT EXISTS sessions_last_seen ON sessions(last_seen_ms);",
+         CREATE INDEX IF NOT EXISTS sessions_last_seen ON sessions(last_seen_ms);
+         CREATE INDEX IF NOT EXISTS messages_turn
+             ON messages(app_id, session_id, turn_id);",
     )?;
     Ok(())
 }
@@ -333,7 +465,7 @@ fn run(mut conn: Connection, mut rx: mpsc::Receiver<Command>) -> Result<()> {
             Command::Append {
                 app,
                 session,
-                json,
+                message,
                 last_seen_ms,
             } => {
                 let tx = conn.transaction()?;
@@ -344,8 +476,21 @@ fn run(mut conn: Connection, mut rx: mpsc::Receiver<Command>) -> Result<()> {
                     |row| row.get(0),
                 )?;
                 tx.execute(
-                    "INSERT INTO messages(app_id, session_id, seq, json) VALUES (?1, ?2, ?3, ?4)",
-                    params![app, session, seq, json],
+                    "INSERT INTO messages(app_id, session_id, turn_id, seq, role, content,
+                                          tool_calls, tool_call_id, tool_name, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                    params![
+                        app,
+                        session,
+                        message.turn_id,
+                        seq,
+                        message.role.as_str(),
+                        message.content,
+                        serde_json::to_string(&message.tool_calls)?,
+                        message.tool_call_id,
+                        message.tool_name,
+                        message.created_at,
+                    ],
                 )?;
                 tx.execute(
                     "UPDATE sessions SET last_seen_ms = ?3
@@ -354,21 +499,26 @@ fn run(mut conn: Connection, mut rx: mpsc::Receiver<Command>) -> Result<()> {
                 )?;
                 tx.commit()?;
             }
+            Command::NextTurnId {
+                app,
+                session,
+                reply,
+            } => {
+                let result = (|| -> Result<u64> {
+                    let next: i64 = conn.query_row(
+                        "SELECT COALESCE(MAX(turn_id), 0) + 1 FROM messages
+                         WHERE app_id = ?1 AND session_id = ?2",
+                        params![app, session],
+                        |row| row.get(0),
+                    )?;
+                    Ok(next.max(0) as u64)
+                })();
+                let _ = reply.send(result);
+            }
             Command::SetCheckpoint { app, session, json } => {
                 conn.execute(
                     "UPDATE sessions SET checkpoint = ?3 WHERE app_id = ?1 AND session_id = ?2",
                     params![app, session, json],
-                )?;
-            }
-            Command::Touch {
-                app,
-                session,
-                last_seen_ms,
-            } => {
-                conn.execute(
-                    "UPDATE sessions SET last_seen_ms = ?3
-                     WHERE app_id = ?1 AND session_id = ?2",
-                    params![app, session, last_seen_ms],
                 )?;
             }
             Command::Snapshot {
@@ -394,6 +544,17 @@ fn run(mut conn: Connection, mut rx: mpsc::Receiver<Command>) -> Result<()> {
                     .map(|row| row.is_some())
                     .map_err(StoreError::from);
                 let _ = reply.send(result);
+            }
+            Command::Touch {
+                app,
+                session,
+                last_seen_ms,
+            } => {
+                conn.execute(
+                    "UPDATE sessions SET last_seen_ms = ?3
+                     WHERE app_id = ?1 AND session_id = ?2",
+                    params![app, session, last_seen_ms],
+                )?;
             }
             Command::EvictExpired {
                 now_ms,
@@ -430,11 +591,41 @@ fn snapshot(conn: &mut Connection, app: &str, session: &str) -> Result<Option<Sn
         params![app, session],
         |row| row.get::<_, Option<String>>(0),
     )?;
-    let mut stmt =
-        tx.prepare("SELECT json FROM messages WHERE app_id = ?1 AND session_id = ?2 ORDER BY seq")?;
+    let mut stmt = tx.prepare(
+        "SELECT turn_id, seq, role, content, tool_calls, tool_call_id, tool_name, created_at
+         FROM messages WHERE app_id = ?1 AND session_id = ?2 ORDER BY seq",
+    )?;
     let mut messages = Vec::new();
-    for row in stmt.query_map(params![app, session], |row| row.get::<_, String>(0))? {
-        messages.push(serde_json::from_str::<Value>(&row?)?);
+    for row in stmt.query_map(params![app, session], |row| {
+        let role: Role = row.get::<_, String>(2)?.parse().map_err(|err: String| {
+            rusqlite::Error::FromSqlConversionFailure(
+                2,
+                rusqlite::types::Type::Text,
+                Box::new(StoreError::Decode(err)),
+            )
+        })?;
+        let tool_calls: Vec<ToolCallRequest> = match row.get::<_, Option<String>>(4)? {
+            Some(raw) if !raw.is_empty() => serde_json::from_str(&raw).map_err(|err| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    4,
+                    rusqlite::types::Type::Text,
+                    Box::new(err),
+                )
+            })?,
+            _ => Vec::new(),
+        };
+        Ok(StoredMessage {
+            turn_id: row.get(0)?,
+            seq: row.get(1)?,
+            role,
+            content: row.get(3)?,
+            tool_calls,
+            tool_call_id: row.get(5)?,
+            tool_name: row.get(6)?,
+            created_at: row.get(7)?,
+        })
+    })? {
+        messages.push(row?);
     }
     drop(stmt);
     tx.commit()?;
@@ -479,51 +670,114 @@ fn evict_expired(
     Ok(expired)
 }
 
-/// Current wall-clock time in milliseconds, used for persisted `last_seen`.
-pub fn now_millis() -> i64 {
-    now_ms()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::context::{ChatMessage, ToolCallRequest};
+
+    fn message(turn_id: u64, role: Role, content: &str) -> StoredMessage {
+        StoredMessage {
+            turn_id,
+            seq: 0,
+            role,
+            content: content.into(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            tool_name: None,
+            created_at: utc_now(),
+        }
+    }
+
+    #[test]
+    fn utc_now_is_iso8601_utc() {
+        let stamp = utc_now();
+        assert_eq!(stamp.len(), 24);
+        assert!(stamp.ends_with('Z'));
+        assert_eq!(stamp.as_bytes()[4], b'-');
+        assert_eq!(stamp.as_bytes()[7], b'-');
+        assert_eq!(stamp.as_bytes()[10], b'T');
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
+        assert_eq!(civil_from_days(20_454), (2026, 1, 1));
+    }
 
     #[tokio::test]
     async fn writes_are_visible_in_order_and_survive_a_new_handle() {
-        let store = Store::memory();
+        let store = SqliteStore::memory();
         store.create("app", "s1", now_ms()).await.unwrap();
         store
-            .append(
-                "app",
-                "s1",
-                &serde_json::json!({"role": "user", "content": "hi"}),
-                now_ms(),
-            )
+            .append("app", "s1", &message(1, Role::User, "hi"), now_ms())
             .await
             .unwrap();
         store
-            .append(
-                "app",
-                "s1",
-                &serde_json::json!({"role": "assistant", "content": "yo"}),
-                now_ms(),
-            )
+            .append("app", "s1", &message(1, Role::Assistant, "yo"), now_ms())
             .await
             .unwrap();
         store
-            .set_checkpoint(
-                "app",
-                "s1",
-                &serde_json::json!({"covered_messages": 1, "summary": "s"}),
-            )
+            .set_checkpoint("app", "s1", r#"{"covered_messages":1,"summary":"s"}"#)
             .await
             .unwrap();
 
         let snapshot = store.snapshot("app", "s1").await.unwrap().unwrap();
         assert_eq!(snapshot.messages.len(), 2);
-        assert_eq!(snapshot.messages[0]["content"], "hi");
+        assert_eq!(snapshot.messages[0].seq, 1);
+        assert_eq!(snapshot.messages[0].turn_id, 1);
+        assert_eq!(snapshot.messages[0].content, "hi");
+        assert_eq!(snapshot.messages[1].seq, 2);
         assert_eq!(snapshot.checkpoint.unwrap()["summary"], "s");
         assert!(store.snapshot("app", "other").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn structured_columns_store_tool_calls_and_utc_timestamp() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("messages.db");
+        let store = SqliteStore::open(&path).unwrap();
+        store.create("app", "s1", now_ms()).await.unwrap();
+        let tool = ChatMessage::assistant_with_tool_calls(
+            "",
+            vec![ToolCallRequest {
+                id: "call_1".into(),
+                name: "bash".into(),
+                arguments: r#"{"command":"echo hi"}"#.into(),
+            }],
+        );
+        let mut row = message(2, tool.role, &tool.content);
+        row.tool_calls = tool.tool_calls;
+        store.append("app", "s1", &row, now_ms()).await.unwrap();
+        store.close().await.unwrap();
+
+        let conn = Connection::open(&path).unwrap();
+        let (turn_id, role, calls, created_at): (i64, String, String, String) = conn
+            .query_row(
+                "SELECT turn_id, role, tool_calls, created_at FROM messages",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(turn_id, 2);
+        assert_eq!(role, "assistant");
+        assert!(calls.contains("echo hi"));
+        assert!(created_at.ends_with('Z') && created_at.len() == 24);
+    }
+
+    #[tokio::test]
+    async fn next_turn_id_increments_per_session_and_survives_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("turns.db");
+        {
+            let store = SqliteStore::open(&path).unwrap();
+            store.create("app", "s1", now_ms()).await.unwrap();
+            assert_eq!(store.next_turn_id("app", "s1").await.unwrap(), 1);
+            store
+                .append("app", "s1", &message(1, Role::User, "q"), now_ms())
+                .await
+                .unwrap();
+            assert_eq!(store.next_turn_id("app", "s1").await.unwrap(), 2);
+            store.close().await.unwrap();
+        }
+        let store = SqliteStore::open(&path).unwrap();
+        assert_eq!(store.next_turn_id("app", "s1").await.unwrap(), 2);
+        store.close().await.unwrap();
     }
 
     #[tokio::test]
@@ -538,17 +792,18 @@ mod tests {
                     .into(),
         };
         {
-            let store = Store::open(&path).unwrap();
+            let store = SqliteStore::open(&path).unwrap();
             store.insert_app(row.clone()).await.unwrap();
             store.close().await.unwrap();
         }
-        let store = Store::open(&path).unwrap();
+        let store = SqliteStore::open(&path).unwrap();
         assert_eq!(store.list_apps().await.unwrap(), vec![row]);
+        store.close().await.unwrap();
     }
 
     #[tokio::test]
     async fn eviction_deletes_rows_but_spares_live_sessions() {
-        let store = Store::memory();
+        let store = SqliteStore::memory();
         store.create("app", "idle", 0).await.unwrap();
         store.create("app", "busy", 0).await.unwrap();
         let removed = store

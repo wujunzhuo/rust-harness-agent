@@ -44,7 +44,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let server = ServerCtx::open(config.session_ttl, &config.db_path)?;
 
     // Fail fast: with no valid apps no client could ever authenticate.
-    let registry = AppsRegistry::load_store(&server.store).await?;
+    let registry = AppsRegistry::load_store(server.store.as_ref()).await?;
     let app_ids: Vec<&str> = registry.apps.iter().map(|app| app.id.as_str()).collect();
     tracing::info!(
         bind_addr = %config.bind_addr,

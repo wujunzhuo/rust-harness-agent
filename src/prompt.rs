@@ -51,7 +51,7 @@ fn interrupted(history: &[ChatMessage]) -> bool {
         .any(|msg| msg.content == crate::context::INTERRUPTED_TURN_NOTICE)
 }
 
-const SUMMARY_INSTRUCTION: &str = "You compress the earlier part of a coding-agent conversation into a compact summary. Preserve: the user's goals and constraints; important decisions; file paths and commands; tool-result reference ids (ref=...) that may still be needed; and open TODOs. Do not invent facts. Output only the summary, with no preamble.";
+const SUMMARY_INSTRUCTION: &str = "You compress the earlier part of an agent conversation into a compact summary. Preserve: the user's goals and constraints; important decisions; commands and their outcomes; and open TODOs. Do not invent facts. Output only the summary, with no preamble.";
 
 /// Build the message list for the next LLM call.
 #[allow(clippy::too_many_arguments)]
@@ -392,6 +392,9 @@ fn render_message(out: &mut String, msg: &ChatMessage) {
         Role::System => {
             let _ = writeln!(out, "SYSTEM: {}", msg.content);
         }
+        Role::Developer => {
+            let _ = writeln!(out, "DEVELOPER: {}", msg.content);
+        }
         Role::User => {
             let _ = writeln!(out, "USER: {}", msg.content);
         }
@@ -447,11 +450,11 @@ mod tests {
         let sessions = SessionRegistry::new();
         let id = sessions.create("app").await.unwrap();
         sessions
-            .append("app", &id, ChatMessage::user("hello"))
+            .append("app", &id, 1, ChatMessage::user("hello"))
             .await
             .unwrap();
         sessions
-            .append("app", &id, ChatMessage::assistant("hi"))
+            .append("app", &id, 1, ChatMessage::assistant("hi"))
             .await
             .unwrap();
 
@@ -482,11 +485,11 @@ mod tests {
         let sessions = SessionRegistry::new();
         let id = sessions.create("app").await.unwrap();
         sessions
-            .append("app", &id, ChatMessage::user("old question"))
+            .append("app", &id, 1, ChatMessage::user("old question"))
             .await
             .unwrap();
         sessions
-            .append("app", &id, ChatMessage::assistant("old answer"))
+            .append("app", &id, 1, ChatMessage::assistant("old answer"))
             .await
             .unwrap();
         sessions
@@ -554,7 +557,7 @@ mod tests {
         let sessions = SessionRegistry::new();
         let id = sessions.create("app").await.unwrap();
         sessions
-            .append("app", &id, ChatMessage::user("word ".repeat(3_000)))
+            .append("app", &id, 1, ChatMessage::user("word ".repeat(3_000)))
             .await
             .unwrap();
         let cfg = ContextConfig {
@@ -589,7 +592,7 @@ mod tests {
         let sessions = SessionRegistry::new();
         let id = sessions.create("app").await.unwrap();
         sessions
-            .append("app", &id, ChatMessage::user("word ".repeat(1_000)))
+            .append("app", &id, 1, ChatMessage::user("word ".repeat(1_000)))
             .await
             .unwrap();
         let cfg = ContextConfig {

@@ -62,7 +62,7 @@ cargo run -- create-app
 
 | 参数 | 默认值 | 含义 |
 | --- | --- | --- |
-| `MODEL` | `viv-fast` | 可选位置参数，模型名 |
+| `--model` | `viv-fast` | 模型名 |
 | `--base-url` | `https://api.vivgrid.com/v1` | OpenAI 兼容端点（不含 `/chat/completions`） |
 | `--llm-api-key` | 空 | provider 的 Bearer token |
 | `--system-prompt-file` | 内置通用 agent 提示词（仅有 bash） | 从文件读系统提示 |
@@ -87,6 +87,9 @@ cp config.example.yaml config.yaml      # 设置 dbPath 等
 cargo run -- create-app                 # 添加一个 app（保存输出的 API key）
 cargo run -- serve                      # 默认 127.0.0.1:8080；不带子命令等价
 ```
+
+`serve` / `create-app` 都支持全局 `--config <path>` 指定配置文件（默认 `config.yaml`），
+`create-app` 从该配置的 `dbPath` 找到数据库。
 
 客户端连接 `ws://127.0.0.1:8080/acp`，依次 `initialize`、`authenticate`，
 然后 `session/new` / `session/prompt`。`GET /health` 返回 `ok`。

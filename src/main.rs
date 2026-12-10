@@ -7,7 +7,7 @@
 //! [`harness_agent::apps`] and [`harness_agent::store`]).
 
 use std::error::Error;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use agent_client_protocol_http::{AcpHttpServer, CorsOptions, ServerOptions};
@@ -28,6 +28,9 @@ const DEFAULT_BASE_URL: &str = "https://api.vivgrid.com/v1";
 #[derive(Debug, Parser)]
 #[command(name = "harness-agent", version, about = "Multi-tenant ACP v1 agent")]
 struct Cli {
+    /// Path of the server YAML config file (config.yaml by default).
+    #[arg(long, global = true, value_name = "PATH", default_value = DEFAULT_CONFIG_PATH)]
+    config: PathBuf,
     #[command(subcommand)]
     command: Option<Commands>,
 }
@@ -43,7 +46,7 @@ enum Commands {
 #[derive(Debug, clap::Args)]
 struct CreateAppArgs {
     /// Model name passed to the provider.
-    #[arg(default_value = "viv-fast")]
+    #[arg(long, default_value = "viv-fast")]
     model: String,
     /// OpenAI-compatible base URL, without `/chat/completions`.
     #[arg(long, default_value = DEFAULT_BASE_URL)]
@@ -74,7 +77,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .init();
 
     let cli = Cli::parse();
-    let config = ServerConfig::load(Path::new(DEFAULT_CONFIG_PATH))?;
+    let config = ServerConfig::load(&cli.config)?;
     match cli.command.unwrap_or(Commands::Serve) {
         Commands::Serve => serve(config).await,
         Commands::CreateApp(args) => create_app(config, args).await,
@@ -224,11 +227,16 @@ mod tests {
             other => panic!("expected create-app: {other:?}"),
         }
 
-        let cli = Cli::try_parse_from(["harness-agent", "create-app", "other-model"]).unwrap();
+        let cli =
+            Cli::try_parse_from(["harness-agent", "create-app", "--model", "other-model"]).unwrap();
         assert!(matches!(
             cli.command,
             Some(Commands::CreateApp(args)) if args.model == "other-model"
         ));
+
+        let cli = Cli::try_parse_from(["harness-agent", "serve", "--config", "/tmp/custom.yaml"])
+            .unwrap();
+        assert_eq!(cli.config, PathBuf::from("/tmp/custom.yaml"));
     }
 
     #[test]

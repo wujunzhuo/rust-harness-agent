@@ -726,10 +726,31 @@ async function openConnection(reuse) {
     if (ws !== socket) return;
     try {
       await request("initialize", { protocolVersion: 1 });
-      const auth = await request("authenticate", {
-        methodId: "app-api-key",
-        _meta: { apiKey },
-      });
+      const authMeta = { apiKey };
+      if (sessionId) authMeta.sessionId = sessionId;
+      let auth;
+      try {
+        auth = await request("authenticate", {
+          methodId: "app-api-key",
+          _meta: authMeta,
+        });
+      } catch (e) {
+        const reason = e && e.data && e.data.reason;
+        if (reason !== "session_in_use" && reason !== "session_not_found") throw e;
+        // Another connection still owns the saved session (or it is gone):
+        // drop it here and let session/new below create a fresh one.
+        sessionId = null;
+        transcript = [];
+        needsTranscriptRender = false;
+        $("chat").innerHTML = "";
+        toolEls.clear(); assistantEls.clear(); thoughtEls.clear();
+        lastAssistantEl = null;
+        saveTab();
+        auth = await request("authenticate", {
+          methodId: "app-api-key",
+          _meta: { apiKey },
+        });
+      }
       const appId = auth && auth._meta ? auth._meta.appId : "?";
       if (!sessionId) {
         const sess = await request("session/new", { cwd: ".", mcpServers: [] });
@@ -821,8 +842,8 @@ function promptOnce(text) {
   });
 }
 
-/** Stored id is stale (server restart / TTL): start a fresh tab session. */
-async function recoverSession(text) {
+/** Stored id is stale or taken by another connection: start a fresh tab session. */
+async function recoverSession(text, reason) {
   $("chat").innerHTML = "";
   toolEls.clear(); assistantEls.clear(); thoughtEls.clear();
   lastAssistantEl = null;
@@ -831,7 +852,10 @@ async function recoverSession(text) {
   const sess = await request("session/new", { cwd: ".", mcpServers: [] });
   sessionId = sess.sessionId;
   saveTab();
-  addMsg("system", `原会话已失效（服务重启或已过期），已新建：${sessionId.slice(0, 8)}…`);
+  const note = reason === "session_in_use"
+    ? `原会话被其他连接占用，已新建：${sessionId.slice(0, 8)}…`
+    : `原会话已失效（服务重启或已过期），已新建：${sessionId.slice(0, 8)}…`;
+  addMsg("system", note);
   addMsg("user", text);
 }
 
@@ -858,8 +882,9 @@ async function send() {
     try {
       res = await promptOnce(text);
     } catch (e) {
-      if (!e || !e.data || e.data.reason !== "session_not_found") throw e;
-      await recoverSession(text);
+      const reason = e && e.data && e.data.reason;
+      if (reason !== "session_not_found" && reason !== "session_in_use") throw e;
+      await recoverSession(text, reason);
       res = await promptOnce(text); // retry once on the fresh session
     }
     finishAssistant(res && res.stopReason);

@@ -30,6 +30,7 @@ use agent_client_protocol::{
 };
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
 use crate::apps::AppsRegistry;
 use crate::config::AppConfig;
@@ -223,15 +224,24 @@ impl Drop for CancelOnDrop {
 pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
     // Per-connection binding slot: empty until `authenticate` succeeds.
     let binding: Arc<Mutex<Option<BoundApp>>> = Arc::new(Mutex::new(None));
+    // Stable identity of this connection, used to claim sessions. Released
+    // when the connection terminates so a later client can take them over.
+    let owner_id = Uuid::now_v7().simple().to_string();
 
+    let init_server = server.clone();
+    let init_owner = owner_id.clone();
     let auth_server = server.clone();
     let auth_binding = binding.clone();
+    let auth_owner = owner_id.clone();
     let new_server = server.clone();
     let new_binding = binding.clone();
+    let new_owner = owner_id.clone();
     let prompt_server = server.clone();
     let prompt_binding = binding.clone();
+    let prompt_owner = owner_id.clone();
     let cancel_server = server.clone();
     let cancel_binding = binding.clone();
+    let cancel_owner = owner_id;
 
     Agent
         .v1()
@@ -240,7 +250,17 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
         // initialize (must stay reachable without authentication)
         // ------------------------------------------------------------------
         .on_receive_request(
-            async move |req: InitializeRequest, responder, _cx| {
+            async move |req: InitializeRequest, responder, cx| {
+                // One watcher per connection: when the driver terminates for
+                // any reason, drop every session this connection claimed.
+                let watcher_sessions = init_server.sessions.clone();
+                let watcher_owner = init_owner.clone();
+                let watcher_cx = cx.clone();
+                tokio::spawn(async move {
+                    watcher_cx.terminated().await;
+                    watcher_sessions.release_owner(&watcher_owner).await;
+                });
+
                 // Protocol version: the v1 builder already rejects anything
                 // else, so echoing the requested version is always v1.
                 let capabilities = AgentCapabilities::new()
@@ -324,24 +344,44 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
 
                 // One binding per connection: a second `authenticate` (even
                 // with a valid API key) is rejected.
-                let mut slot = auth_binding.lock().unwrap();
-                if slot.is_some() {
-                    let _ = responder.respond_with_error(
-                        AgentError::Unauthenticated {
-                            detail: "already_authenticated",
-                        }
-                        .into(),
-                    );
-                    return Ok(());
+                {
+                    let slot = auth_binding.lock().unwrap();
+                    if slot.is_some() {
+                        let _ = responder.respond_with_error(
+                            AgentError::Unauthenticated {
+                                detail: "already_authenticated",
+                            }
+                            .into(),
+                        );
+                        return Ok(());
+                    }
                 }
                 let bound = BoundApp::from_loaded(
                     loaded,
                     auth_server.execution.clone(),
                     auth_server.semaphore_for(loaded),
                 );
+
+                // `_meta.sessionId` asks to take over an existing session. If
+                // another connection still holds it, reject so the client can
+                // create a new session instead of blending two conversations.
+                if let Some(session_id) = req
+                    .meta
+                    .as_ref()
+                    .and_then(|meta| meta.get("sessionId"))
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty())
+                    && let Err(err) = auth_server
+                        .sessions
+                        .claim_session(&bound.app_id, session_id, &auth_owner)
+                        .await
+                {
+                    let _ = responder.respond_with_error(AgentError::from(err).into());
+                    return Ok(());
+                }
+
                 tracing::info!(app = %bound.app_id, "connection authenticated");
-                *slot = Some(bound);
-                drop(slot);
+                *auth_binding.lock().unwrap() = Some(bound);
 
                 let mut meta = serde_json::Map::new();
                 meta.insert("appId".to_string(), json!(loaded.id));
@@ -373,6 +413,14 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
                         return Ok(());
                     }
                 };
+                if let Err(err) = new_server
+                    .sessions
+                    .claim_session(&bound.app_id, &session_id, &new_owner)
+                    .await
+                {
+                    let _ = responder.respond_with_error(AgentError::from(err).into());
+                    return Ok(());
+                }
                 responder.respond(NewSessionResponse::new(session_id))
             },
             on_receive_request!(),
@@ -394,6 +442,17 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
                 let text = extract_prompt_text(&req.prompt);
                 if text.trim().is_empty() {
                     let _ = responder.respond_with_error(AgentError::EmptyPrompt.into());
+                    return Ok(());
+                }
+
+                // Sessions are owned by one connection at a time, so a second
+                // client cannot append to a conversation it does not own.
+                if let Err(err) = prompt_server
+                    .sessions
+                    .claim_session(&bound.app_id, &req.session_id.0, &prompt_owner)
+                    .await
+                {
+                    let _ = responder.respond_with_error(AgentError::from(err).into());
                     return Ok(());
                 }
 
@@ -492,6 +551,13 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
                 // scrutinee would live across the `.await` below (not Send).
                 let bound = cancel_binding.lock().unwrap().clone();
                 if let Some(bound) = bound {
+                    if !cancel_server
+                        .sessions
+                        .is_owner(&bound.app_id, &notif.session_id.0, &cancel_owner)
+                        .await
+                    {
+                        return Ok(());
+                    }
                     let cancelled = cancel_server
                         .sessions
                         .cancel(&bound.app_id, &notif.session_id.0)

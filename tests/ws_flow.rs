@@ -338,6 +338,139 @@ async fn spawn_acp_server(server: ServerCtx) -> String {
     format!("ws://{addr}")
 }
 
+#[serial]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_cannot_be_claimed_by_two_connections() {
+    let env = start_test_env(vec![]).await;
+    let saved: Arc<Mutex<Option<SessionId>>> = Arc::new(Mutex::new(None));
+    // Keep the first connection alive until the takeover attempt is done.
+    let (close_tx, close_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let ws_url = env.ws_url.clone();
+    let saved_in_task = saved.clone();
+    let first = tokio::spawn(async move {
+        let saved = saved_in_task;
+        connect_collecting(&ws_url, move |cx, _| {
+            let saved = saved.clone();
+            Box::pin(async move {
+                let id = authenticate_and_new_session(&cx, TEST_API_KEY).await;
+                *saved.lock().unwrap() = Some(id);
+                let _ = close_rx.await;
+                Ok(())
+            })
+        })
+        .await;
+    });
+    for _ in 0..200 {
+        if saved.lock().unwrap().is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let session_id = saved
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("first session created");
+
+    connect_collecting(&env.ws_url, move |cx, _| {
+        let session_id = session_id.clone();
+        Box::pin(async move {
+            cx.send_request(InitializeRequest::new(ProtocolVersion::V1))
+                .block_task()
+                .await
+                .unwrap();
+
+            // Taking over a held session is rejected at authenticate.
+            let error = cx
+                .send_request(authenticate_request_with_session(
+                    TEST_API_KEY,
+                    &session_id.0,
+                ))
+                .block_task()
+                .await
+                .unwrap_err();
+            assert_eq!(
+                error.data.as_ref().unwrap()["reason"],
+                json!("session_in_use")
+            );
+
+            // The rejected connection can authenticate cleanly and create its
+            // own session instead of sharing the first one's history.
+            cx.send_request(authenticate_request(TEST_API_KEY))
+                .block_task()
+                .await
+                .unwrap();
+            let fresh = cx
+                .send_request(NewSessionRequest::new(std::env::temp_dir()))
+                .block_task()
+                .await
+                .unwrap()
+                .session_id;
+            assert_ne!(fresh.0, session_id.0);
+
+            // Prompting the other connection's session is rejected as well.
+            let error = cx
+                .send_request(PromptRequest::new(session_id, vec![text_block("hi")]))
+                .block_task()
+                .await
+                .unwrap_err();
+            assert_eq!(
+                error.data.as_ref().unwrap()["reason"],
+                json!("session_in_use")
+            );
+            Ok(())
+        })
+    })
+    .await;
+    let _ = close_tx.send(());
+    first.await.unwrap();
+}
+
+#[serial]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_claim_is_released_when_connection_closes() {
+    let env = start_test_env(vec![]).await;
+    let saved: Arc<Mutex<Option<SessionId>>> = Arc::new(Mutex::new(None));
+    connect_collecting(&env.ws_url, {
+        let saved = saved.clone();
+        move |cx, _| {
+            Box::pin(async move {
+                let id = authenticate_and_new_session(&cx, TEST_API_KEY).await;
+                *saved.lock().unwrap() = Some(id);
+                Ok(())
+            })
+        }
+    })
+    .await;
+
+    // Give the terminated watcher a moment to release the claim.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let session_id = saved.lock().unwrap().clone().unwrap();
+    connect_collecting(&env.ws_url, move |cx, _| {
+        Box::pin(async move {
+            cx.send_request(InitializeRequest::new(ProtocolVersion::V1))
+                .block_task()
+                .await
+                .unwrap();
+            let response = cx
+                .send_request(authenticate_request_with_session(
+                    TEST_API_KEY,
+                    &session_id.0,
+                ))
+                .block_task()
+                .await
+                .unwrap();
+            assert_eq!(
+                serde_json::to_value(&response).unwrap()["_meta"]["appId"],
+                json!("test")
+            );
+            Ok(())
+        })
+    })
+    .await;
+}
+
 // ---------------------------------------------------------------------------
 // Client-side helpers
 // ---------------------------------------------------------------------------
@@ -447,6 +580,14 @@ fn tool_call_updates(updates: &Updates, tool_call_id: &str) -> Vec<ToolCallUpdat
 fn authenticate_request(api_key: &str) -> AuthenticateRequest {
     let mut meta = serde_json::Map::new();
     meta.insert("apiKey".to_string(), json!(api_key));
+    AuthenticateRequest::new(AuthMethodId::new("app-api-key")).meta(meta)
+}
+
+/// `authenticate` asking to take over a known session id.
+fn authenticate_request_with_session(api_key: &str, session_id: &str) -> AuthenticateRequest {
+    let mut meta = serde_json::Map::new();
+    meta.insert("apiKey".to_string(), json!(api_key));
+    meta.insert("sessionId".to_string(), json!(session_id));
     AuthenticateRequest::new(AuthMethodId::new("app-api-key")).meta(meta)
 }
 

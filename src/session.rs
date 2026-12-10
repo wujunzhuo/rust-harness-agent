@@ -3,8 +3,9 @@
 //! Sessions — not apps — are the unit of isolation: they are keyed by
 //! `(app_id, session_id)`, so a session is reachable only through the app it
 //! was created under, and only by a client that presents its id (the id is
-//! the access capability). Two clients of the same app never see each other's
-//! sessions unless one presents the other's id.
+//! the access capability). A session is claimed by one live connection at a
+//! time, so two clients cannot blend their conversations even if one learns
+//! the other's id; the claim is released when that connection terminates.
 //!
 //! History and the compression checkpoint live in SQLite and are read on every
 //! access — there is no in-memory history cache. The only process-local state
@@ -34,6 +35,8 @@ pub enum SessionError {
     NotFound(String),
     #[error("a prompt turn is already in progress for this session")]
     TurnInProgress,
+    #[error("session is already in use by another connection")]
+    SessionInUse,
     #[error("session storage error: {0}")]
     Storage(String),
 }
@@ -62,6 +65,9 @@ impl TurnHandle {
 struct RegistryInner {
     /// Live turns. A cancelled turn keeps its slot until its task ends.
     turns: HashMap<(String, String), TurnHandle>,
+    /// Connection that currently owns each session. Process-local: released
+    /// when the owning connection terminates.
+    owners: HashMap<(String, String), String>,
     /// Sessions created by this process: their snapshots are never "recovered".
     created: HashSet<(String, String)>,
     /// Loaded sessions whose first snapshot has been checked already, so an
@@ -247,6 +253,51 @@ impl SessionRegistry {
             .map_err(|err| SessionError::Storage(err.to_string()))
     }
 
+    /// Claim a session for one connection. A session already held by another
+    /// connection is rejected; an unknown session is reported so the client
+    /// can create a fresh one. Repeated claims by the same owner are no-ops.
+    pub async fn claim_session(
+        &self,
+        app_id: &str,
+        session_id: &str,
+        owner_id: &str,
+    ) -> Result<(), SessionError> {
+        let exists = self
+            .store
+            .exists(app_id, session_id)
+            .await
+            .map_err(|err| SessionError::Storage(err.to_string()))?;
+        if !exists {
+            return Err(SessionError::NotFound(session_id.to_string()));
+        }
+        let mut inner = self.inner.lock().await;
+        let key = key(app_id, session_id);
+        match inner.owners.get(&key) {
+            Some(current) if current != owner_id => Err(SessionError::SessionInUse),
+            Some(_) => Ok(()),
+            None => {
+                inner.owners.insert(key, owner_id.to_string());
+                Ok(())
+            }
+        }
+    }
+
+    /// Whether a connection owns a session. Unclaimed sessions are open to the
+    /// first connection that uses them.
+    pub async fn is_owner(&self, app_id: &str, session_id: &str, owner_id: &str) -> bool {
+        let inner = self.inner.lock().await;
+        inner
+            .owners
+            .get(&key(app_id, session_id))
+            .is_none_or(|owner| owner == owner_id)
+    }
+
+    /// Release all sessions held by a terminated connection.
+    pub async fn release_owner(&self, owner_id: &str) {
+        let mut inner = self.inner.lock().await;
+        inner.owners.retain(|_, owner| owner != owner_id);
+    }
+
     /// Begin a prompt turn. Rejects concurrent prompts for the same session.
     pub async fn begin_turn(
         &self,
@@ -332,6 +383,7 @@ impl SessionRegistry {
         for key in expired {
             inner.repair_checked.remove(&key);
             inner.created.remove(&key);
+            inner.owners.remove(&key);
         }
         count
     }

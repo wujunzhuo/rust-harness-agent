@@ -28,7 +28,14 @@
 `agent_thought_chunk` 推送，不写入历史；取消以 `stopReason: "cancelled"` 收尾。
 
 错误只使用标准 JSON-RPC/ACP 码，`data.reason` 给出稳定判别子（如
-`invalid_api_key`、`timeout`、`turn_in_progress`、`context_overflow`）。
+`invalid_api_key`、`session_in_use`、`timeout`、`turn_in_progress`、
+`context_overflow`）。
+
+会话同时只属于一个连接：`authenticate` 可在 `_meta.sessionId` 里请求续用已有
+session；若它仍被其他连接占用，返回 `session_in_use`，客户端应改走 `session/new`
+新建会话（需要延续上下文时由客户端自己带上）。连接断开会释放占用，之后别的连接
+才能接管；`session/prompt` 也会校验归属，避免两个客户端把上下文串到一起。占用表
+是进程内的，服务重启后所有占用自然释放。
 
 ## 配置
 

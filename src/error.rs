@@ -39,6 +39,9 @@ pub enum AgentError {
     /// A prompt turn is already in flight for this session.
     #[error("a turn is already in progress for this session")]
     TurnInProgress,
+    /// The session is currently claimed by another connection.
+    #[error("session is already in use by another connection")]
+    SessionInUse,
     /// The connection must `authenticate` before it may use sessions (or the
     /// `authenticate` attempt failed). `detail` is the stable `data.reason`.
     #[error("authentication required ({detail})")]
@@ -70,6 +73,7 @@ impl AgentError {
             Self::SessionNotFound(_) => "session_not_found",
             Self::EmptyPrompt => "empty_prompt",
             Self::TurnInProgress => "turn_in_progress",
+            Self::SessionInUse => "session_in_use",
             Self::Unauthenticated { detail } => detail,
             Self::AppsFile(_) => "apps_file_error",
             Self::Internal(_) => "internal_error",
@@ -86,6 +90,7 @@ impl AgentError {
             | Self::LlmAuth
             | Self::LlmProvider { .. }
             | Self::TurnInProgress
+            | Self::SessionInUse
             | Self::AppsFile(_)
             | Self::Internal(_)
             | Self::Storage(_)
@@ -132,6 +137,7 @@ impl From<SessionError> for AgentError {
         match err {
             SessionError::NotFound(id) => Self::SessionNotFound(id),
             SessionError::TurnInProgress => Self::TurnInProgress,
+            SessionError::SessionInUse => Self::SessionInUse,
             SessionError::Storage(msg) => Self::Storage(msg),
         }
     }

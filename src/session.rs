@@ -27,6 +27,7 @@ use uuid::Uuid;
 
 use crate::context::{ChatMessage, INTERRUPTED_TURN_NOTICE, Role, SummaryCheckpoint};
 use crate::store::{SqliteStore, Store, StoredMessage};
+use crate::token::TokenizerKind;
 
 /// Errors returned by [`SessionRegistry`].
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -185,6 +186,7 @@ impl SessionRegistry {
             turn_id,
             seq: seq as i64,
             tokens: msg.tokens.map(|count| count as i64),
+            tokenizer: msg.tokenizer.map(|kind| kind.as_u8() as i64),
             role: msg.role,
             content: msg.content,
             tool_calls: msg.tool_calls,
@@ -257,6 +259,21 @@ impl SessionRegistry {
             .map_err(|err| SessionError::Storage(err.to_string()))?;
         self.store
             .set_checkpoint(app_id, session_id, &value)
+            .await
+            .map_err(|err| SessionError::Storage(err.to_string()))
+    }
+
+    /// Persist counts recomputed after a tokenizer change. Each entry is
+    /// `(seq, tokens, tokenizer)`; writes are fire-and-forget like other
+    /// message writes.
+    pub async fn cache_token_counts(
+        &self,
+        app_id: &str,
+        session_id: &str,
+        entries: Vec<(i64, u64, u8)>,
+    ) -> Result<(), SessionError> {
+        self.store
+            .update_token_counts(app_id, session_id, entries)
             .await
             .map_err(|err| SessionError::Storage(err.to_string()))
     }
@@ -424,7 +441,12 @@ fn decode_messages(messages: Vec<StoredMessage>) -> Option<Vec<ChatMessage>> {
             .into_iter()
             .map(|stored| ChatMessage {
                 turn_id: stored.turn_id,
+                seq: stored.seq,
                 tokens: stored.tokens.map(|count| count as u64),
+                tokenizer: stored
+                    .tokenizer
+                    .and_then(|value| u8::try_from(value).ok())
+                    .and_then(TokenizerKind::from_u8),
                 role: stored.role,
                 content: stored.content,
                 tool_calls: stored.tool_calls,

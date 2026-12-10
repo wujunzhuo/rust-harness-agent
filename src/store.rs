@@ -84,6 +84,8 @@ pub struct StoredMessage {
     pub seq: i64,
     /// Exact token count computed once at write time. NULL for legacy rows.
     pub tokens: Option<i64>,
+    /// Tokenizer that produced `tokens`, as [`crate::token::TokenizerKind::as_u8`].
+    pub tokenizer: Option<i64>,
     pub role: Role,
     pub content: String,
     pub tool_calls: Vec<ToolCallRequest>,
@@ -157,6 +159,14 @@ pub trait MessageStore: Send + Sync {
 
     /// All messages of a session in `seq` order.
     async fn list_by_session(&self, app: &str, session: &str) -> Result<Vec<StoredMessage>>;
+
+    /// Persist counts recomputed after a tokenizer change: `(seq, tokens, tokenizer)`.
+    async fn update_token_counts(
+        &self,
+        app: &str,
+        session: &str,
+        entries: Vec<(i64, u64, u8)>,
+    ) -> Result<()>;
 }
 
 /// Composite handle used by the rest of the server.
@@ -225,6 +235,11 @@ enum Command {
         app: String,
         session: String,
         reply: oneshot::Sender<Result<Vec<StoredMessage>>>,
+    },
+    UpdateTokens {
+        app: String,
+        session: String,
+        entries: Vec<(i64, u64, u8)>,
     },
     Exists {
         app: String,
@@ -400,6 +415,20 @@ impl MessageStore for SqliteStore {
         })
         .await
     }
+
+    async fn update_token_counts(
+        &self,
+        app: &str,
+        session: &str,
+        entries: Vec<(i64, u64, u8)>,
+    ) -> Result<()> {
+        self.send(Command::UpdateTokens {
+            app: app.into(),
+            session: session.into(),
+            entries,
+        })
+        .await
+    }
 }
 
 #[async_trait]
@@ -499,6 +528,7 @@ fn init_schema(conn: &Connection) -> Result<()> {
              created_at TEXT NOT NULL,
              model TEXT,
              tokens INTEGER,
+             tokenizer INTEGER,
              PRIMARY KEY (app_id, session_id, seq)
          );
          CREATE INDEX IF NOT EXISTS session_last_seen ON session(last_seen_ms);
@@ -578,8 +608,8 @@ fn run(mut conn: Connection, mut rx: mpsc::Receiver<Command>) -> Result<()> {
                 conn.execute(
                     "INSERT INTO message(app_id, session_id, turn_id, seq, role, content,
                                           tool_calls, tool_call_id, tool_name, created_at, model,
-                                          tokens)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                                          tokens, tokenizer)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
                     params![
                         app,
                         session,
@@ -593,6 +623,7 @@ fn run(mut conn: Connection, mut rx: mpsc::Receiver<Command>) -> Result<()> {
                         message.created_at,
                         message.model,
                         message.tokens,
+                        message.tokenizer,
                     ],
                 )?;
             }
@@ -664,6 +695,21 @@ fn run(mut conn: Connection, mut rx: mpsc::Receiver<Command>) -> Result<()> {
                 let result = list_messages(&conn, &app, &session);
                 let _ = reply.send(result);
             }
+            Command::UpdateTokens {
+                app,
+                session,
+                entries,
+            } => {
+                let tx = conn.transaction()?;
+                for (seq, tokens, tokenizer) in entries {
+                    tx.execute(
+                        "UPDATE message SET tokens = ?1, tokenizer = ?2
+                         WHERE app_id = ?3 AND session_id = ?4 AND seq = ?5",
+                        params![tokens as i64, tokenizer as i64, app, session, seq],
+                    )?;
+                }
+                tx.commit()?;
+            }
             Command::Exists {
                 app,
                 session,
@@ -710,7 +756,7 @@ fn run(mut conn: Connection, mut rx: mpsc::Receiver<Command>) -> Result<()> {
 fn list_messages(conn: &Connection, app: &str, session: &str) -> Result<Vec<StoredMessage>> {
     let mut stmt = conn.prepare(
         "SELECT turn_id, seq, role, content, tool_calls, tool_call_id, tool_name, created_at,
-                model, tokens
+                model, tokens, tokenizer
          FROM message WHERE app_id = ?1 AND session_id = ?2 ORDER BY seq",
     )?;
     let mut messages = Vec::new();
@@ -736,6 +782,7 @@ fn list_messages(conn: &Connection, app: &str, session: &str) -> Result<Vec<Stor
             turn_id: row.get(0)?,
             seq: row.get(1)?,
             tokens: row.get(9)?,
+            tokenizer: row.get(10)?,
             role,
             content: row.get(3)?,
             tool_calls,
@@ -793,6 +840,7 @@ mod tests {
             turn_id,
             seq: 0,
             tokens: None,
+            tokenizer: None,
             role,
             content: content.into(),
             tool_calls: Vec::new(),
@@ -822,6 +870,7 @@ mod tests {
         let mut first = message(1, Role::User, "hi");
         first.seq = store.allocate_seq("app", "s1").await.unwrap() as i64;
         first.tokens = Some(42);
+        first.tokenizer = Some(0);
         store.append("app", "s1", &first).await.unwrap();
         let mut second = message(1, Role::Assistant, "yo");
         second.seq = store.allocate_seq("app", "s1").await.unwrap() as i64;
@@ -839,6 +888,7 @@ mod tests {
         assert_eq!(snapshot.messages.len(), 2);
         assert_eq!(snapshot.messages[0].seq, 1);
         assert_eq!(snapshot.messages[0].tokens, Some(42));
+        assert_eq!(snapshot.messages[0].tokenizer, Some(0));
         assert_eq!(snapshot.messages[0].turn_id, 1);
         assert_eq!(snapshot.messages[0].content, "hi");
         assert_eq!(snapshot.messages[1].seq, 2);

@@ -56,7 +56,13 @@ const SUMMARY_INSTRUCTION: &str = "You compress the earlier part of an agent con
 /// Fill cached token counts for messages that do not have one yet (legacy
 /// rows, elided stubs, synthetic notices). BPE is CPU-bound: run it on a
 /// blocking thread so prompt assembly never stalls a tokio worker.
-async fn fill_token_counts(counter: TokenCounter, messages: &mut [ChatMessage]) {
+async fn fill_token_counts(
+    counter: TokenCounter,
+    messages: &mut [ChatMessage],
+    sessions: &SessionRegistry,
+    app_id: &str,
+    session_id: &str,
+) {
     let pending: Vec<ChatMessage> = messages
         .iter()
         .filter(|msg| msg.tokens.is_none())
@@ -79,11 +85,25 @@ async fn fill_token_counts(counter: TokenCounter, messages: &mut [ChatMessage]) 
             .map(|msg| counter.count_message(msg) as u64)
             .collect()
     });
+    let mut writeback = Vec::new();
     let mut iter = counts.into_iter();
     for msg in messages.iter_mut() {
         if msg.tokens.is_none() {
-            msg.tokens = iter.next();
+            let count = iter.next().unwrap_or(0);
+            // A stored row with a stale tokenizer gets its count corrected.
+            // Synthetic messages (seq == 0) and locally elided stubs
+            // (tokenizer == None) must never overwrite the stored row.
+            if msg.seq > 0 && msg.tokenizer.is_some() {
+                writeback.push((msg.seq, count, counter.kind().as_u8()));
+            }
+            msg.tokens = Some(count);
+            msg.tokenizer = Some(counter.kind());
         }
+    }
+    if !writeback.is_empty() {
+        let _ = sessions
+            .cache_token_counts(app_id, session_id, writeback)
+            .await;
     }
 }
 
@@ -138,9 +158,24 @@ pub async fn build_prompt(
             checkpoint.covered_messages.min(covered_by_turn)
         })
         .unwrap_or(0);
+    // Counts are bound to the tokenizer that produced them. A switch makes
+    // every cached count stale; keep the old tokenizer as a marker so the
+    // corrected count can be written back.
+    for msg in &mut history {
+        if msg.tokenizer.is_some() && msg.tokenizer != Some(cfg.tokenizer) {
+            msg.tokens = None;
+        }
+    }
     // Old rows may not have a stored count. Fill them once, off the runtime
     // worker, so all later budget checks reuse integers.
-    fill_token_counts(counter, &mut history[covered..]).await;
+    fill_token_counts(
+        counter,
+        &mut history[covered..],
+        sessions,
+        app_id,
+        session_id,
+    )
+    .await;
     let active = &history[covered..];
     let was_interrupted = interrupted(&history);
     let mut summary = checkpoint
@@ -164,7 +199,7 @@ pub async fn build_prompt(
 
     // Step 1: elide old tool results. If that alone is enough, stop here.
     let mut elided = elide_old_tool_results(active, KEEP_RECENT_TOOL_RESULTS);
-    fill_token_counts(counter, &mut elided).await;
+    fill_token_counts(counter, &mut elided, sessions, app_id, session_id).await;
     let elided_tokens = counter
         .count_messages(&elided)
         .saturating_add(summary_tokens);
@@ -226,7 +261,7 @@ pub async fn build_prompt(
     }
 
     let mut history_messages = compose_history(&summary, fallback, &tail);
-    fill_token_counts(counter, &mut history_messages).await;
+    fill_token_counts(counter, &mut history_messages, sessions, app_id, session_id).await;
     if counter.count_messages(&history_messages) > budget {
         // Final hard trim: keep as much of the recent tail as the budget
         // allows, but never drop the summary/marker or the newest turn.
@@ -241,7 +276,7 @@ pub async fn build_prompt(
             );
             tail = tail[keep_from..].to_vec();
             history_messages = compose_history(&summary, fallback, &tail);
-            fill_token_counts(counter, &mut history_messages).await;
+            fill_token_counts(counter, &mut history_messages, sessions, app_id, session_id).await;
             // Make the loss explicit rather than silent.
             let notice =
                 ChatMessage::system("[Some recent turns were omitted to fit the context window.]");

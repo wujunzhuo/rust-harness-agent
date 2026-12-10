@@ -127,12 +127,14 @@ cargo run -- serve                      # 默认 127.0.0.1:8080；不带子命�
 号码空洞，只要求单调。`message` 每行是一条消息，列有 `app_id`、`session_id`、
 `turn_id`、`seq`、`role`（`system` / `developer` / `user` / `assistant` / `tool`）、
 `content`、`tool_calls`（JSON 数组）、`tool_call_id`、`tool_name`、`created_at`、
-`model`、`tokens`。`created_at` 是 ISO-8601 UTC 文本（如 `2026-12-10T03:04:05.123Z`）；
-`model` 是这条消息对应的模型名：user / tool 等请求侧消息记请求的模型名，
-assistant 消息记 provider 在 SSE 响应中报告的模型名；未报告或未写入时为 NULL，
-不做回退。`tokens` 是写入时算一次的精确 token 数（含消息开销和工具调用），
-prompt 装配直接复用它，不再对整段历史反复做 BPE 编码；旧行该列为 NULL，
-首次装配时在阻塞线程上补算。压缩/裁剪只影响发给模型的 prompt，库里的原始消息不变。
+`model`、`tokens`、`tokenizer`。`created_at` 是 ISO-8601 UTC 文本（如
+`2026-12-10T03:04:05.123Z`）；`model` 是这条消息对应的模型名：user / tool 等请求侧消息
+记请求的模型名，assistant 消息记 provider 在 SSE 响应中报告的模型名；未报告或未写入时
+为 NULL，不做回退。`tokens` 是写入时算一次的精确 token 数（含消息开销和工具调用），
+`tokenizer` 用 `u8` 枚举值（0=`cl100k_base`、1=`o200k_base`、2=`p50k_base`、3=`r50k_base`）
+记录是哪个 tokenizer 算的；两者不匹配时缓存失效，在阻塞线程上重算并写回。
+prompt 装配直接复用有效缓存，不再对整段历史反复做 BPE 编码。压缩/裁剪只影响发给模型的
+prompt，库里的原始消息不变。
 `bash` 的单流输出上限为 32k 字符，避免大工具输出挤占上下文。
 
 `snapshot()` 先读消息记录再读 checkpoint；写入顺序相反（先消息、后 checkpoint），
@@ -140,8 +142,8 @@ prompt 装配直接复用它，不再对整段历史反复做 BPE 编码；旧�
 
 表结构变更不做启动迁移：旧库的 `apps` / `sessions` / `messages` 需要手工改名，
 给 `session` 加 `max_turn_id` / `next_seq` 两列（从旧消息表回填），并给 `message`
-加 `tokens INTEGER` 列（按现有 tokenizer 回填；留 NULL 也会在首次装配时补算）。
-旧版只有 `json` 列的 `messages` 需人工处理。
+加 `tokens INTEGER` 与 `tokenizer INTEGER` 两列（按现有 tokenizer 回填；
+留 NULL 也会在首次装配时补算）。旧版只有 `json` 列的 `messages` 需人工处理。
 
 ## Web 演示页
 

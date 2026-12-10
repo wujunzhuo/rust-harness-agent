@@ -63,6 +63,7 @@ const MAX_TOOL_CALLS_PER_RESPONSE: usize = 64;
 /// assembly can reuse it instead of re-encoding the message.
 fn counted(mut msg: ChatMessage, counter: &TokenCounter) -> ChatMessage {
     msg.tokens = Some(counter.count_message(&msg) as u64);
+    msg.tokenizer = Some(counter.kind());
     msg
 }
 

@@ -57,6 +57,27 @@ impl TokenizerKind {
         }
     }
 
+    /// Compact persisted representation (stored as one byte per message).
+    pub fn as_u8(self) -> u8 {
+        match self {
+            Self::Cl100kBase => 0,
+            Self::O200kBase => 1,
+            Self::P50kBase => 2,
+            Self::R50kBase => 3,
+        }
+    }
+
+    /// Decode a persisted representation; unknown values mean no valid cache.
+    pub fn from_u8(value: u8) -> Option<Self> {
+        match value {
+            0 => Some(Self::Cl100kBase),
+            1 => Some(Self::O200kBase),
+            2 => Some(Self::P50kBase),
+            3 => Some(Self::R50kBase),
+            _ => None,
+        }
+    }
+
     /// The lazily-initialised singleton for this encoding.
     fn bpe(self) -> &'static CoreBPE {
         match self {
@@ -111,11 +132,14 @@ impl TokenCounter {
         tokens
     }
 
-    /// Count one message, reusing the cached value when it is still valid.
+    /// Count one message, reusing the cached value only when it was produced
+    /// by the same tokenizer. A stale count is worse than no count: it can
+    /// silently over- or under-fill the model window.
     pub fn count_message_cached(&self, msg: &ChatMessage) -> usize {
-        msg.tokens
-            .map(|count| count as usize)
-            .unwrap_or_else(|| self.count_message(msg))
+        match (msg.tokens, msg.tokenizer) {
+            (Some(count), Some(kind)) if kind == self.kind => count as usize,
+            _ => self.count_message(msg),
+        }
     }
 
     /// Count a message list plus reply priming. Cached per-message counts are
@@ -209,6 +233,7 @@ mod tests {
         let mut msg = ChatMessage::user("hello world");
         let exact = c.count_message(&msg);
         msg.tokens = Some(exact as u64);
+        msg.tokenizer = Some(TokenizerKind::Cl100kBase);
         assert_eq!(c.count_message_cached(&msg), exact);
         assert_eq!(
             c.count_messages(&[msg.clone()]),
@@ -218,7 +243,25 @@ mod tests {
         // A deliberately stale cache proves the exact BPE path is skipped.
         msg.tokens = Some(1);
         assert_eq!(c.count_message_cached(&msg), 1);
-        assert_eq!(c.count_messages(&[msg]), 1 + REPLY_PRIMING_TOKENS);
+        assert_eq!(c.count_messages(&[msg.clone()]), 1 + REPLY_PRIMING_TOKENS);
+
+        // A count produced by another tokenizer is ignored.
+        msg.tokens = Some(1);
+        msg.tokenizer = Some(TokenizerKind::O200kBase);
+        assert_eq!(c.count_message_cached(&msg), exact);
+    }
+
+    #[test]
+    fn tokenizer_kinds_round_trip_through_one_byte() {
+        for kind in [
+            TokenizerKind::Cl100kBase,
+            TokenizerKind::O200kBase,
+            TokenizerKind::P50kBase,
+            TokenizerKind::R50kBase,
+        ] {
+            assert_eq!(TokenizerKind::from_u8(kind.as_u8()), Some(kind));
+        }
+        assert_eq!(TokenizerKind::from_u8(200), None);
     }
 
     #[test]

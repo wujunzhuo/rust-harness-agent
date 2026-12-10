@@ -1056,10 +1056,18 @@ async fn explicit_finish_reason_stop_ends_the_turn_normally() {
 #[serial]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rate_limit_maps_to_identifiable_jsonrpc_error() {
-    let env = start_test_env(vec![Scripted::Status {
-        code: 429,
-        retry_after_secs: Some(2),
-    }])
+    // Two failures: the client retries the first 429 once, then surfaces the
+    // second one with the provider's retryAfterMs intact.
+    let env = start_test_env(vec![
+        Scripted::Status {
+            code: 429,
+            retry_after_secs: Some(2),
+        },
+        Scripted::Status {
+            code: 429,
+            retry_after_secs: Some(2),
+        },
+    ])
     .await;
 
     connect_collecting(&env.ws_url, |cx, _updates| {
@@ -1083,6 +1091,72 @@ async fn rate_limit_maps_to_identifiable_jsonrpc_error() {
         })
     })
     .await;
+}
+
+#[serial]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rate_limit_is_retried_once_and_then_succeeds() {
+    let env = start_test_env(vec![
+        Scripted::Status {
+            code: 429,
+            retry_after_secs: None,
+        },
+        Scripted::Text {
+            chunks: vec!["ok after retry".into()],
+            chunk_delay_ms: 0,
+        },
+    ])
+    .await;
+
+    connect_collecting(&env.ws_url, |cx, updates| {
+        Box::pin(async move {
+            let session_id = authenticate_and_new_session(&cx, TEST_API_KEY).await;
+            updates.lock().unwrap().clear();
+            let response = cx
+                .send_request(PromptRequest::new(session_id, vec![text_block("hi")]))
+                .block_task()
+                .await
+                .unwrap();
+            assert_eq!(response.stop_reason, StopReason::EndTurn);
+            assert_eq!(chunks_text(&updates), "ok after retry");
+            Ok(())
+        })
+    })
+    .await;
+    assert_eq!(env.mock.requests.lock().unwrap().len(), 2);
+}
+
+#[serial]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn server_error_is_retried_once_and_then_succeeds() {
+    let env = start_test_env(vec![
+        Scripted::Status {
+            code: 503,
+            retry_after_secs: None,
+        },
+        Scripted::Text {
+            chunks: vec!["recovered".into()],
+            chunk_delay_ms: 0,
+        },
+    ])
+    .await;
+
+    connect_collecting(&env.ws_url, |cx, updates| {
+        Box::pin(async move {
+            let session_id = authenticate_and_new_session(&cx, TEST_API_KEY).await;
+            updates.lock().unwrap().clear();
+            let response = cx
+                .send_request(PromptRequest::new(session_id, vec![text_block("hi")]))
+                .block_task()
+                .await
+                .unwrap();
+            assert_eq!(response.stop_reason, StopReason::EndTurn);
+            assert_eq!(chunks_text(&updates), "recovered");
+            Ok(())
+        })
+    })
+    .await;
+    assert_eq!(env.mock.requests.lock().unwrap().len(), 2);
 }
 
 #[serial]

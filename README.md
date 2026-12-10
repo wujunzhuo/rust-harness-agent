@@ -31,6 +31,10 @@
 `invalid_api_key`、`session_in_use`、`timeout`、`turn_in_progress`、
 `context_overflow`）。
 
+LLM 请求在**开始流式输出之前**遇到 429、连接错误或 5xx 时会自动退避重试一次
+（429 优先用 `Retry-After`，其余固定 500ms；退避受整轮 LLM 截止时间约束）。
+一旦开始输出 delta 就不再重试，避免向客户端重复推送；流中途的异常终止仍按错误返回。
+
 会话同时只属于一个连接，且连接与 session 一一绑定：`authenticate` 可在
 `_meta.sessionId` 里请求续用已有 session；若它仍被其他连接占用，返回
 `session_in_use`，客户端应改走 `session/new` 新建会话（需要延续上下文时由客户端

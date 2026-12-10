@@ -12,6 +12,7 @@
 //! stays with the caller: dropping the returned stream aborts the request.
 
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context as TaskContext, Poll};
 use std::time::Duration;
 
@@ -30,6 +31,9 @@ use crate::error::AgentError;
 /// Absolute instant by which one LLM request must be completely finished.
 /// Created once by the caller and shared by every I/O phase in this module.
 pub type Deadline = Instant;
+
+/// Fallback backoff when a retryable failure has no usable `Retry-After`.
+const RETRY_BACKOFF: Duration = Duration::from_millis(500);
 
 /// One incremental piece of a streamed assistant response.
 #[derive(Debug, Clone, PartialEq)]
@@ -156,6 +160,49 @@ impl LlmClient {
         tools: &[Value],
         max_tokens: Option<u32>,
     ) -> Result<Pin<Box<dyn Stream<Item = Result<LlmDelta, AgentError>> + Send>>, AgentError> {
+        let messages = Arc::new(messages);
+        // Only failures before the body starts streaming are safe to retry:
+        // once deltas reach the client, replaying them would duplicate output.
+        let mut retried = false;
+        loop {
+            match self
+                .send_chat(deadline, messages.clone(), tools, max_tokens)
+                .await
+            {
+                Ok(response) => {
+                    return Ok(Box::pin(unfold(
+                        SseState::new(response.bytes_stream(), deadline),
+                        |mut state| async move { state.next_item().await.map(|item| (item, state)) },
+                    )));
+                }
+                Err((err, backoff)) => {
+                    if !retried && let Some(delay) = backoff {
+                        // The backoff must fit inside the absolute deadline
+                        // and leave time for the retried request itself.
+                        if Instant::now()
+                            .checked_add(delay)
+                            .is_some_and(|wake| wake < deadline)
+                        {
+                            retried = true;
+                            tokio::time::sleep(delay).await;
+                            continue;
+                        }
+                    }
+                    return Err(err);
+                }
+            }
+        }
+    }
+
+    /// One send attempt. The optional duration is a backoff for retryable
+    /// failures (429, connection errors, 5xx); other errors are final.
+    async fn send_chat(
+        &self,
+        deadline: Deadline,
+        messages: Arc<Vec<ChatMessage>>,
+        tools: &[Value],
+        max_tokens: Option<u32>,
+    ) -> Result<reqwest::Response, (AgentError, Option<Duration>)> {
         let body = PromptBody::new(&self.config.llm_model, messages, tools, max_tokens);
         let mut request = self
             .http
@@ -171,8 +218,12 @@ impl LlmClient {
         // that accepts the TCP connection but never sends response headers is
         // cut off here instead of hanging the turn forever.
         let response = match tokio::time::timeout_at(deadline, request.send()).await {
-            Ok(result) => result.map_err(classify_transport)?,
-            Err(_) => return Err(AgentError::Timeout),
+            Ok(Ok(response)) => response,
+            Ok(Err(err)) => {
+                let retry = err.is_connect();
+                return Err((classify_transport(err), retry.then_some(RETRY_BACKOFF)));
+            }
+            Err(_) => return Err((AgentError::Timeout, None)),
         };
         let status = response.status();
 
@@ -183,7 +234,11 @@ impl LlmClient {
                 .and_then(|v| v.to_str().ok())
                 .and_then(|v| v.trim().parse::<u64>().ok())
                 .map(|secs| secs.saturating_mul(1_000));
-            return Err(AgentError::RateLimited { retry_after_ms });
+            let delay = retry_after_ms
+                .filter(|ms| *ms > 0)
+                .map(Duration::from_millis)
+                .unwrap_or(RETRY_BACKOFF);
+            return Err((AgentError::RateLimited { retry_after_ms }, Some(delay)));
         }
 
         if !status.is_success() {
@@ -194,22 +249,19 @@ impl LlmClient {
                 Err(_) => String::new(),
             };
             let detail = detail.chars().take(500).collect::<String>();
-            return Err(
-                if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
-                    AgentError::LlmAuth
-                } else {
-                    AgentError::LlmProvider {
-                        message: format!("HTTP {status}: {detail}"),
-                        status: Some(status.as_u16()),
-                    }
-                },
-            );
+            let error = if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+                AgentError::LlmAuth
+            } else {
+                AgentError::LlmProvider {
+                    message: format!("HTTP {status}: {detail}"),
+                    status: Some(status.as_u16()),
+                }
+            };
+            let retry = status.is_server_error().then_some(RETRY_BACKOFF);
+            return Err((error, retry));
         }
 
-        Ok(Box::pin(unfold(
-            SseState::new(response.bytes_stream(), deadline),
-            |mut state| async move { state.next_item().await.map(|item| (item, state)) },
-        )))
+        Ok(response)
     }
 
     /// Non-streaming convenience: consume a streamed completion and return the
@@ -299,7 +351,10 @@ pub fn openai_messages(messages: &[ChatMessage]) -> Vec<Value> {
 /// the suffix with stream options and tool definitions. Memory stays bounded
 /// by the largest single message instead of the whole prompt.
 struct PromptBody {
-    messages: std::vec::IntoIter<ChatMessage>,
+    /// Shared so a retry can build a fresh streaming body without deep-copying
+    /// a 128k prompt.
+    messages: Arc<Vec<ChatMessage>>,
+    index: usize,
     head: Option<Bytes>,
     tail: Option<Bytes>,
     first: bool,
@@ -308,7 +363,7 @@ struct PromptBody {
 impl PromptBody {
     fn new(
         model: &str,
-        messages: Vec<ChatMessage>,
+        messages: Arc<Vec<ChatMessage>>,
         tools: &[Value],
         max_tokens: Option<u32>,
     ) -> Self {
@@ -324,7 +379,8 @@ impl PromptBody {
         }
         tail.push('}');
         Self {
-            messages: messages.into_iter(),
+            messages,
+            index: 0,
             head: Some(Bytes::from(head)),
             tail: Some(Bytes::from(tail)),
             first: true,
@@ -340,13 +396,14 @@ impl Stream for PromptBody {
         if let Some(head) = this.head.take() {
             return Poll::Ready(Some(Ok(head)));
         }
-        if let Some(msg) = this.messages.next() {
+        if let Some(msg) = this.messages.get(this.index) {
+            this.index += 1;
             let mut buf = String::new();
             if !this.first {
                 buf.push(',');
             }
             this.first = false;
-            match serde_json::to_string(&message_to_wire(&msg)) {
+            match serde_json::to_string(&message_to_wire(msg)) {
                 Ok(json) => {
                     buf.push_str(&json);
                     Poll::Ready(Some(Ok(Bytes::from(buf))))
@@ -784,7 +841,7 @@ mod tests {
             ChatMessage::assistant("hi"),
         ];
         let tools = vec![json!({"type": "function", "function": {"name": "bash"}})];
-        let mut body = PromptBody::new("mock-model", messages, &tools, Some(64));
+        let mut body = PromptBody::new("mock-model", messages.into(), &tools, Some(64));
         let mut bytes = Vec::new();
         while let Some(item) = body.next().await {
             bytes.extend_from_slice(&item.expect("body chunk"));

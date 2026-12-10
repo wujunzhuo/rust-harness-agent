@@ -2023,6 +2023,63 @@ async fn session_load_replays_history_and_keeps_the_binding() {
 
 #[serial]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_load_replays_tool_calls_and_their_results() {
+    // An assistant message that only requests a tool has empty text. Replay
+    // must still emit the ToolCall and the matching completed ToolCallUpdate.
+    let env = start_test_env(vec![
+        Scripted::ToolCall {
+            calls: vec![ScriptedCall {
+                id: "call_1".into(),
+                name: "bash".into(),
+                arguments: r#"{"command":"echo hi"}"#.into(),
+            }],
+            fragment_size: 8,
+        },
+        Scripted::Text {
+            chunks: vec!["done".into()],
+            chunk_delay_ms: 0,
+        },
+    ])
+    .await;
+    connect_collecting(&env.ws_url, |cx, updates| {
+        Box::pin(async move {
+            let session_id = authenticate_and_new_session(&cx, TEST_API_KEY).await;
+            cx.send_request(PromptRequest::new(
+                session_id.clone(),
+                vec![text_block("run a tool")],
+            ))
+            .block_task()
+            .await
+            .unwrap();
+
+            updates.lock().unwrap().clear();
+            cx.send_request(LoadSessionRequest::new(session_id, std::env::temp_dir()))
+                .block_task()
+                .await
+                .unwrap();
+
+            let calls = tool_calls_with_status(&updates, ToolCallStatus::InProgress);
+            assert!(
+                calls
+                    .iter()
+                    .any(|call| call.name.as_deref() == Some("bash")),
+                "the tool request must be replayed: {calls:?}"
+            );
+            let results = tool_call_updates(&updates, "call_1");
+            assert!(
+                results
+                    .iter()
+                    .any(|update| update.fields.status == Some(ToolCallStatus::Completed)),
+                "the matching tool result must be replayed: {results:?}"
+            );
+            Ok(())
+        })
+    })
+    .await;
+}
+
+#[serial]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn session_load_is_rejected_while_another_connection_holds_it() {
     let env = start_test_env(vec![Scripted::Text {
         chunks: vec!["answer".into()],

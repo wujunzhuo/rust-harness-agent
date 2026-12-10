@@ -1,4 +1,4 @@
-//! The tenant apps registry, loaded from the `apps` table in SQLite.
+//! The tenant apps registry, loaded from the `app` table in SQLite.
 //!
 //! The table holds only customer choices: id, API key, LLM endpoint/model/
 //! credentials, system prompt and the model's context window. Budgets and
@@ -26,13 +26,13 @@ pub struct LoadedApp {
 
 /// The loaded apps registry: every app the server will accept.
 #[derive(Debug, Clone)]
-pub struct AppsRegistry {
+pub struct AppRegistry {
     pub apps: Vec<LoadedApp>,
 }
 
-impl AppsRegistry {
+impl AppRegistry {
     /// Read and validate every row using the default server limits.
-    pub async fn load_store(store: &dyn Store) -> Result<Self, AppsError> {
+    pub async fn load_store(store: &dyn Store) -> Result<Self, AppError> {
         Self::load_store_with_limits(store, &ServerLimits::default()).await
     }
 
@@ -44,17 +44,17 @@ impl AppsRegistry {
     pub async fn load_store_with_limits(
         store: &dyn Store,
         limits: &ServerLimits,
-    ) -> Result<Self, AppsError> {
+    ) -> Result<Self, AppError> {
         let rows = store
             .list_apps()
             .await
-            .map_err(|err| AppsError::Storage(err.to_string()))?;
+            .map_err(|err| AppError::Storage(err.to_string()))?;
         Self::from_rows(rows, limits)
     }
 
-    fn from_rows(rows: Vec<AppRow>, limits: &ServerLimits) -> Result<Self, AppsError> {
+    fn from_rows(rows: Vec<AppRow>, limits: &ServerLimits) -> Result<Self, AppError> {
         if rows.is_empty() {
-            return Err(AppsError::Empty);
+            return Err(AppError::Empty);
         }
         let mut ids: HashSet<String> = HashSet::new();
         let mut api_keys: HashSet<String> = HashSet::new();
@@ -62,45 +62,45 @@ impl AppsRegistry {
         for row in rows {
             let app = row.id;
             if app.is_empty() {
-                return Err(AppsError::Invalid {
+                return Err(AppError::Invalid {
                     app,
                     message: "id must not be empty".into(),
                 });
             }
             if !ids.insert(app.clone()) {
-                return Err(AppsError::DuplicateId(app));
+                return Err(AppError::DuplicateId(app));
             }
             if row.api_key.is_empty() {
-                return Err(AppsError::BadApiKey { app });
+                return Err(AppError::BadApiKey { app });
             }
             if !api_keys.insert(row.api_key.clone()) {
-                return Err(AppsError::BadApiKey { app });
+                return Err(AppError::BadApiKey { app });
             }
             if row.llm_base_url.trim().is_empty() {
-                return Err(AppsError::Invalid {
+                return Err(AppError::Invalid {
                     app,
                     message: "llm_base_url must not be empty".into(),
                 });
             }
             if row.llm_model.trim().is_empty() {
-                return Err(AppsError::Invalid {
+                return Err(AppError::Invalid {
                     app,
                     message: "llm_model must not be empty".into(),
                 });
             }
             let model_window =
-                usize::try_from(row.context_model_window).map_err(|_| AppsError::Invalid {
+                usize::try_from(row.context_model_window).map_err(|_| AppError::Invalid {
                     app: app.clone(),
                     message: "context_model_window must be positive".into(),
                 })?;
             let max_output_tokens =
-                usize::try_from(row.context_max_output_tokens).map_err(|_| AppsError::Invalid {
+                usize::try_from(row.context_max_output_tokens).map_err(|_| AppError::Invalid {
                     app: app.clone(),
                     message: "context_max_output_tokens must be positive".into(),
                 })?;
             let reserved = max_output_tokens.saturating_add(limits.safety_margin_tokens);
             if model_window == 0 || max_output_tokens == 0 || reserved >= model_window {
-                return Err(AppsError::Invalid {
+                return Err(AppError::Invalid {
                     app,
                     message: format!(
                         "context_model_window ({model_window}) must exceed \
@@ -150,12 +150,12 @@ impl AppsRegistry {
     }
 }
 
-/// What went wrong loading the apps table.
+/// What went wrong loading the app table.
 #[derive(Debug, thiserror::Error)]
-pub enum AppsError {
-    #[error("cannot load apps from storage: {0}")]
+pub enum AppError {
+    #[error("cannot load app records from storage: {0}")]
     Storage(String),
-    #[error("no apps are configured; add one with harness-agent create-app")]
+    #[error("no app is configured; add one with harness-agent create-app")]
     Empty,
     #[error("duplicate app id '{0}'")]
     DuplicateId(String),
@@ -188,8 +188,8 @@ fn api_key_equals(expected: &str, presented: &str) -> bool {
 mod tests {
     use super::*;
     use crate::context::DEFAULT_MODEL_WINDOW;
-    use crate::store::SqliteStore;
-    use crate::tokens::TokenizerKind;
+    use crate::store::{SessionStore, SqliteStore};
+    use crate::token::TokenizerKind;
 
     fn app_row(id: &str, api_key: &str) -> AppRow {
         AppRow {
@@ -204,12 +204,12 @@ mod tests {
         }
     }
 
-    async fn load(rows: Vec<AppRow>) -> Result<AppsRegistry, AppsError> {
+    async fn load(rows: Vec<AppRow>) -> Result<AppRegistry, AppError> {
         let store = SqliteStore::memory();
         for row in &rows {
             store.insert_app(row.clone()).await.expect("insert app");
         }
-        AppsRegistry::load_store(store.as_ref()).await
+        AppRegistry::load_store(store.as_ref()).await
     }
 
     #[tokio::test]
@@ -249,7 +249,7 @@ mod tests {
 
     #[tokio::test]
     async fn empty_table_is_an_error() {
-        assert!(matches!(load(vec![]).await, Err(AppsError::Empty)));
+        assert!(matches!(load(vec![]).await, Err(AppError::Empty)));
     }
 
     #[tokio::test]
@@ -268,8 +268,8 @@ mod tests {
         // Storage prevents duplicate ids, so exercise the validation directly.
         let rows = vec![app_row("acme", "a"), app_row("acme", "b")];
         assert!(matches!(
-            AppsRegistry::from_rows(rows, &ServerLimits::default()),
-            Err(AppsError::DuplicateId(_))
+            AppRegistry::from_rows(rows, &ServerLimits::default()),
+            Err(AppError::DuplicateId(_))
         ));
     }
 
@@ -278,19 +278,19 @@ mod tests {
         let mut row = app_row("acme", "");
         assert!(matches!(
             load(vec![row.clone()]).await,
-            Err(AppsError::BadApiKey { .. })
+            Err(AppError::BadApiKey { .. })
         ));
         row.api_key = "secret".into();
         row.llm_base_url = String::new();
         assert!(matches!(
             load(vec![row.clone()]).await,
-            Err(AppsError::Invalid { .. })
+            Err(AppError::Invalid { .. })
         ));
         row.llm_base_url = "http://x/v1".into();
         row.llm_model = String::new();
         assert!(matches!(
             load(vec![row]).await,
-            Err(AppsError::Invalid { .. })
+            Err(AppError::Invalid { .. })
         ));
     }
 
@@ -300,7 +300,7 @@ mod tests {
         row.context_model_window = 1_000;
         assert!(matches!(
             load(vec![row]).await,
-            Err(AppsError::Invalid { .. })
+            Err(AppError::Invalid { .. })
         ));
     }
 

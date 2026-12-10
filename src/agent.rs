@@ -32,14 +32,14 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::apps::AppsRegistry;
+use crate::app::AppRegistry;
 use crate::config::{AppConfig, ServerLimits};
 use crate::error::AgentError;
 use crate::execution::{ExecutionBackend, SubprocessBackend};
 use crate::llm::LlmClient;
 use crate::session::{SessionError, SessionRegistry};
 use crate::store::{SqliteStore, Store};
-use crate::tools::ToolRegistry;
+use crate::tool::ToolRegistry;
 use crate::turn;
 
 /// The only auth method advertised in `initialize` and expected in
@@ -104,7 +104,7 @@ impl ServerCtx {
         self
     }
 
-    fn semaphore_for(&self, app: &crate::apps::LoadedApp) -> Arc<tokio::sync::Semaphore> {
+    fn semaphore_for(&self, app: &crate::app::LoadedApp) -> Arc<tokio::sync::Semaphore> {
         let mut semaphores = self.tool_semaphores.lock().unwrap();
         match semaphores.get(&app.id) {
             Some((limit, semaphore)) if *limit == app.config.max_concurrent_tool_calls => {
@@ -152,7 +152,7 @@ pub struct BoundApp {
 
 impl BoundApp {
     fn from_loaded(
-        loaded: &crate::apps::LoadedApp,
+        loaded: &crate::app::LoadedApp,
         execution: Arc<dyn ExecutionBackend>,
         tool_semaphore: Arc<tokio::sync::Semaphore>,
     ) -> Self {
@@ -340,9 +340,9 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
                     return Ok(());
                 }
 
-                // Re-read the apps table now: hot reload — edits apply to the
+                // Re-read the app table now: hot reload — edits apply to the
                 // next connection without a restart.
-                let registry = match AppsRegistry::load_store_with_limits(
+                let registry = match AppRegistry::load_store_with_limits(
                     auth_server.store.as_ref(),
                     &auth_server.limits,
                 )

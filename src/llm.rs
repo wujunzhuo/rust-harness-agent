@@ -82,7 +82,7 @@ impl LlmClient {
     /// Stream one chat completion for `messages` under `deadline`.
     ///
     /// `tools` are pre-serialized OpenAI-format tool definitions (see
-    /// [`crate::tools::ToolRegistry::openai_specs`]); an empty slice omits the
+    /// [`crate::tool::ToolRegistry::openai_specs`]); an empty slice omits the
     /// `tools` field entirely.
     ///
     /// Returns a stream of deltas. The stream ends after the provider's

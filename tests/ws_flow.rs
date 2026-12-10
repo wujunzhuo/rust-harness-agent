@@ -1600,7 +1600,7 @@ async fn session_history_survives_a_server_restart() {
     {
         let conn = rusqlite::Connection::open(&db_path).unwrap();
         let rows: Vec<(String, Option<String>)> = conn
-            .prepare("SELECT role, model FROM messages ORDER BY seq")
+            .prepare("SELECT role, model FROM message ORDER BY seq")
             .unwrap()
             .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
             .unwrap()

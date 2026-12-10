@@ -51,7 +51,7 @@
 
 ## 添加 app
 
-app 的每个客户可配置字段都是 `apps` 表里的一列，用 CLI 子命令创建。**app id 和
+app 的每个客户可配置字段都是 `app` 表里的一列，用 CLI 子命令创建。**app id 和
 鉴权用的 API key 都由服务端生成并打印，需要自己保存好**：
 
 ```bash
@@ -112,22 +112,28 @@ cargo run -- serve                      # 默认 127.0.0.1:8080；不带子命�
 
 ## 存储
 
-持久化通过 `Store` trait 抽象，`SqliteStore` 是当前唯一实现（单写入线程、
-FIFO、退出时 drain）。以后换后端只需实现该 trait，不需要改 session / app 逻辑。
+持久化拆成两个 trait：`SessionStore` 管 app 配置和 session 元数据（事务性强、
+延迟低），`MessageStore` 只做"按 session 追加消息 + 按 session 顺序读消息"，不含
+任何聚合查询，以后可以换成日志服务；`Store` 把两者组合起来供服务使用。
+`SqliteStore` 同时实现这两个 trait（单写入线程、FIFO、退出时 drain）。
 
-三个表：`apps`（app 配置）、`sessions`（checkpoint + `last_seen_ms`）、`messages`。
-`messages` 每行是一条消息，列有 `app_id`、`session_id`、`turn_id`、`seq`、
-`role`（`system` / `developer` / `user` / `assistant` / `tool`）、`content`、
-`tool_calls`（JSON 数组）、`tool_call_id`、`tool_name`、`created_at`、`model`。
-其中 `turn_id` 是 session 内从 1 递增的轮次号，同一轮的用户消息、工具调用、
-工具结果和最终回复共用它；`seq` 才是消息顺序号；`created_at` 是 ISO-8601 UTC
-文本（如 `2026-12-10T03:04:05.123Z`）。`model` 是这条消息对应的模型名：
-user / tool 等请求侧消息记请求的模型名，assistant 消息记 provider 在 SSE 响应中
-报告的模型名；未报告或未写入时为 NULL，不做回退。
-压缩/裁剪只影响发给模型的 prompt，库里的原始消息不变。
+三个表均为单数：`app`（app 配置）、`session`（checkpoint、`last_seen_ms`、
+`max_turn_id`、`next_seq`）、`message`（消息记录）。`turn_id` 和 `seq` 都由
+`session` 行上的计数器原子分配，不再从消息表做 `MAX()`；失败的轮次/写入会留下
+号码空洞，只要求单调。`message` 每行是一条消息，列有 `app_id`、`session_id`、
+`turn_id`、`seq`、`role`（`system` / `developer` / `user` / `assistant` / `tool`）、
+`content`、`tool_calls`（JSON 数组）、`tool_call_id`、`tool_name`、`created_at`、
+`model`。`created_at` 是 ISO-8601 UTC 文本（如 `2026-12-10T03:04:05.123Z`）；
+`model` 是这条消息对应的模型名：user / tool 等请求侧消息记请求的模型名，
+assistant 消息记 provider 在 SSE 响应中报告的模型名；未报告或未写入时为 NULL，
+不做回退。压缩/裁剪只影响发给模型的 prompt，库里的原始消息不变。
 
-旧版 `messages` 表（只有 `json` 列）不会自动迁移：升级前需手工删除它，
-`sessions` / `apps` 表保留。
+`snapshot()` 先读消息记录再读 checkpoint；写入顺序相反（先消息、后 checkpoint），
+因此摘要只会落后于可见历史。checkpoint 带 `turn_id`，只覆盖完整的轮次。
+
+表结构变更不做启动迁移：旧库的 `apps` / `sessions` / `messages` 需要手工改名，
+并给 `session` 加 `max_turn_id` / `next_seq` 两列（从旧消息表回填）。旧版只有
+`json` 列的 `messages` 需人工处理。
 
 ## Web 演示页
 

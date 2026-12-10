@@ -174,9 +174,16 @@ impl SessionRegistry {
         if !exists {
             return Err(SessionError::NotFound(session_id.to_string()));
         }
+        // Allocate the sequence number from the session row before recording
+        // the message; the message store never runs aggregate queries.
+        let seq = self
+            .store
+            .allocate_seq(app_id, session_id)
+            .await
+            .map_err(|err| SessionError::Storage(err.to_string()))?;
         let stored = StoredMessage {
             turn_id,
-            seq: 0, // assigned by the store
+            seq: seq as i64,
             role: msg.role,
             content: msg.content,
             tool_calls: msg.tool_calls,
@@ -186,7 +193,7 @@ impl SessionRegistry {
             model,
         };
         self.store
-            .append(app_id, session_id, &stored, now_millis())
+            .append(app_id, session_id, &stored)
             .await
             .map_err(|err| SessionError::Storage(err.to_string()))
     }
@@ -330,11 +337,11 @@ impl SessionRegistry {
         if inner.turns.contains_key(&key) {
             return Err(SessionError::TurnInProgress);
         }
-        // The storage channel is FIFO: every message of an earlier turn is
-        // committed before this read is answered, so MAX(turn_id)+1 is safe.
+        // Turn numbers are allocated atomically in the session row, not derived
+        // from the message log; no FIFO ordering assumption is needed.
         let turn_id = self
             .store
-            .next_turn_id(app_id, session_id)
+            .allocate_turn(app_id, session_id, now_millis())
             .await
             .map_err(|err| SessionError::Storage(err.to_string()))?;
         let turn = TurnHandle {
@@ -415,6 +422,7 @@ fn decode_messages(messages: Vec<StoredMessage>) -> Option<Vec<ChatMessage>> {
         messages
             .into_iter()
             .map(|stored| ChatMessage {
+                turn_id: stored.turn_id,
                 role: stored.role,
                 content: stored.content,
                 tool_calls: stored.tool_calls,
@@ -559,6 +567,7 @@ mod tests {
                 SummaryCheckpoint {
                     covered_messages: 3,
                     summary: "earlier".into(),
+                    turn_id: 1,
                 },
             )
             .await
@@ -713,6 +722,7 @@ mod tests {
                     SummaryCheckpoint {
                         covered_messages: 1,
                         summary: "checkpoint".into(),
+                        turn_id: 1,
                     },
                 )
                 .await

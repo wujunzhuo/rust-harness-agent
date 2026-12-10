@@ -6,7 +6,7 @@
 //! Modules are added incrementally; see the git history for the build-up.
 
 pub mod agent;
-pub mod apps;
+pub mod app;
 pub mod builtin;
 pub mod config;
 pub mod context;
@@ -16,6 +16,6 @@ pub mod llm;
 pub mod prompt;
 pub mod session;
 pub mod store;
-pub mod tokens;
-pub mod tools;
+pub mod token;
+pub mod tool;
 pub mod turn;

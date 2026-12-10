@@ -28,7 +28,7 @@ use crate::context::{
 use crate::error::AgentError;
 use crate::llm::LlmClient;
 use crate::session::SessionRegistry;
-use crate::tokens::TokenCounter;
+use crate::token::TokenCounter;
 
 /// Result of preparing one prompt.
 #[derive(Debug)]
@@ -89,7 +89,20 @@ pub async fn build_prompt(
         .ok_or_else(|| AgentError::SessionNotFound(session_id.to_string()))?;
     let covered = checkpoint
         .as_ref()
-        .map(|checkpoint| checkpoint.covered_messages.min(history.len()))
+        .map(|checkpoint| {
+            if checkpoint.turn_id == 0 {
+                // Checkpoint written before turn_id existed.
+                return checkpoint.covered_messages.min(history.len());
+            }
+            // Coverage is bounded by both the recorded count and the turns the
+            // checkpoint actually summarizes. If the record store lags behind
+            // the metadata store, the summary never eats unseen messages.
+            let covered_by_turn = history
+                .iter()
+                .take_while(|message| message.turn_id <= checkpoint.turn_id)
+                .count();
+            checkpoint.covered_messages.min(covered_by_turn)
+        })
         .unwrap_or(0);
     let active = &history[covered..];
     let was_interrupted = interrupted(&history);
@@ -207,9 +220,16 @@ pub async fn build_prompt(
     }
 
     if compressed && new_covered > covered && !summary.is_empty() {
+        // Record the last covered turn so the checkpoint can be aligned to a
+        // turn boundary when records and metadata are stored separately.
+        let covered_turn_id = history
+            .get(new_covered.saturating_sub(1))
+            .map(|message| message.turn_id)
+            .unwrap_or(0);
         let checkpoint = SummaryCheckpoint {
             covered_messages: new_covered,
             summary: summary.clone(),
+            turn_id: covered_turn_id,
         };
         if let Err(err) = sessions
             .set_checkpoint(app_id, session_id, checkpoint)
@@ -417,7 +437,7 @@ fn render_message(out: &mut String, msg: &ChatMessage) {
 mod tests {
     use super::*;
     use crate::config::AppConfig;
-    use crate::tokens::TokenizerKind;
+    use crate::token::TokenizerKind;
 
     fn test_llm() -> LlmClient {
         let cfg = AppConfig {
@@ -499,6 +519,7 @@ mod tests {
                 SummaryCheckpoint {
                     covered_messages: 2,
                     summary: "the earlier plan".into(),
+                    turn_id: 1,
                 },
             )
             .await

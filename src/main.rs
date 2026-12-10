@@ -4,7 +4,7 @@
 //! `harness-agent create-app MODEL` inserts a tenant app into the SQLite file
 //! named by `config.yaml`. The server exposes `/acp` (WebSocket + HTTP/SSE) and
 //! `/health`. Apps, sessions and checkpoints live in SQLite (see
-//! [`harness_agent::apps`] and [`harness_agent::store`]).
+//! [`harness_agent::app`] and [`harness_agent::store`]).
 
 use std::error::Error;
 use std::path::PathBuf;
@@ -15,9 +15,9 @@ use clap::{Parser, Subcommand};
 use uuid::Uuid;
 
 use harness_agent::agent::{ServerCtx, build_agent};
-use harness_agent::apps::AppsRegistry;
+use harness_agent::app::AppRegistry;
 use harness_agent::config::{DEFAULT_CONFIG_PATH, ServerConfig};
-use harness_agent::store::{AppRow, SqliteStore, Store};
+use harness_agent::store::{AppRow, SessionStore, SqliteStore, Store};
 
 /// How often the session GC sweeps for expired sessions.
 const GC_INTERVAL: Duration = Duration::from_secs(60);
@@ -145,7 +145,7 @@ async fn serve(config: ServerConfig) -> Result<(), Box<dyn Error>> {
     let server = ServerCtx::open(config.session_ttl, &config.db_path)?;
 
     // Fail fast: with no valid apps no client could ever authenticate.
-    let registry = AppsRegistry::load_store(server.store.as_ref()).await?;
+    let registry = AppRegistry::load_store(server.store.as_ref()).await?;
     let app_ids: Vec<&str> = registry.apps.iter().map(|app| app.id.as_str()).collect();
     tracing::info!(
         bind_addr = %config.bind_addr,

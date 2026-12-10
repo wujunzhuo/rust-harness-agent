@@ -34,8 +34,8 @@ use crate::error::AgentError;
 use crate::llm::LlmDelta;
 use crate::prompt::{Prepared, build_prompt};
 use crate::session::SessionRegistry;
-use crate::tokens::TokenCounter;
-use crate::tools::{AppContext, ToolResult};
+use crate::token::TokenCounter;
+use crate::tool::{AppContext, ToolResult};
 
 /// Why a turn ended. Maps 1:1 onto an ACP `StopReason`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -576,7 +576,7 @@ fn send_session_update(cx: &ConnectionTo<Client>, session_id: &SessionId, update
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tools::ToolRegistry;
+    use crate::tool::ToolRegistry;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -588,7 +588,7 @@ mod tests {
         }
     }
 
-    fn app_with(tool: impl crate::tools::Tool + 'static) -> AppContext {
+    fn app_with(tool: impl crate::tool::Tool + 'static) -> AppContext {
         let mut registry = ToolRegistry::new();
         registry.register(Arc::new(tool));
         AppContext::new(Arc::new(registry))
@@ -598,7 +598,7 @@ mod tests {
     struct SleepTool;
 
     #[async_trait::async_trait]
-    impl crate::tools::Tool for SleepTool {
+    impl crate::tool::Tool for SleepTool {
         fn name(&self) -> &str {
             "sleep"
         }
@@ -625,7 +625,7 @@ mod tests {
     struct BarrierTool(Arc<tokio::sync::Barrier>);
 
     #[async_trait::async_trait]
-    impl crate::tools::Tool for BarrierTool {
+    impl crate::tool::Tool for BarrierTool {
         fn name(&self) -> &str {
             "barrier"
         }
@@ -652,7 +652,7 @@ mod tests {
 
     #[tokio::test]
     async fn known_tool_result_is_returned() {
-        let app = app_with(crate::tools::EchoTool);
+        let app = app_with(crate::tool::EchoTool);
         let result = execute_one(
             &app,
             &call("c1", "echo", r#"{"message":"hi"}"#),
@@ -666,7 +666,7 @@ mod tests {
 
     #[tokio::test]
     async fn unknown_tool_is_an_error() {
-        let app = app_with(crate::tools::EchoTool);
+        let app = app_with(crate::tool::EchoTool);
         let err = execute_one(
             &app,
             &call("c1", "missing", "{}"),
@@ -680,7 +680,7 @@ mod tests {
 
     #[tokio::test]
     async fn argument_parsing_rules() {
-        let app = app_with(crate::tools::EchoTool);
+        let app = app_with(crate::tool::EchoTool);
         // Garbage JSON is an error, not a panic.
         let err = execute_one(
             &app,
@@ -726,7 +726,7 @@ mod tests {
     async fn tool_fanout_obeys_semaphore_limit() {
         struct ActiveTool(Arc<AtomicUsize>, Arc<AtomicUsize>);
         #[async_trait::async_trait]
-        impl crate::tools::Tool for ActiveTool {
+        impl crate::tool::Tool for ActiveTool {
             fn name(&self) -> &str {
                 "active"
             }
@@ -781,7 +781,7 @@ mod tests {
     async fn cancellation_waits_for_tool_cleanup_before_releasing_slot() {
         struct CleanupTool(Arc<AtomicUsize>);
         #[async_trait::async_trait]
-        impl crate::tools::Tool for CleanupTool {
+        impl crate::tool::Tool for CleanupTool {
             fn name(&self) -> &str {
                 "cleanup"
             }

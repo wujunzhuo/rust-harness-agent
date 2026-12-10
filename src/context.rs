@@ -16,7 +16,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::tokens::TokenCounter;
+use crate::token::TokenCounter;
 
 /// Default total context window assumed for an app that does not override it.
 pub const DEFAULT_MODEL_WINDOW: usize = 32_768;
@@ -54,7 +54,7 @@ pub enum Role {
 }
 
 impl Role {
-    /// Lowercase name used in the `messages.role` column.
+    /// Lowercase name used in the `message.role` column.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::System => "system",
@@ -95,6 +95,9 @@ pub struct ToolCallRequest {
 /// One message in a session's history.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ChatMessage {
+    /// 1-based turn this message belongs to; 0 for synthetic messages.
+    #[serde(default)]
+    pub turn_id: u64,
     pub role: Role,
     pub content: String,
     /// Assistant messages only: tool calls requested by the model.
@@ -111,6 +114,7 @@ pub struct ChatMessage {
 impl ChatMessage {
     fn new(role: Role, content: String) -> Self {
         Self {
+            turn_id: 0,
             role,
             content,
             tool_calls: Vec::new(),
@@ -179,7 +183,7 @@ pub struct ContextConfig {
     /// Maximum tokens in a generated summary.
     pub summary_max_tokens: usize,
     /// BPE encoding used for counting.
-    pub tokenizer: crate::tokens::TokenizerKind,
+    pub tokenizer: crate::token::TokenizerKind,
 }
 
 impl Default for ContextConfig {
@@ -194,7 +198,7 @@ impl Default for ContextConfig {
             compress_at_tokens: None,
             summary_target_ratio: DEFAULT_SUMMARY_TARGET_RATIO,
             summary_max_tokens: DEFAULT_SUMMARY_MAX_TOKENS,
-            tokenizer: crate::tokens::TokenizerKind::Cl100kBase,
+            tokenizer: crate::token::TokenizerKind::Cl100kBase,
         }
     }
 }
@@ -253,10 +257,15 @@ impl ContextConfig {
 ///
 /// `covered_messages` counts from the start of the session history; messages
 /// before it are represented by `summary` and are no longer sent verbatim.
+/// `turn_id` records the last fully covered turn so coverage can be aligned to
+/// a turn boundary when messages and metadata are stored separately. Older
+/// checkpoints written before this field existed use `turn_id == 0`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SummaryCheckpoint {
     pub covered_messages: usize,
     pub summary: String,
+    #[serde(default)]
+    pub turn_id: u64,
 }
 
 /// Message-list turn boundaries: a turn starts at a `User` message and runs
@@ -343,7 +352,7 @@ pub fn elide_old_tool_results(messages: &[ChatMessage], keep_recent: usize) -> V
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tokens::{TokenCounter, TokenizerKind};
+    use crate::token::{TokenCounter, TokenizerKind};
 
     fn counter() -> TokenCounter {
         TokenCounter::new(TokenizerKind::Cl100kBase)

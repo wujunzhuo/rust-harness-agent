@@ -13,7 +13,7 @@
 use async_trait::async_trait;
 use serde_json::{Value, json};
 
-use crate::tools::{AppContext, Tool, ToolResult};
+use crate::tool::{AppContext, Tool, ToolResult};
 
 /// Per-stream cap for `bash` stdout/stderr. Oversized output is truncated.
 const MAX_BASH_OUTPUT_CHARS: usize = 200_000;
@@ -103,7 +103,7 @@ mod tests {
     use std::sync::Arc;
 
     fn app() -> AppContext {
-        let mut registry = crate::tools::ToolRegistry::new();
+        let mut registry = crate::tool::ToolRegistry::new();
         registry.register(Arc::new(BashTool));
         AppContext::new(Arc::new(registry))
     }
@@ -177,7 +177,7 @@ mod tests {
 
     #[test]
     fn only_bash_is_builtin() {
-        let registry = crate::tools::ToolRegistry::with_builtins();
+        let registry = crate::tool::ToolRegistry::with_builtins();
         let names: Vec<String> = registry
             .openai_specs()
             .iter()

@@ -48,6 +48,50 @@ pub enum LlmDelta {
     },
     /// A fragment of a tool call's JSON arguments (accumulate per `index`).
     ToolCallArguments { index: usize, fragment: String },
+    /// The provider reported why the completion ended (`finish_reason`).
+    FinishReason(FinishReason),
+}
+
+/// Why a chat completion stream ended, as reported by the provider in the
+/// final chunk's `finish_reason` (absent when the stream just ended at
+/// `[DONE]`/EOF without one).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FinishReason {
+    /// The model produced a complete reply (`stop`, or an unknown value the
+    /// provider invented — treated as a normal end).
+    Stop,
+    /// The reply was cut off by `max_tokens` / the provider's length limit.
+    Length,
+    /// The model stopped to request tool calls.
+    ToolCalls,
+    /// The provider aborted the completion (content filter, backend error).
+    ContentFilter,
+    /// Any other provider-reported reason (kept verbatim in the error).
+    Other(String),
+}
+
+impl FinishReason {
+    /// Parse the wire value of `finish_reason`.
+    fn from_wire(value: &str) -> Self {
+        match value {
+            "stop" => Self::Stop,
+            "length" => Self::Length,
+            "tool_calls" => Self::ToolCalls,
+            "content_filter" => Self::ContentFilter,
+            other => Self::Other(other.to_string()),
+        }
+    }
+
+    /// The wire value as reported by the provider (verbatim for `Other`).
+    pub fn as_wire(&self) -> &str {
+        match self {
+            Self::Stop => "stop",
+            Self::Length => "length",
+            Self::ToolCalls => "tool_calls",
+            Self::ContentFilter => "content_filter",
+            Self::Other(value) => value,
+        }
+    }
 }
 
 /// Client for one OpenAI-compatible provider.
@@ -188,7 +232,8 @@ impl LlmClient {
                 LlmDelta::Model(_)
                 | LlmDelta::Reasoning(_)
                 | LlmDelta::ToolCallStart { .. }
-                | LlmDelta::ToolCallArguments { .. } => {}
+                | LlmDelta::ToolCallArguments { .. }
+                | LlmDelta::FinishReason(_) => {}
             }
         }
         Ok(text)
@@ -329,6 +374,8 @@ enum LineAction {
     Deltas(Vec<LlmDelta>),
     /// The `data: [DONE]` terminator.
     Finished,
+    /// An in-band error object (`{"error": ...}`) inside a 200 SSE stream.
+    Error(AgentError),
 }
 
 /// Parse one SSE line (without the trailing newline).
@@ -349,6 +396,26 @@ fn process_line(line: &str) -> Result<LineAction, AgentError> {
         message: format!("malformed SSE chunk: {e}"),
         status: None,
     })?;
+    // In-band errors: some providers report failures as a 200-OK SSE stream
+    // carrying `{"error": ...}` (Azure, several OpenAI-compatible proxies).
+    // Ignoring those silently would surface as an empty "successful" reply.
+    if chunk.get("error").is_some_and(Value::is_object) {
+        let error = &chunk["error"];
+        let message = error
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("provider reported an in-band error");
+        let code = error.get("code");
+        let detail = match code {
+            Some(Value::String(text)) => format!("{message} (code: {text})"),
+            _ => message.to_string(),
+        };
+        let detail: String = detail.chars().take(500).collect();
+        return Ok(LineAction::Error(AgentError::LlmProvider {
+            message: detail,
+            status: None,
+        }));
+    }
     Ok(LineAction::Deltas(deltas_from_chunk(&chunk)))
 }
 
@@ -363,6 +430,9 @@ fn deltas_from_chunk(chunk: &Value) -> Vec<LlmDelta> {
         return deltas;
     };
     for choice in choices {
+        if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
+            deltas.push(LlmDelta::FinishReason(FinishReason::from_wire(reason)));
+        }
         let Some(delta) = choice.get("delta") else {
             continue;
         };
@@ -430,6 +500,9 @@ struct SseState {
     pending: std::vec::IntoIter<LlmDelta>,
     finished: bool,
     deadline: Deadline,
+    /// Last `finish_reason` the provider reported, if any. A stream that
+    /// ends without one (no `[DONE]`, no `finish_reason`) is truncated.
+    saw_finish_reason: bool,
 }
 
 impl SseState {
@@ -443,12 +516,16 @@ impl SseState {
             pending: Vec::new().into_iter(),
             finished: false,
             deadline,
+            saw_finish_reason: false,
         }
     }
 
     /// Pull the next delta; `None` ends the stream.
     async fn next_item(&mut self) -> Option<Result<LlmDelta, AgentError>> {
         if let Some(delta) = self.pending.next() {
+            if matches!(delta, LlmDelta::FinishReason(_)) {
+                self.saw_finish_reason = true;
+            }
             return Some(Ok(delta));
         }
         if self.finished {
@@ -463,6 +540,9 @@ impl SseState {
                     Ok(LineAction::Deltas(deltas)) => {
                         let mut iter = deltas.into_iter();
                         if let Some(first) = iter.next() {
+                            if matches!(first, LlmDelta::FinishReason(_)) {
+                                self.saw_finish_reason = true;
+                            }
                             self.pending = iter;
                             return Some(Ok(first));
                         }
@@ -471,6 +551,7 @@ impl SseState {
                         self.finished = true;
                         return None;
                     }
+                    Ok(LineAction::Error(err)) => return Some(Err(err)),
                     Err(err) => return Some(Err(err)),
                 }
             }
@@ -495,12 +576,34 @@ impl SseState {
                     // (blank/whitespace-only buffers parse as Ignore).
                     self.finished = true;
                     let rest = std::mem::take(&mut self.buffer);
-                    if let Ok(LineAction::Deltas(deltas)) = process_line(&rest) {
-                        let mut iter = deltas.into_iter();
-                        if let Some(first) = iter.next() {
-                            self.pending = iter;
-                            return Some(Ok(first));
+                    match process_line(&rest) {
+                        Ok(LineAction::Deltas(deltas)) => {
+                            let mut iter = deltas.into_iter();
+                            if let Some(first) = iter.next() {
+                                if matches!(first, LlmDelta::FinishReason(_)) {
+                                    self.saw_finish_reason = true;
+                                }
+                                self.pending = iter;
+                                return Some(Ok(first));
+                            }
                         }
+                        // A provider may end the stream with `[DONE]` but no
+                        // trailing newline; that is an explicit, valid end.
+                        Ok(LineAction::Finished) => return None,
+                        Ok(LineAction::Error(err)) => return Some(Err(err)),
+                        Err(err) => return Some(Err(err)),
+                        Ok(LineAction::Ignore) => {}
+                    }
+                    // A stream that died before reporting `finish_reason`
+                    // (and without `[DONE]`) is truncated mid-completion:
+                    // surfacing it as a normal end would silently store a
+                    // partial answer as the final reply.
+                    if !self.saw_finish_reason {
+                        return Some(Err(AgentError::LlmProvider {
+                            message: "provider stream ended unexpectedly before finish_reason"
+                                .into(),
+                            status: None,
+                        }));
                     }
                     return None;
                 }
@@ -618,9 +721,59 @@ mod tests {
     }
 
     #[test]
+    fn finish_reason_chunk_yields_a_finish_delta() {
+        let chunk = json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]});
+        assert_eq!(
+            deltas_from_chunk(&chunk),
+            vec![LlmDelta::FinishReason(FinishReason::Stop)]
+        );
+        let chunk = json!({"choices": [{"finish_reason": "length"}]});
+        assert_eq!(
+            deltas_from_chunk(&chunk),
+            vec![LlmDelta::FinishReason(FinishReason::Length)]
+        );
+        let chunk = json!({"choices": [{"finish_reason": "tool_calls"}]});
+        assert_eq!(
+            deltas_from_chunk(&chunk),
+            vec![LlmDelta::FinishReason(FinishReason::ToolCalls)]
+        );
+        // Unknown provider-specific reasons are kept, not dropped.
+        let chunk = json!({"choices": [{"finish_reason": "function_call"}]});
+        assert_eq!(
+            deltas_from_chunk(&chunk),
+            vec![LlmDelta::FinishReason(FinishReason::Other(
+                "function_call".into()
+            ))]
+        );
+    }
+
+    #[test]
+    fn in_band_error_chunk_is_a_provider_error() {
+        let line = r#"data: {"error": {"message": "boom", "code": "server_error"}}"#;
+        match process_line(line) {
+            Ok(LineAction::Error(err)) => {
+                assert!(matches!(err, AgentError::LlmProvider { status: None, .. }));
+                assert!(err.to_string().contains("boom"), "{err}");
+            }
+            other => panic!("expected an in-band error, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn malformed_chunk_is_a_provider_error() {
         let err = process_line("data: not json").unwrap_err();
         assert!(matches!(err, AgentError::LlmProvider { .. }));
+    }
+
+    #[tokio::test]
+    async fn done_without_trailing_newline_ends_the_stream_cleanly() {
+        // Some providers close the connection right after `[DONE]` without a
+        // final newline. It is still an explicit end, not a truncated stream.
+        let bytes =
+            futures::stream::iter(vec![Ok::<_, reqwest::Error>(Bytes::from("data: [DONE]"))]);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut state = SseState::new(bytes, deadline);
+        assert!(state.next_item().await.is_none());
     }
 
     #[tokio::test]

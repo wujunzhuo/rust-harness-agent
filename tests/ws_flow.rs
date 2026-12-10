@@ -68,6 +68,16 @@ enum Scripted {
         reasoning: Vec<String>,
         chunks: Vec<String>,
     },
+    /// An in-band `{"error": ...}` event inside an otherwise 200 SSE stream.
+    ErrorChunk { message: String, code: String },
+    /// Text deltas followed by a `finish_reason` chunk, then `[DONE]`.
+    TextWithFinish {
+        chunks: Vec<String>,
+        finish_reason: String,
+    },
+    /// Text deltas and no `[DONE]` / `finish_reason`: a truncated stream
+    /// that must surface as an error, not a final answer.
+    Truncated { chunks: Vec<String> },
     /// Answer with an HTTP error status instead of a stream.
     Status {
         code: u16,
@@ -114,6 +124,31 @@ async fn chat_completions(State(mock): State<MockLlm>, body: String) -> Response
         }) => {
             let events = chunks.iter().map(|c| text_chunk_event(c)).collect();
             sse_response(events, chunk_delay_ms)
+        }
+        Some(Scripted::ErrorChunk { message, code }) => {
+            let events = vec![format!(
+                "data: {}\n\n",
+                json!({ "error": { "message": message, "code": code, "type": "server_error" } })
+            )];
+            sse_response(events, 0)
+        }
+        Some(Scripted::TextWithFinish {
+            chunks,
+            finish_reason,
+        }) => {
+            let mut events: Vec<String> = chunks.iter().map(|c| text_chunk_event(c)).collect();
+            events.push(format!(
+                "data: {}\n\n",
+                json!({
+                    "choices": [{ "index": 0, "delta": {}, "finish_reason": finish_reason }]
+                })
+            ));
+            sse_response(events, 0)
+        }
+        Some(Scripted::Truncated { chunks }) => {
+            // No `[DONE]`, no `finish_reason`: the connection just ends.
+            let events: Vec<String> = chunks.iter().map(|c| text_chunk_event(c)).collect();
+            sse_response_without_done(events)
         }
         Some(Scripted::ReasoningThenText { reasoning, chunks }) => {
             let mut events: Vec<String> = reasoning
@@ -214,6 +249,21 @@ fn tool_call_argument_event(index: usize, arguments_fragment: &str) -> String {
             }]
         })
     )
+}
+
+/// Like [`sse_response`] but omits the trailing `[DONE]` marker, simulating
+/// a provider that dies mid-stream.
+fn sse_response_without_done(events: Vec<String>) -> Response {
+    let stream = futures::stream::iter(
+        events
+            .into_iter()
+            .map(|event| Ok::<_, std::convert::Infallible>(Bytes::from(event))),
+    );
+    Response::builder()
+        .header("content-type", "text/event-stream")
+        .header("cache-control", "no-cache")
+        .body(Body::from_stream(stream))
+        .expect("build SSE response")
 }
 
 fn sse_response(events: Vec<String>, chunk_delay_ms: u64) -> Response {
@@ -863,6 +913,139 @@ async fn cancel_interrupts_stream_and_reports_cancelled() {
             let response = result.unwrap();
             // Cancellation must surface as stopReason "cancelled", not an error.
             assert_eq!(response.stop_reason, StopReason::Cancelled);
+
+            Ok(())
+        })
+    })
+    .await;
+}
+
+#[serial]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn in_band_error_chunk_is_reported_as_provider_error() {
+    // Some providers fail *inside* a 200-OK SSE stream with {"error": ...}.
+    // Ignoring it would surface as an empty "successful" reply.
+    let env = start_test_env(vec![Scripted::ErrorChunk {
+        message: "backend exploded".into(),
+        code: "server_error".into(),
+    }])
+    .await;
+
+    connect_collecting(&env.ws_url, |cx, _updates| {
+        Box::pin(async move {
+            let session_id = authenticate_and_new_session(&cx, TEST_API_KEY).await;
+            let error = cx
+                .send_request(PromptRequest::new(session_id, vec![text_block("hi")]))
+                .block_task()
+                .await
+                .unwrap_err();
+
+            assert_eq!(error.code.value(), -32603);
+            let data = error.data.as_ref().expect("error carries data");
+            assert_eq!(data["reason"], json!("llm_error"));
+            let message = error.message.to_string();
+            assert!(
+                message.contains("backend exploded"),
+                "provider message is surfaced: {message}"
+            );
+
+            Ok(())
+        })
+    })
+    .await;
+}
+
+#[serial]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn truncated_stream_without_finish_reason_is_an_error() {
+    // The provider sends some text, then the connection dies without [DONE]
+    // or any finish_reason. A partial answer must not be stored as final.
+    let env = start_test_env(vec![Scripted::Truncated {
+        chunks: vec!["half an ".into(), "answer".into()],
+    }])
+    .await;
+
+    connect_collecting(&env.ws_url, |cx, _updates| {
+        Box::pin(async move {
+            let session_id = authenticate_and_new_session(&cx, TEST_API_KEY).await;
+            let error = cx
+                .send_request(PromptRequest::new(session_id, vec![text_block("hi")]))
+                .block_task()
+                .await
+                .unwrap_err();
+
+            assert_eq!(error.code.value(), -32603);
+            let data = error.data.as_ref().expect("error carries data");
+            assert_eq!(data["reason"], json!("llm_error"));
+            assert!(
+                error.message.to_string().contains("finish_reason"),
+                "error explains the truncation: {}",
+                error.message
+            );
+
+            Ok(())
+        })
+    })
+    .await;
+}
+
+#[serial]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn finish_reason_length_is_reported_instead_of_storing_a_partial_answer() {
+    // finish_reason=length means the reply was cut off by the token limit;
+    // storing it as a normal end_turn would hide the failure.
+    let env = start_test_env(vec![Scripted::TextWithFinish {
+        chunks: vec!["cut off at ".into(), "the limit".into()],
+        finish_reason: "length".into(),
+    }])
+    .await;
+
+    connect_collecting(&env.ws_url, |cx, _updates| {
+        Box::pin(async move {
+            let session_id = authenticate_and_new_session(&cx, TEST_API_KEY).await;
+            let error = cx
+                .send_request(PromptRequest::new(session_id, vec![text_block("hi")]))
+                .block_task()
+                .await
+                .unwrap_err();
+
+            assert_eq!(error.code.value(), -32603);
+            let data = error.data.as_ref().expect("error carries data");
+            assert_eq!(data["reason"], json!("llm_error"));
+            assert!(
+                error.message.to_string().contains("length"),
+                "error names the finish reason: {}",
+                error.message
+            );
+
+            Ok(())
+        })
+    })
+    .await;
+}
+
+#[serial]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explicit_finish_reason_stop_ends_the_turn_normally() {
+    // A provider that reports finish_reason=stop (no [DONE] reliance) must
+    // still produce a clean end_turn.
+    let env = start_test_env(vec![Scripted::TextWithFinish {
+        chunks: vec!["complete ".into(), "answer".into()],
+        finish_reason: "stop".into(),
+    }])
+    .await;
+
+    connect_collecting(&env.ws_url, |cx, updates| {
+        Box::pin(async move {
+            let session_id = authenticate_and_new_session(&cx, TEST_API_KEY).await;
+            updates.lock().unwrap().clear();
+            let response = cx
+                .send_request(PromptRequest::new(session_id, vec![text_block("hi")]))
+                .block_task()
+                .await
+                .unwrap();
+            assert_eq!(response.stop_reason, StopReason::EndTurn);
+            assert_eq!(chunks_text(&updates), "complete answer");
 
             Ok(())
         })

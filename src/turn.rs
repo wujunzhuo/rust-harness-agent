@@ -31,7 +31,7 @@ use agent_client_protocol::v1::schema::{
 use crate::agent::BoundApp;
 use crate::context::{ChatMessage, ToolCallRequest};
 use crate::error::AgentError;
-use crate::llm::LlmDelta;
+use crate::llm::{FinishReason, LlmDelta};
 use crate::prompt::{Prepared, build_prompt};
 use crate::session::SessionRegistry;
 use crate::token::TokenCounter;
@@ -179,6 +179,8 @@ pub async fn run_turn(
         let mut content = String::new();
         let mut response_model: Option<String> = None;
         let mut tool_calls: BTreeMap<usize, PartialToolCall> = BTreeMap::new();
+        // Why the provider ended this completion, if it reported one.
+        let mut finish_reason: Option<FinishReason> = None;
         // All chunks of one assistant message share this id; a new LLM call
         // (e.g. after tool results) starts a new message. Reasoning chunks use
         // their own id so clients can render and collapse them separately.
@@ -228,6 +230,9 @@ pub async fn run_turn(
                                 .arguments
                                 .push_str(&fragment);
                         }
+                        LlmDelta::FinishReason(reason) => {
+                            finish_reason = Some(reason);
+                        }
                     },
                 },
             }
@@ -247,6 +252,25 @@ pub async fn run_turn(
 
         // Final answer: no tool calls requested.
         if tool_calls.is_empty() {
+            // `length` means the reply was cut off by the token limit and
+            // `content_filter` that the provider aborted the completion;
+            // storing either as a normal final answer would hide a failure
+            // from the client.
+            match finish_reason {
+                Some(FinishReason::Length) | Some(FinishReason::ContentFilter) => {
+                    return Err(AgentError::LlmProvider {
+                        message: format!(
+                            "completion ended with finish_reason={}; the answer is incomplete",
+                            finish_reason.unwrap().as_wire()
+                        ),
+                        status: None,
+                    });
+                }
+                Some(FinishReason::Stop)
+                | Some(FinishReason::ToolCalls)
+                | Some(FinishReason::Other(_))
+                | None => {}
+            }
             sessions
                 .append_with_model(
                     app_id,

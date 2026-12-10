@@ -737,17 +737,23 @@ function renderSessionList(infos) {
   }
 }
 
+async function fetchSessionInfos() {
+  const infos = [];
+  let cursor;
+  do {
+    const res = await request("session/list", cursor ? { cursor } : {});
+    infos.push(...(res.sessions || []));
+    cursor = res.nextCursor || null;
+  } while (cursor && infos.length < 500);
+  return infos;
+}
+
 async function loadSessions() {
   if (!ws || ws.readyState !== 1) return;
   const generation = ++sessionListGeneration;
-  const infos = [];
-  let cursor;
+  let infos;
   try {
-    do {
-      const res = await request("session/list", cursor ? { cursor } : {});
-      infos.push(...(res.sessions || []));
-      cursor = res.nextCursor || null;
-    } while (cursor && infos.length < 500);
+    infos = await fetchSessionInfos();
   } catch (e) {
     setStatus("会话列表加载失败：" + formatError(e), "err");
     return;
@@ -886,13 +892,31 @@ async function openConnection(reuse) {
       }
       const appId = auth && auth._meta ? auth._meta.appId : "?";
       if (!sessionId) {
-        const sess = await request("session/new", { cwd: ".", mcpServers: [] });
-        sessionId = sess.sessionId;
-        transcript = [];
-        $("chat").innerHTML = "";
-        toolEls.clear(); assistantEls.clear(); thoughtEls.clear();
-        lastAssistantEl = null;
-        addMsg("system", `会话已创建：${sessionId}`);
+        // No local session id: join the most recent existing session instead
+        // of creating yet another empty one. Only the 新建会话 button calls
+        // session/new explicitly.
+        resetChat();
+        let joined = false;
+        const infos = await fetchSessionInfos().catch(() => []);
+        for (const info of infos) {
+          try {
+            await request("session/load", {
+              sessionId: info.sessionId, cwd: "/", mcpServers: [],
+            });
+            sessionId = info.sessionId;
+            joined = true;
+            break;
+          } catch (_) { /* taken or gone: try the next most recent session */ }
+        }
+        if (joined) {
+          flushTranscript();
+          addMsg("system", `已接入最近会话：${sessionId.slice(0, 8)}…`);
+        } else {
+          const sess = await request("session/new", { cwd: "/", mcpServers: [] });
+          sessionId = sess.sessionId;
+          resetChat();
+          addMsg("system", `会话已创建：${sessionId}`);
+        }
       } else if (!transcript.length) {
         // Session id survived but the local transcript did not: ask the
         // server to replay it on this same connection.
@@ -960,7 +984,7 @@ async function openConnection(reuse) {
   socket.onerror = () => { /* onclose follows; status set there */ };
 }
 
-/** User clicked Connect: explicitly start a fresh session for this tab. */
+/** User clicked Connect: reattach to the most recent session (or create one if none exists). */
 async function connect() {
   cancelReconnect();
   intentionalClose = true;
@@ -985,22 +1009,35 @@ function promptOnce(text) {
   });
 }
 
-/** Stored id is stale or taken by another connection: start a fresh tab session. */
+/**
+ * Current session became unavailable: try to attach to another recent session
+ * on this same socket. Only the 新建会话 button is allowed to call session/new.
+ * Returns false when no session can be attached, so send() stops.
+ */
 async function recoverSession(text, reason) {
-  $("chat").innerHTML = "";
-  toolEls.clear(); assistantEls.clear(); thoughtEls.clear();
-  lastAssistantEl = null;
-  transcript = [];
-  needsTranscriptRender = false;
-  const sess = await request("session/new", { cwd: ".", mcpServers: [] });
-  sessionId = sess.sessionId;
+  resetChat();
+  const infos = await fetchSessionInfos().catch(() => []);
+  let loaded = false;
+  for (const info of infos) {
+    if (info.sessionId === sessionId) continue;
+    try {
+      await request("session/load", {
+        sessionId: info.sessionId, cwd: "/", mcpServers: [],
+      });
+      sessionId = info.sessionId;
+      loaded = true;
+      break;
+    } catch (_) { /* taken or gone: try the next one */ }
+  }
+  if (!loaded) {
+    addMsg("error", `原会话不可用（${reason}），且没有可接入的会话；请点击「＋」新建会话后重试。`);
+    return false;
+  }
   saveTab();
   loadSessions().catch(() => {});
-  const note = reason === "session_in_use"
-    ? `原会话被其他连接占用，已新建：${sessionId.slice(0, 8)}…`
-    : `原会话已失效（服务重启或已过期），已新建：${sessionId.slice(0, 8)}…`;
-  addMsg("system", note);
+  addMsg("system", `原会话不可用，已接入：${sessionId.slice(0, 8)}…`);
   addMsg("user", text);
+  return true;
 }
 
 async function send() {
@@ -1028,8 +1065,8 @@ async function send() {
     } catch (e) {
       const reason = e && e.data && e.data.reason;
       if (reason !== "session_not_found" && reason !== "session_in_use") throw e;
-      await recoverSession(text, reason);
-      res = await promptOnce(text); // retry once on the fresh session
+      if (!(await recoverSession(text, reason))) return;
+      res = await promptOnce(text); // retry once on the attached session
     }
     finishAssistant(res && res.stopReason);
   } catch (e) {

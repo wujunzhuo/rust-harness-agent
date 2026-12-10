@@ -157,8 +157,10 @@ prompt，库里的原始消息不变。
 推理过程、可展开/收起的工具调用卡片和取消。左侧会话栏用 `session/list` 列出并可
 随时切换；切换走**同一条 WebSocket** 上的 `session/load`，不会开第二个连接，
 因此仍严格保持"一个连接一个 session"。本地 `sessionStorage` 优先：有 transcript
-就用本地回放；没有时用 `session/load` 从服务端补回。存储按标签页隔离，不跨窗口共享；
-断线自动重连并重新接入原会话，刷新页面也会自动重接。直接打开，或：
+就用本地回放；有 sessionId 但 transcript 丢失时用 `session/load` 从服务端补回；
+**没有本地 sessionId 时先 `session/list` 接入最近的会话，不会凭空新建空会话**。
+只有点左侧「＋」才调用 `session/new`。存储按标签页隔离，不跨窗口共享；
+断线自动重连并重新接入原会话。直接打开，或：
 
 ```bash
 python3 web/serve.py   # http://localhost:8000，带 /health

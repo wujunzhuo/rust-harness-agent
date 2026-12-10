@@ -184,6 +184,7 @@ impl SessionRegistry {
         let stored = StoredMessage {
             turn_id,
             seq: seq as i64,
+            tokens: msg.tokens.map(|count| count as i64),
             role: msg.role,
             content: msg.content,
             tool_calls: msg.tool_calls,
@@ -423,6 +424,7 @@ fn decode_messages(messages: Vec<StoredMessage>) -> Option<Vec<ChatMessage>> {
             .into_iter()
             .map(|stored| ChatMessage {
                 turn_id: stored.turn_id,
+                tokens: stored.tokens.map(|count| count as u64),
                 role: stored.role,
                 content: stored.content,
                 tool_calls: stored.tool_calls,

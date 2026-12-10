@@ -80,8 +80,10 @@ pub struct AppRow {
 pub struct StoredMessage {
     /// 1-based number of the user turn inside the session.
     pub turn_id: u64,
-    /// Per-session message order, assigned by the store.
+    /// Per-session message order, allocated from the session row.
     pub seq: i64,
+    /// Exact token count computed once at write time. NULL for legacy rows.
+    pub tokens: Option<i64>,
     pub role: Role,
     pub content: String,
     pub tool_calls: Vec<ToolCallRequest>,
@@ -496,6 +498,7 @@ fn init_schema(conn: &Connection) -> Result<()> {
              tool_name TEXT,
              created_at TEXT NOT NULL,
              model TEXT,
+             tokens INTEGER,
              PRIMARY KEY (app_id, session_id, seq)
          );
          CREATE INDEX IF NOT EXISTS session_last_seen ON session(last_seen_ms);
@@ -574,8 +577,9 @@ fn run(mut conn: Connection, mut rx: mpsc::Receiver<Command>) -> Result<()> {
                 // aggregate over the message log.
                 conn.execute(
                     "INSERT INTO message(app_id, session_id, turn_id, seq, role, content,
-                                          tool_calls, tool_call_id, tool_name, created_at, model)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                                          tool_calls, tool_call_id, tool_name, created_at, model,
+                                          tokens)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                     params![
                         app,
                         session,
@@ -588,6 +592,7 @@ fn run(mut conn: Connection, mut rx: mpsc::Receiver<Command>) -> Result<()> {
                         message.tool_name,
                         message.created_at,
                         message.model,
+                        message.tokens,
                     ],
                 )?;
             }
@@ -704,7 +709,8 @@ fn run(mut conn: Connection, mut rx: mpsc::Receiver<Command>) -> Result<()> {
 /// Read message records in `seq` order. No session metadata is read here.
 fn list_messages(conn: &Connection, app: &str, session: &str) -> Result<Vec<StoredMessage>> {
     let mut stmt = conn.prepare(
-        "SELECT turn_id, seq, role, content, tool_calls, tool_call_id, tool_name, created_at, model
+        "SELECT turn_id, seq, role, content, tool_calls, tool_call_id, tool_name, created_at,
+                model, tokens
          FROM message WHERE app_id = ?1 AND session_id = ?2 ORDER BY seq",
     )?;
     let mut messages = Vec::new();
@@ -729,6 +735,7 @@ fn list_messages(conn: &Connection, app: &str, session: &str) -> Result<Vec<Stor
         Ok(StoredMessage {
             turn_id: row.get(0)?,
             seq: row.get(1)?,
+            tokens: row.get(9)?,
             role,
             content: row.get(3)?,
             tool_calls,
@@ -785,6 +792,7 @@ mod tests {
         StoredMessage {
             turn_id,
             seq: 0,
+            tokens: None,
             role,
             content: content.into(),
             tool_calls: Vec::new(),
@@ -813,6 +821,7 @@ mod tests {
         store.create("app", "s1", now_ms()).await.unwrap();
         let mut first = message(1, Role::User, "hi");
         first.seq = store.allocate_seq("app", "s1").await.unwrap() as i64;
+        first.tokens = Some(42);
         store.append("app", "s1", &first).await.unwrap();
         let mut second = message(1, Role::Assistant, "yo");
         second.seq = store.allocate_seq("app", "s1").await.unwrap() as i64;
@@ -829,6 +838,7 @@ mod tests {
         let snapshot = store.snapshot("app", "s1").await.unwrap().unwrap();
         assert_eq!(snapshot.messages.len(), 2);
         assert_eq!(snapshot.messages[0].seq, 1);
+        assert_eq!(snapshot.messages[0].tokens, Some(42));
         assert_eq!(snapshot.messages[0].turn_id, 1);
         assert_eq!(snapshot.messages[0].content, "hi");
         assert_eq!(snapshot.messages[1].seq, 2);

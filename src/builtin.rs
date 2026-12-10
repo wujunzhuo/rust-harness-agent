@@ -16,7 +16,9 @@ use serde_json::{Value, json};
 use crate::tool::{AppContext, Tool, ToolResult};
 
 /// Per-stream cap for `bash` stdout/stderr. Oversized output is truncated.
-const MAX_BASH_OUTPUT_CHARS: usize = 200_000;
+/// 32k chars is already ~8k tokens per stream; larger values mostly burn
+/// context budget and make every prompt assembly re-encode a huge string.
+const MAX_BASH_OUTPUT_CHARS: usize = 32_000;
 
 /// Extract a required string argument.
 fn required_str(args: &Value, key: &str) -> Result<String, String> {

@@ -53,6 +53,40 @@ fn interrupted(history: &[ChatMessage]) -> bool {
 
 const SUMMARY_INSTRUCTION: &str = "You compress the earlier part of an agent conversation into a compact summary. Preserve: the user's goals and constraints; important decisions; commands and their outcomes; and open TODOs. Do not invent facts. Output only the summary, with no preamble.";
 
+/// Fill cached token counts for messages that do not have one yet (legacy
+/// rows, elided stubs, synthetic notices). BPE is CPU-bound: run it on a
+/// blocking thread so prompt assembly never stalls a tokio worker.
+async fn fill_token_counts(counter: TokenCounter, messages: &mut [ChatMessage]) {
+    let pending: Vec<ChatMessage> = messages
+        .iter()
+        .filter(|msg| msg.tokens.is_none())
+        .cloned()
+        .collect();
+    if pending.is_empty() {
+        return;
+    }
+    let counted = tokio::task::spawn_blocking(move || {
+        pending
+            .iter()
+            .map(|msg| counter.count_message(msg) as u64)
+            .collect::<Vec<_>>()
+    })
+    .await;
+    let counts = counted.unwrap_or_else(|_| {
+        messages
+            .iter()
+            .filter(|msg| msg.tokens.is_none())
+            .map(|msg| counter.count_message(msg) as u64)
+            .collect()
+    });
+    let mut iter = counts.into_iter();
+    for msg in messages.iter_mut() {
+        if msg.tokens.is_none() {
+            msg.tokens = iter.next();
+        }
+    }
+}
+
 /// Build the message list for the next LLM call.
 #[allow(clippy::too_many_arguments)]
 pub async fn build_prompt(
@@ -83,7 +117,7 @@ pub async fn build_prompt(
     };
     let budget = cfg.token_budget.unwrap_or(hard_budget).min(hard_budget);
 
-    let (history, checkpoint) = sessions
+    let (mut history, checkpoint) = sessions
         .snapshot(app_id, session_id)
         .await
         .ok_or_else(|| AgentError::SessionNotFound(session_id.to_string()))?;
@@ -104,6 +138,9 @@ pub async fn build_prompt(
             checkpoint.covered_messages.min(covered_by_turn)
         })
         .unwrap_or(0);
+    // Old rows may not have a stored count. Fill them once, off the runtime
+    // worker, so all later budget checks reuse integers.
+    fill_token_counts(counter, &mut history[covered..]).await;
     let active = &history[covered..];
     let was_interrupted = interrupted(&history);
     let mut summary = checkpoint
@@ -126,7 +163,8 @@ pub async fn build_prompt(
     }
 
     // Step 1: elide old tool results. If that alone is enough, stop here.
-    let elided = elide_old_tool_results(active, KEEP_RECENT_TOOL_RESULTS);
+    let mut elided = elide_old_tool_results(active, KEEP_RECENT_TOOL_RESULTS);
+    fill_token_counts(counter, &mut elided).await;
     let elided_tokens = counter
         .count_messages(&elided)
         .saturating_add(summary_tokens);
@@ -188,6 +226,7 @@ pub async fn build_prompt(
     }
 
     let mut history_messages = compose_history(&summary, fallback, &tail);
+    fill_token_counts(counter, &mut history_messages).await;
     if counter.count_messages(&history_messages) > budget {
         // Final hard trim: keep as much of the recent tail as the budget
         // allows, but never drop the summary/marker or the newest turn.
@@ -202,6 +241,7 @@ pub async fn build_prompt(
             );
             tail = tail[keep_from..].to_vec();
             history_messages = compose_history(&summary, fallback, &tail);
+            fill_token_counts(counter, &mut history_messages).await;
             // Make the loss explicit rather than silent.
             let notice =
                 ChatMessage::system("[Some recent turns were omitted to fit the context window.]");
@@ -330,7 +370,7 @@ async fn summarize_prefix(
     let mut chunk_tokens = 0usize;
 
     for msg in prefix {
-        let tokens = counter.count_message(msg);
+        let tokens = counter.count_message_cached(msg);
         if !chunk.is_empty() && chunk_tokens + tokens > chunk_budget {
             match summarize_chunk(counter, cfg, llm, llm_timeout, token, &summary, &chunk).await {
                 ChunkOutcome::Summary(text) => summary = text,

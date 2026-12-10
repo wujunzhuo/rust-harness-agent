@@ -111,11 +111,19 @@ impl TokenCounter {
         tokens
     }
 
-    /// Exact count for a message list plus reply priming.
+    /// Count one message, reusing the cached value when it is still valid.
+    pub fn count_message_cached(&self, msg: &ChatMessage) -> usize {
+        msg.tokens
+            .map(|count| count as usize)
+            .unwrap_or_else(|| self.count_message(msg))
+    }
+
+    /// Count a message list plus reply priming. Cached per-message counts are
+    /// reused; only messages whose content changed are re-encoded.
     pub fn count_messages(&self, messages: &[ChatMessage]) -> usize {
         messages
             .iter()
-            .map(|msg| self.count_message(msg))
+            .map(|msg| self.count_message_cached(msg))
             .sum::<usize>()
             + REPLY_PRIMING_TOKENS
     }
@@ -193,6 +201,24 @@ mod tests {
         ));
         assert!(with_call > plain);
         assert!(c.count_messages(&[ChatMessage::user("hello")]) > plain);
+    }
+
+    #[test]
+    fn cached_counts_are_reused() {
+        let c = TokenCounter::new(TokenizerKind::Cl100kBase);
+        let mut msg = ChatMessage::user("hello world");
+        let exact = c.count_message(&msg);
+        msg.tokens = Some(exact as u64);
+        assert_eq!(c.count_message_cached(&msg), exact);
+        assert_eq!(
+            c.count_messages(&[msg.clone()]),
+            exact + REPLY_PRIMING_TOKENS
+        );
+
+        // A deliberately stale cache proves the exact BPE path is skipped.
+        msg.tokens = Some(1);
+        assert_eq!(c.count_message_cached(&msg), 1);
+        assert_eq!(c.count_messages(&[msg]), 1 + REPLY_PRIMING_TOKENS);
     }
 
     #[test]

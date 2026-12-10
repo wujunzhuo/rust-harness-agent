@@ -59,6 +59,13 @@ impl TurnOutcome {
 /// Maximum tool calls accepted from one assistant response.
 const MAX_TOOL_CALLS_PER_RESPONSE: usize = 64;
 
+/// Attach an exact token count so the store can persist it and later prompt
+/// assembly can reuse it instead of re-encoding the message.
+fn counted(mut msg: ChatMessage, counter: &TokenCounter) -> ChatMessage {
+    msg.tokens = Some(counter.count_message(&msg) as u64);
+    msg
+}
+
 /// A tool call being accumulated across stream deltas.
 #[derive(Debug, Default)]
 struct PartialToolCall {
@@ -103,12 +110,16 @@ pub async fn run_turn(
 ) -> Result<TurnOutcome, AgentError> {
     let app_id = bound.app_id.as_str();
     let request_model = bound.state.llm.model().to_string();
+    let context_cfg = &bound.state.config.context;
+    let counter = TokenCounter::new(context_cfg.tokenizer);
+    // Count once at write time; the cache is stored with the message so later
+    // prompt assembly never has to re-encode large tool outputs.
     sessions
         .append_with_model(
             app_id,
             session_id,
             turn_id,
-            ChatMessage::user(user_text),
+            counted(ChatMessage::user(user_text), &counter),
             Some(request_model.clone()),
         )
         .await?;
@@ -119,8 +130,6 @@ pub async fn run_turn(
         bound.tool_semaphore.clone(),
     );
     let session_id = SessionId::from(session_id.to_string());
-    let context_cfg = &bound.state.config.context;
-    let counter = TokenCounter::new(context_cfg.tokenizer);
     let tool_specs = ctx.tools.openai_specs();
     // Tool definitions count against the model window too.
     let tool_tokens = counter.count(&serde_json::to_string(&tool_specs).unwrap_or_default());
@@ -276,7 +285,7 @@ pub async fn run_turn(
                     app_id,
                     &session_id.0,
                     turn_id,
-                    ChatMessage::assistant(content),
+                    counted(ChatMessage::assistant(content), &counter),
                     response_model,
                 )
                 .await?;
@@ -302,7 +311,10 @@ pub async fn run_turn(
                 app_id,
                 &session_id.0,
                 turn_id,
-                ChatMessage::assistant_with_tool_calls(content, calls.clone()),
+                counted(
+                    ChatMessage::assistant_with_tool_calls(content, calls.clone()),
+                    &counter,
+                ),
                 response_model,
             )
             .await?;
@@ -333,7 +345,7 @@ pub async fn run_turn(
                     app_id,
                     &session_id.0,
                     turn_id,
-                    message,
+                    counted(message, &counter),
                     Some(request_model.clone()),
                 )
                 .await?;

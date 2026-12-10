@@ -650,7 +650,7 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
                 }
                 let Some((history, _checkpoint)) = load_server
                     .sessions
-                    .snapshot(&bound.app_id, &session_id)
+                    .snapshot_without_touch(&bound.app_id, &session_id)
                     .await
                 else {
                     let _ = responder

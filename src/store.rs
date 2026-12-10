@@ -128,6 +128,15 @@ pub trait SessionStore: Send + Sync {
 
     async fn create(&self, app: &str, session: &str, last_seen_ms: i64) -> Result<()>;
 
+    /// Sessions of one app, newest first. `cursor` is `(last_seen_ms, session_id)`
+    /// of the previous page's last row.
+    async fn list_sessions(
+        &self,
+        app: &str,
+        cursor: Option<(i64, &str)>,
+        limit: usize,
+    ) -> Result<Vec<SessionMeta>>;
+
     /// Allocate the next 1-based turn number atomically and refresh `last_seen`.
     /// Gaps are allowed: a turn that fails before appending messages still
     /// consumes a number. Never derived from the message log.
@@ -166,15 +175,6 @@ pub trait MessageStore: Send + Sync {
 
     /// All messages of a session in `seq` order.
     async fn list_by_session(&self, app: &str, session: &str) -> Result<Vec<StoredMessage>>;
-
-    /// Sessions of one app, newest first. `cursor` is `(last_seen_ms, session_id)`
-    /// of the previous page's last row.
-    async fn list_sessions(
-        &self,
-        app: &str,
-        cursor: Option<(i64, &str)>,
-        limit: usize,
-    ) -> Result<Vec<SessionMeta>>;
 
     /// Persist counts recomputed after a tokenizer change: `(seq, tokens, tokenizer)`.
     async fn update_token_counts(
@@ -348,6 +348,22 @@ impl SessionStore for SqliteStore {
         .await
     }
 
+    async fn list_sessions(
+        &self,
+        app: &str,
+        cursor: Option<(i64, &str)>,
+        limit: usize,
+    ) -> Result<Vec<SessionMeta>> {
+        self.read(|reply| Command::ListSessions {
+            app: app.into(),
+            cursor_ms: cursor.map(|(ms, _)| ms),
+            cursor_id: cursor.map(|(_, id)| id.to_string()),
+            limit,
+            reply,
+        })
+        .await
+    }
+
     async fn allocate_turn(&self, app: &str, session: &str, last_seen_ms: i64) -> Result<u64> {
         self.read(|reply| Command::AllocateTurn {
             app: app.into(),
@@ -434,22 +450,6 @@ impl MessageStore for SqliteStore {
         self.read(|reply| Command::ListMessages {
             app: app.into(),
             session: session.into(),
-            reply,
-        })
-        .await
-    }
-
-    async fn list_sessions(
-        &self,
-        app: &str,
-        cursor: Option<(i64, &str)>,
-        limit: usize,
-    ) -> Result<Vec<SessionMeta>> {
-        self.read(|reply| Command::ListSessions {
-            app: app.into(),
-            cursor_ms: cursor.map(|(ms, _)| ms),
-            cursor_id: cursor.map(|(_, id)| id.to_string()),
-            limit,
             reply,
         })
         .await

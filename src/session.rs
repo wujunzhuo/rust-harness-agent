@@ -222,6 +222,30 @@ impl SessionRegistry {
         app_id: &str,
         session_id: &str,
     ) -> Option<(Vec<ChatMessage>, Option<SummaryCheckpoint>)> {
+        let result = self.snapshot_inner(app_id, session_id).await?;
+        self.store
+            .touch(app_id, session_id, now_millis())
+            .await
+            .ok()?;
+        Some(result)
+    }
+
+    /// Read the same view without updating `last_seen_ms`. Used by
+    /// `session/load`: viewing a session is not new chat activity and must not
+    /// reorder `session/list`.
+    pub async fn snapshot_without_touch(
+        &self,
+        app_id: &str,
+        session_id: &str,
+    ) -> Option<(Vec<ChatMessage>, Option<SummaryCheckpoint>)> {
+        self.snapshot_inner(app_id, session_id).await
+    }
+
+    async fn snapshot_inner(
+        &self,
+        app_id: &str,
+        session_id: &str,
+    ) -> Option<(Vec<ChatMessage>, Option<SummaryCheckpoint>)> {
         let snapshot = self.store.snapshot(app_id, session_id).await.ok()??;
         let mut messages = decode_messages(snapshot.messages)?;
         let checkpoint = snapshot
@@ -240,11 +264,6 @@ impl SessionRegistry {
             messages.push(ChatMessage::assistant(INTERRUPTED_TURN_NOTICE));
         }
         drop(inner);
-
-        self.store
-            .touch(app_id, session_id, now_millis())
-            .await
-            .ok()?;
         Some((messages, checkpoint))
     }
 
@@ -407,7 +426,17 @@ impl SessionRegistry {
     /// Delete sessions idle for at least `ttl` whose turn is not live.
     /// Returns the number evicted.
     pub async fn evict_expired(&self, ttl: Duration) -> usize {
-        let live: Vec<(String, String)> = self.inner.lock().await.turns.keys().cloned().collect();
+        // A session owned by a connection is in use even when no turn is
+        // running: loading it must not leave it eligible for GC.
+        let live: Vec<(String, String)> = {
+            let inner = self.inner.lock().await;
+            inner
+                .turns
+                .keys()
+                .chain(inner.owners.keys())
+                .cloned()
+                .collect()
+        };
         let ttl_ms = ttl.as_millis().min(i64::MAX as u128) as i64;
         let expired = match self.store.evict_expired(now_millis(), ttl_ms, live).await {
             Ok(expired) => expired,
@@ -472,8 +501,23 @@ fn interrupted_turn(messages: &[ChatMessage]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::SessionStore;
 
     const APP: &str = "app";
+
+    #[tokio::test]
+    async fn loading_a_session_does_not_change_list_order() {
+        let store = SqliteStore::memory();
+        let registry = SessionRegistry::with_store(store.clone());
+        store.create(APP, "s1", 1_000).await.unwrap();
+        store.create(APP, "s2", 2_000).await.unwrap();
+
+        assert!(registry.snapshot_without_touch(APP, "s1").await.is_some());
+        let rows = store.list_sessions(APP, None, 10).await.unwrap();
+        assert_eq!(rows[0].session_id, "s2");
+        assert_eq!(rows[1].session_id, "s1");
+        assert_eq!(rows[1].last_seen_ms, 1_000);
+    }
 
     #[tokio::test]
     async fn create_returns_unique_ids() {

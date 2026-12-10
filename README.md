@@ -42,7 +42,8 @@ LLM 请求在**开始流式输出之前**遇到 429、连接错误或 5xx 时会
 否则分别返回 `session_already_bound` / 被忽略。`session/new` 和 `session/load` 都会
 显式把绑定换成目标会话并释放旧占用。
 
-`session/list` 列出当前 app 的会话（按最近活动倒序，游标分页），只返回元数据；
+`session/list` 列出当前 app 的会话（按最近对话活动倒序，游标分页），只返回元数据；
+`session/load` 只读取历史，不更新排序用的活动时间，所以查看/切换会话不会让列表跳动。
 `session/load` 在响应前用一串标准 `session/update` 回放已存的历史 transcript，
 并把该会话绑定为当前连接唯一的会话。两者都要求先 `authenticate`。
 ACP 没有"直接返回历史数据"的方法，transcript 只能通过 `session/load` 的回放取得。

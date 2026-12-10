@@ -55,17 +55,14 @@ app 的每个客户可配置字段都是 `apps` 表里的一列，用 CLI 子命
 鉴权用的 API key 都由服务端生成并打印，需要自己保存好**：
 
 ```bash
-cargo run -- create-app qwen4-35b-a3b          # baseUrl 用默认值
-cargo run -- create-app deepseek-chat \
-    --base-url https://api.deepseek.com/v1 --llm-api-key sk-... \
-    --model-window 131072 --max-output-tokens 8192
+cargo run -- create-app
 ```
 
 数据库路径取自 `config.yaml` 的 `dbPath`。`create-app` 参数：
 
 | 参数 | 默认值 | 含义 |
 | --- | --- | --- |
-| `MODEL` | 必填 | 位置参数，模型名 |
+| `MODEL` | `viv-fast` | 可选位置参数，模型名 |
 | `--base-url` | `https://api.vivgrid.com/v1` | OpenAI 兼容端点（不含 `/chat/completions`） |
 | `--llm-api-key` | 空 | provider 的 Bearer token |
 | `--system-prompt-file` | 内置通用 agent 提示词（仅有 bash） | 从文件读系统提示 |
@@ -87,7 +84,7 @@ app 表在每次 `authenticate` 时重读，改完下一连接即生效。
 
 ```bash
 cp config.example.yaml config.yaml      # 设置 dbPath 等
-cargo run -- create-app <model>         # 添加一个 app（保存输出的 API key）
+cargo run -- create-app                 # 添加一个 app（保存输出的 API key）
 cargo run -- serve                      # 默认 127.0.0.1:8080；不带子命令等价
 ```
 

@@ -43,6 +43,7 @@ enum Commands {
 #[derive(Debug, clap::Args)]
 struct CreateAppArgs {
     /// Model name passed to the provider.
+    #[arg(default_value = "viv-fast")]
     model: String,
     /// OpenAI-compatible base URL, without `/chat/completions`.
     #[arg(long, default_value = DEFAULT_BASE_URL)]
@@ -210,10 +211,10 @@ mod tests {
         let cli = Cli::try_parse_from(["harness-agent", "serve"]).unwrap();
         assert!(matches!(cli.command, Some(Commands::Serve)));
 
-        let cli = Cli::try_parse_from(["harness-agent", "create-app", "m"]).unwrap();
+        let cli = Cli::try_parse_from(["harness-agent", "create-app"]).unwrap();
         match cli.command {
             Some(Commands::CreateApp(args)) => {
-                assert_eq!(args.model, "m");
+                assert_eq!(args.model, "viv-fast");
                 assert_eq!(args.base_url, DEFAULT_BASE_URL);
                 assert_eq!(
                     args.model_window,
@@ -222,6 +223,12 @@ mod tests {
             }
             other => panic!("expected create-app: {other:?}"),
         }
+
+        let cli = Cli::try_parse_from(["harness-agent", "create-app", "other-model"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Commands::CreateApp(args)) if args.model == "other-model"
+        ));
     }
 
     #[test]

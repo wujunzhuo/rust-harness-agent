@@ -25,9 +25,9 @@ use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
     AuthMethod, AuthMethodId, AuthenticateRequest, CancelNotification, ContentBlock,
-    InitializeRequest, NewSessionRequest, PromptRequest, SessionId, SessionNotification,
-    SessionUpdate, StopReason, TextContent, ToolCall, ToolCallId, ToolCallStatus, ToolCallUpdate,
-    ToolKind,
+    InitializeRequest, ListSessionsRequest, LoadSessionRequest, NewSessionRequest, PromptRequest,
+    SessionId, SessionNotification, SessionUpdate, StopReason, TextContent, ToolCall, ToolCallId,
+    ToolCallStatus, ToolCallUpdate, ToolKind,
 };
 use agent_client_protocol::{Agent, Client, on_receive_notification};
 use agent_client_protocol_http::{AcpHttpServer, HttpClient};
@@ -756,9 +756,10 @@ async fn initialize_advertises_minimal_capabilities() {
             // Protocol version 1.
             assert_eq!(init.protocol_version, ProtocolVersion::V1);
 
-            // loadSession: false, promptCapabilities all false.
+            // loadSession/session/list are advertised; promptCapabilities all false.
             let caps = &init.agent_capabilities;
-            assert!(!caps.load_session, "loadSession must be false");
+            assert!(caps.load_session, "loadSession must be true");
+            assert!(caps.session_capabilities.list.is_some());
             assert!(!caps.prompt_capabilities.image);
             assert!(!caps.prompt_capabilities.audio);
             assert!(!caps.prompt_capabilities.embedded_context);
@@ -1905,4 +1906,162 @@ async fn session_history_survives_a_server_restart() {
             .any(|message| message["content"] == json!("first answer")),
         "the restarted server must replay the first turn: {messages:?}"
     );
+}
+
+fn user_chunks_text(updates: &Updates) -> String {
+    updates
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|notification| match &notification.update {
+            SessionUpdate::UserMessageChunk(chunk) => match &chunk.content {
+                ContentBlock::Text(text) => Some(text.text.as_str()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+#[serial]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_list_returns_the_apps_sessions() {
+    let env = start_test_env(vec![]).await;
+    connect_collecting(&env.ws_url, |cx, _updates| {
+        Box::pin(async move {
+            initialize_and_authenticate(&cx, TEST_API_KEY).await;
+            let first = cx
+                .send_request(NewSessionRequest::new(std::env::temp_dir()))
+                .block_task()
+                .await
+                .unwrap()
+                .session_id;
+            let second = cx
+                .send_request(NewSessionRequest::new(std::env::temp_dir()))
+                .block_task()
+                .await
+                .unwrap()
+                .session_id;
+
+            let listed = cx
+                .send_request(ListSessionsRequest::new())
+                .block_task()
+                .await
+                .unwrap();
+            let ids: Vec<_> = listed
+                .sessions
+                .iter()
+                .map(|info| &info.session_id)
+                .collect();
+            assert_eq!(ids, vec![&second, &first]);
+            assert!(listed.next_cursor.is_none());
+
+            let bad = cx
+                .send_request(ListSessionsRequest::new().cursor("not-a-cursor"))
+                .block_task()
+                .await
+                .unwrap_err();
+            assert_eq!(bad.code.value(), -32602);
+            Ok(())
+        })
+    })
+    .await;
+}
+
+#[serial]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_load_replays_history_and_keeps_the_binding() {
+    let env = start_test_env(vec![
+        Scripted::Text {
+            chunks: vec!["first answer".into()],
+            chunk_delay_ms: 0,
+        },
+        Scripted::Text {
+            chunks: vec!["second answer".into()],
+            chunk_delay_ms: 0,
+        },
+    ])
+    .await;
+    connect_collecting(&env.ws_url, |cx, updates| {
+        Box::pin(async move {
+            let session_id = authenticate_and_new_session(&cx, TEST_API_KEY).await;
+            cx.send_request(PromptRequest::new(
+                session_id.clone(),
+                vec![text_block("first question")],
+            ))
+            .block_task()
+            .await
+            .unwrap();
+
+            updates.lock().unwrap().clear();
+            cx.send_request(LoadSessionRequest::new(
+                session_id.clone(),
+                std::env::temp_dir(),
+            ))
+            .block_task()
+            .await
+            .unwrap();
+            assert_eq!(user_chunks_text(&updates), "first question");
+            assert_eq!(chunks_text(&updates), "first answer");
+
+            // The loaded session is still the bound one: a prompt continues it
+            // without needing session/new.
+            updates.lock().unwrap().clear();
+            cx.send_request(PromptRequest::new(
+                session_id,
+                vec![text_block("second question")],
+            ))
+            .block_task()
+            .await
+            .unwrap();
+            assert!(chunks_text(&updates).contains("second answer"));
+            Ok(())
+        })
+    })
+    .await;
+}
+
+#[serial]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_load_is_rejected_while_another_connection_holds_it() {
+    let env = start_test_env(vec![Scripted::Text {
+        chunks: vec!["answer".into()],
+        chunk_delay_ms: 0,
+    }])
+    .await;
+    let (owner_tx, owner_rx) = tokio::sync::oneshot::channel::<SessionId>();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let owner = tokio::spawn({
+        let ws_url = env.ws_url.clone();
+        async move {
+            connect_collecting(&ws_url, |cx, _updates| {
+                Box::pin(async move {
+                    let session_id = authenticate_and_new_session(&cx, TEST_API_KEY).await;
+                    let _ = owner_tx.send(session_id);
+                    let _ = release_rx.await;
+                    Ok(())
+                })
+            })
+            .await;
+        }
+    });
+
+    let session_id = owner_rx.await.expect("owner created a session");
+    connect_collecting(&env.ws_url, |cx, _updates| {
+        Box::pin(async move {
+            initialize_and_authenticate(&cx, TEST_API_KEY).await;
+            let error = cx
+                .send_request(LoadSessionRequest::new(session_id, std::env::temp_dir()))
+                .block_task()
+                .await
+                .unwrap_err();
+            let data = error.data.as_ref().expect("error carries data");
+            assert_eq!(data["reason"], json!("session_in_use"));
+            Ok(())
+        })
+    })
+    .await;
+    let _ = release_tx.send(());
+    owner.await.unwrap();
 }

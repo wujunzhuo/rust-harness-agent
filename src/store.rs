@@ -72,6 +72,13 @@ pub struct AppRow {
     pub context_max_output_tokens: i64,
 }
 
+/// Minimal session metadata used by `session/list`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionMeta {
+    pub session_id: String,
+    pub last_seen_ms: i64,
+}
+
 /// One message as it is stored: the same fields as
 /// [`crate::context::ChatMessage`] plus the turn it belongs to and a UTC
 /// creation timestamp. `seq` is allocated from `sessions.next_seq` by the
@@ -160,6 +167,15 @@ pub trait MessageStore: Send + Sync {
     /// All messages of a session in `seq` order.
     async fn list_by_session(&self, app: &str, session: &str) -> Result<Vec<StoredMessage>>;
 
+    /// Sessions of one app, newest first. `cursor` is `(last_seen_ms, session_id)`
+    /// of the previous page's last row.
+    async fn list_sessions(
+        &self,
+        app: &str,
+        cursor: Option<(i64, &str)>,
+        limit: usize,
+    ) -> Result<Vec<SessionMeta>>;
+
     /// Persist counts recomputed after a tokenizer change: `(seq, tokens, tokenizer)`.
     async fn update_token_counts(
         &self,
@@ -235,6 +251,13 @@ enum Command {
         app: String,
         session: String,
         reply: oneshot::Sender<Result<Vec<StoredMessage>>>,
+    },
+    ListSessions {
+        app: String,
+        cursor_ms: Option<i64>,
+        cursor_id: Option<String>,
+        limit: usize,
+        reply: oneshot::Sender<Result<Vec<SessionMeta>>>,
     },
     UpdateTokens {
         app: String,
@@ -416,6 +439,22 @@ impl MessageStore for SqliteStore {
         .await
     }
 
+    async fn list_sessions(
+        &self,
+        app: &str,
+        cursor: Option<(i64, &str)>,
+        limit: usize,
+    ) -> Result<Vec<SessionMeta>> {
+        self.read(|reply| Command::ListSessions {
+            app: app.into(),
+            cursor_ms: cursor.map(|(ms, _)| ms),
+            cursor_id: cursor.map(|(_, id)| id.to_string()),
+            limit,
+            reply,
+        })
+        .await
+    }
+
     async fn update_token_counts(
         &self,
         app: &str,
@@ -464,8 +503,13 @@ pub fn utc_now() -> String {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
-    let secs = now.as_secs() as i64;
-    let millis = now.subsec_millis();
+    utc_from_millis(now.as_millis() as i64)
+}
+
+/// Format an epoch-millisecond timestamp as ISO-8601 UTC.
+pub fn utc_from_millis(ms: i64) -> String {
+    let secs = ms.div_euclid(1_000);
+    let millis = ms.rem_euclid(1_000) as u32;
     let days = secs.div_euclid(86_400);
     let seconds_of_day = secs.rem_euclid(86_400);
     let (year, month, day) = civil_from_days(days);
@@ -693,6 +737,34 @@ fn run(mut conn: Connection, mut rx: mpsc::Receiver<Command>) -> Result<()> {
                 reply,
             } => {
                 let result = list_messages(&conn, &app, &session);
+                let _ = reply.send(result);
+            }
+            Command::ListSessions {
+                app,
+                cursor_ms,
+                cursor_id,
+                limit,
+                reply,
+            } => {
+                let result = (|| -> Result<Vec<SessionMeta>> {
+                    let mut stmt = conn.prepare(
+                        "SELECT session_id, last_seen_ms FROM session
+                         WHERE app_id = ?1
+                           AND (?2 IS NULL OR last_seen_ms < ?2
+                                OR (last_seen_ms = ?2 AND session_id < ?3))
+                         ORDER BY last_seen_ms DESC, session_id DESC
+                         LIMIT ?4",
+                    )?;
+                    let rows =
+                        stmt.query_map(params![app, cursor_ms, cursor_id, limit as i64], |row| {
+                            Ok(SessionMeta {
+                                session_id: row.get(0)?,
+                                last_seen_ms: row.get(1)?,
+                            })
+                        })?;
+                    rows.collect::<std::result::Result<Vec<_>, _>>()
+                        .map_err(Into::into)
+                })();
                 let _ = reply.send(result);
             }
             Command::UpdateTokens {

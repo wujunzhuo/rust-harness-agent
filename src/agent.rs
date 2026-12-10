@@ -15,18 +15,22 @@
 //! README for the method surface and wire format.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
     AgentCapabilities, AuthMethod, AuthMethodAgent, AuthMethodId, AuthenticateRequest,
-    AuthenticateResponse, CancelNotification, ContentBlock, Implementation, InitializeRequest,
-    InitializeResponse, NewSessionRequest, NewSessionResponse, PromptCapabilities, PromptRequest,
-    PromptResponse,
+    AuthenticateResponse, CancelNotification, Content, ContentBlock, ContentChunk, Implementation,
+    InitializeRequest, InitializeResponse, ListSessionsRequest, ListSessionsResponse,
+    LoadSessionRequest, LoadSessionResponse, MessageId, NewSessionRequest, NewSessionResponse,
+    PromptCapabilities, PromptRequest, PromptResponse, SessionCapabilities, SessionId, SessionInfo,
+    SessionListCapabilities, SessionNotification, SessionUpdate, TextContent, ToolCall,
+    ToolCallContent, ToolCallId, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind,
 };
 use agent_client_protocol::{
-    Agent, Client, ConnectTo, on_receive_notification, on_receive_request,
+    Agent, Client, ConnectTo, Error as RpcError, on_receive_notification, on_receive_request,
 };
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
@@ -34,17 +38,31 @@ use uuid::Uuid;
 
 use crate::app::AppRegistry;
 use crate::config::{AppConfig, ServerLimits};
+use crate::context::{ChatMessage, Role};
 use crate::error::AgentError;
 use crate::execution::{ExecutionBackend, SubprocessBackend};
 use crate::llm::LlmClient;
 use crate::session::{SessionError, SessionRegistry};
-use crate::store::{SqliteStore, Store};
+use crate::store::{SqliteStore, Store, utc_from_millis};
 use crate::tool::ToolRegistry;
 use crate::turn;
 
 /// The only auth method advertised in `initialize` and expected in
 /// `authenticate`. The app's shared secret travels in `_meta.apiKey`.
 pub const AUTH_METHOD_ID: &str = "app-api-key";
+
+/// Page size for `session/list`.
+const SESSION_LIST_LIMIT: usize = 50;
+
+/// All sessions share this sentinel cwd: the agent has no workdir.
+const SESSION_CWD: &str = "/";
+
+/// Parse the opaque `session/list` cursor: `<last_seen_ms>:<session_id>`.
+fn parse_session_cursor(cursor: &str) -> Option<(i64, &str)> {
+    let (ms, id) = cursor.split_once(':')?;
+    let ms = ms.parse::<i64>().ok()?;
+    (!id.is_empty()).then_some((ms, id))
+}
 
 /// Per-app shared tool concurrency limiter.
 type AppSemaphoreRegistry = Arc<Mutex<HashMap<String, (usize, Arc<tokio::sync::Semaphore>)>>>;
@@ -225,6 +243,68 @@ impl Drop for CancelOnDrop {
     }
 }
 
+/// Push the stored transcript to a client as standard `session/update`
+/// notifications. This is the replay required by ACP `session/load`.
+fn replay_history(cx: &ConnectionTo<Client>, session_id: &SessionId, history: &[ChatMessage]) {
+    let results: HashMap<String, String> = history
+        .iter()
+        .filter(|msg| msg.role == Role::Tool)
+        .filter_map(|msg| {
+            msg.tool_call_id
+                .as_ref()
+                .map(|id| (id.clone(), msg.content.clone()))
+        })
+        .collect();
+    let send = |update: SessionUpdate| {
+        let notification = SessionNotification::new(session_id.clone(), update);
+        if let Err(err) = cx.send_notification(notification) {
+            tracing::warn!(err = ?err, "failed to replay session/update");
+        }
+    };
+    let chunk = |text: &str| {
+        ContentChunk::new(ContentBlock::Text(TextContent::new(text)))
+            .message_id(MessageId::from(Uuid::now_v7().simple().to_string()))
+    };
+    for msg in history {
+        match msg.role {
+            Role::User => send(SessionUpdate::UserMessageChunk(chunk(&msg.content))),
+            Role::Assistant => {
+                if !msg.content.is_empty() {
+                    send(SessionUpdate::AgentMessageChunk(chunk(&msg.content)));
+                }
+                for call in &msg.tool_calls {
+                    let raw_input = serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
+                    send(SessionUpdate::ToolCall(
+                        ToolCall::new(
+                            ToolCallId::from(call.id.clone()),
+                            format!("Run {}", call.name),
+                        )
+                        .name(call.name.clone())
+                        .kind(ToolKind::Other)
+                        .status(ToolCallStatus::InProgress)
+                        .raw_input(raw_input),
+                    ));
+                    if let Some(result) = results.get(&call.id) {
+                        let fields = ToolCallUpdateFields::new()
+                            .status(ToolCallStatus::Completed)
+                            .content(vec![ToolCallContent::Content(Content::new(
+                                ContentBlock::Text(TextContent::new(result)),
+                            ))])
+                            .raw_output(json!(result));
+                        send(SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+                            ToolCallId::from(call.id.clone()),
+                            fields,
+                        )));
+                    }
+                }
+            }
+            // System/developer prompts and tool-result rows are not transcript
+            // chunks: tool results are replayed as ToolCallUpdate above.
+            Role::System | Role::Developer | Role::Tool => {}
+        }
+    }
+}
+
 /// Build one ACP v1 agent component for a new connection.
 ///
 /// [`agent_client_protocol_http::AcpHttpServer`] calls this once per
@@ -257,6 +337,12 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
     let prompt_binding = binding.clone();
     let prompt_session_binding = session_binding.clone();
     let prompt_owner = owner_id.clone();
+    let load_server = server.clone();
+    let load_binding = binding.clone();
+    let load_session_binding = session_binding.clone();
+    let load_owner = owner_id.clone();
+    let list_server = server.clone();
+    let list_binding = binding.clone();
     let cancel_server = server.clone();
     let cancel_binding = binding.clone();
     let cancel_session_binding = session_binding;
@@ -283,7 +369,10 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
                 // Protocol version: the v1 builder already rejects anything
                 // else, so echoing the requested version is always v1.
                 let capabilities = AgentCapabilities::new()
-                    .load_session(false)
+                    .load_session(true)
+                    .session_capabilities(
+                        SessionCapabilities::new().list(SessionListCapabilities::new()),
+                    )
                     .prompt_capabilities(
                         PromptCapabilities::new()
                             .image(false)
@@ -460,6 +549,116 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
                         .await;
                 }
                 responder.respond(NewSessionResponse::new(session_id))
+            },
+            on_receive_request!(),
+        )
+        // ------------------------------------------------------------------
+        // session/list: metadata only, app-scoped, newest first
+        // ------------------------------------------------------------------
+        .on_receive_request(
+            async move |req: ListSessionsRequest, responder, _cx| {
+                let Some(bound) = list_binding.lock().unwrap().clone() else {
+                    let _ = responder.respond_with_error(
+                        AgentError::Unauthenticated {
+                            detail: "unauthenticated",
+                        }
+                        .into(),
+                    );
+                    return Ok(());
+                };
+                let cursor = match req.cursor.as_deref() {
+                    Some(raw) => match parse_session_cursor(raw) {
+                        Some(parsed) => Some(parsed),
+                        None => {
+                            let _ = responder.respond_with_error(
+                                RpcError::invalid_params().data("invalid session/list cursor"),
+                            );
+                            return Ok(());
+                        }
+                    },
+                    None => None,
+                };
+                let mut rows = match list_server
+                    .store
+                    .list_sessions(&bound.app_id, cursor, SESSION_LIST_LIMIT + 1)
+                    .await
+                {
+                    Ok(rows) => rows,
+                    Err(err) => {
+                        let _ = responder
+                            .respond_with_error(AgentError::Internal(err.to_string()).into());
+                        return Ok(());
+                    }
+                };
+                let has_more = rows.len() > SESSION_LIST_LIMIT;
+                if has_more {
+                    rows.truncate(SESSION_LIST_LIMIT);
+                }
+                let next_cursor = has_more.then(|| {
+                    let last = rows.last().expect("page is non-empty");
+                    format!("{}:{}", last.last_seen_ms, last.session_id)
+                });
+                let infos = rows
+                    .into_iter()
+                    .map(|row| {
+                        SessionInfo::new(
+                            SessionId::from(row.session_id),
+                            PathBuf::from(SESSION_CWD),
+                        )
+                        .updated_at(utc_from_millis(row.last_seen_ms))
+                    })
+                    .collect();
+                responder.respond(ListSessionsResponse::new(infos).next_cursor(next_cursor))
+            },
+            on_receive_request!(),
+        )
+        // ------------------------------------------------------------------
+        // session/load: claim the session, replay history, then bind it
+        // ------------------------------------------------------------------
+        .on_receive_request(
+            async move |req: LoadSessionRequest, responder, cx| {
+                let Some(bound) = load_binding.lock().unwrap().clone() else {
+                    let _ = responder.respond_with_error(
+                        AgentError::Unauthenticated {
+                            detail: "unauthenticated",
+                        }
+                        .into(),
+                    );
+                    return Ok(());
+                };
+                let session_id = req.session_id.0.to_string();
+                if let Err(err) = load_server
+                    .sessions
+                    .claim_session(&bound.app_id, &session_id, &load_owner)
+                    .await
+                {
+                    let _ = responder.respond_with_error(AgentError::from(err).into());
+                    return Ok(());
+                }
+                // Loading a session replaces this connection's binding, just
+                // like session/new. The old claim is released after the new
+                // one succeeds.
+                let previous = {
+                    let mut slot = load_session_binding.lock().unwrap();
+                    slot.replace(session_id.clone())
+                };
+                if let Some(old) = previous.filter(|old| old != &session_id) {
+                    load_server
+                        .sessions
+                        .release_session(&bound.app_id, &old, &load_owner)
+                        .await;
+                }
+                let Some((history, _checkpoint)) = load_server
+                    .sessions
+                    .snapshot(&bound.app_id, &session_id)
+                    .await
+                else {
+                    let _ = responder
+                        .respond_with_error(AgentError::SessionNotFound(session_id).into());
+                    return Ok(());
+                };
+                replay_history(&cx, &req.session_id, &history);
+                responder.respond(LoadSessionResponse::new())
             },
             on_receive_request!(),
         )

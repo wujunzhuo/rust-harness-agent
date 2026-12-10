@@ -21,6 +21,7 @@
 
 - `initialize` / `authenticate`（`app-api-key`，API key 放在 `_meta.apiKey`）
 - `session/new` / `session/prompt` / `session/cancel`
+- `session/list` / `session/load`（标准能力，见下文）
 
 其余方法未注册，SDK 返回 `Method not found`。除 `initialize` / `authenticate`
 外的 session 方法在认证前返回 `auth_required`。工具进度使用标准的
@@ -37,11 +38,16 @@ LLM 请求在**开始流式输出之前**遇到 429、连接错误或 5xx 时会
 
 会话同时只属于一个连接，且连接与 session 一一绑定：`authenticate` 可在
 `_meta.sessionId` 里请求续用已有 session；若它仍被其他连接占用，返回
-`session_in_use`，客户端应改走 `session/new` 新建会话（需要延续上下文时由客户端
-自己带上）。绑定后 `session/prompt` / `session/cancel` 必须带同一个 sessionId，
-否则分别返回 `session_already_bound` / 被忽略；`session/new` 会显式把绑定换成新
-会话并释放旧占用。连接断开会释放占用，之后别的连接才能接管。占用表是进程内的，
-服务重启后所有占用自然释放。
+`session_in_use`。绑定后 `session/prompt` / `session/cancel` 必须带同一个 sessionId，
+否则分别返回 `session_already_bound` / 被忽略。`session/new` 和 `session/load` 都会
+显式把绑定换成目标会话并释放旧占用。
+
+`session/list` 列出当前 app 的会话（按最近活动倒序，游标分页），只返回元数据；
+`session/load` 在响应前用一串标准 `session/update` 回放已存的历史 transcript，
+并把该会话绑定为当前连接唯一的会话。两者都要求先 `authenticate`。
+ACP 没有"直接返回历史数据"的方法，transcript 只能通过 `session/load` 的回放取得。
+
+连接断开会释放占用，之后别的连接才能接管。占用表是进程内的，服务重启后自然释放。
 
 ## 配置
 
@@ -148,9 +154,11 @@ prompt，库里的原始消息不变。
 ## Web 演示页
 
 `web/index.html` 是独立的纯前端页（无构建步骤），支持流式 Markdown、可折叠的
-推理过程、可展开/收起的工具调用卡片和取消。session id 和轻量 transcript 存在
-`sessionStorage`（按标签页隔离，不跨窗口共享），断线自动重连并重新接入原会话；
-刷新页面也会自动重接。直接打开，或：
+推理过程、可展开/收起的工具调用卡片和取消。左侧会话栏用 `session/list` 列出并可
+随时切换；切换走**同一条 WebSocket** 上的 `session/load`，不会开第二个连接，
+因此仍严格保持"一个连接一个 session"。本地 `sessionStorage` 优先：有 transcript
+就用本地回放；没有时用 `session/load` 从服务端补回。存储按标签页隔离，不跨窗口共享；
+断线自动重连并重新接入原会话，刷新页面也会自动重接。直接打开，或：
 
 ```bash
 python3 web/serve.py   # http://localhost:8000，带 /health

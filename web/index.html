@@ -47,6 +47,31 @@
   .status { font-size: 12px; color: var(--muted); margin-left: 4px; }
   .status.ok { color: var(--ok); } .status.err { color: var(--err); }
   .status.pending { color: var(--warn); }
+  #workspace {
+    min-height: 0; display: grid; grid-template-columns: 230px minmax(0, 1fr); gap: 12px;
+  }
+  aside {
+    min-height: 0; overflow: hidden; background: var(--panel);
+    border: 1px solid var(--border); border-radius: 10px;
+    display: grid; grid-template-rows: auto minmax(0, 1fr);
+  }
+  .aside-head {
+    padding: 10px 12px; border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between;
+    font-size: 13px; font-weight: 600;
+  }
+  .aside-head .actions { display: flex; gap: 6px; }
+  button.small { padding: 4px 8px; font-size: 12px; }
+  #sessionList { min-height: 0; overflow-y: auto; padding: 8px; display: flex; flex-direction: column; gap: 6px; }
+  .session-item {
+    text-align: left; background: transparent; color: var(--text);
+    border: 1px solid transparent; border-radius: 7px; padding: 8px 9px;
+    display: block; width: 100%;
+  }
+  .session-item:hover { background: var(--panel2); }
+  .session-item.active { background: #e8efff; border-color: #bfdbfe; }
+  .session-item .sid { font-size: 12px; font-weight: 600; }
+  .session-item .when { font-size: 11px; color: var(--muted); }
   main {
     min-height: 0; overflow: hidden; background: var(--panel);
     border: 1px solid var(--border); border-radius: 10px;
@@ -199,6 +224,8 @@
     #chat { padding: 12px; }
     .composer { padding: 10px 12px; }
     .msg, .tool, .thought { max-width: 100%; }
+    #workspace { grid-template-columns: 120px minmax(0, 1fr); gap: 8px; }
+    .session-item .when { display: none; }
   }
 
   /* Always-visible scrollbars (macOS overlay scrollbars otherwise hide) */
@@ -220,14 +247,26 @@
   <button id="connectBtn">连接</button>
   <span id="status" class="status">未连接</span>
 </header>
-<main>
-  <div id="chat"></div>
-  <div class="composer">
-    <textarea id="input" placeholder="输入消息，Enter 发送，Shift+Enter 换行" rows="2"></textarea>
-    <button id="sendBtn" disabled>发送</button>
-    <button id="cancelBtn" class="ghost" disabled>取消</button>
-  </div>
-</main>
+<div id="workspace">
+  <aside>
+    <div class="aside-head">
+      <span>会话</span>
+      <span class="actions">
+        <button id="refreshSessions" class="ghost small" title="刷新会话列表">↻</button>
+        <button id="newSession" class="ghost small" title="新建会话">＋</button>
+      </span>
+    </div>
+    <div id="sessionList"></div>
+  </aside>
+  <main>
+    <div id="chat"></div>
+    <div class="composer">
+      <textarea id="input" placeholder="输入消息，Enter 发送，Shift+Enter 换行" rows="2"></textarea>
+      <button id="sendBtn" disabled>发送</button>
+      <button id="cancelBtn" class="ghost" disabled>取消</button>
+    </div>
+  </main>
+</div>
 <script src="vendor/markdown-it.min.js"></script>
 <script>
 "use strict";
@@ -676,6 +715,97 @@ function handleUpdate(params) {
   }
 }
 
+// ---- session list / switching ---------------------------------------------
+function renderSessionList(infos) {
+  const list = $("sessionList");
+  list.innerHTML = "";
+  if (!infos.length) {
+    list.appendChild(el("div", "when", "（暂无会话）"));
+    return;
+  }
+  for (const info of infos) {
+    const id = info.sessionId;
+    const btn = el("button", "session-item" + (id === sessionId ? " active" : ""));
+    btn.type = "button";
+    btn.appendChild(el("div", "sid", id.slice(0, 8) + "…"));
+    if (info.updatedAt) {
+      btn.appendChild(el("div", "when", String(info.updatedAt).slice(0, 16).replace("T", " ")));
+    }
+    btn.addEventListener("click", () => switchSession(id));
+    list.appendChild(btn);
+  }
+}
+
+async function loadSessions() {
+  if (!ws || ws.readyState !== 1) return;
+  const infos = [];
+  let cursor;
+  try {
+    do {
+      const res = await request("session/list", cursor ? { cursor } : {});
+      infos.push(...(res.sessions || []));
+      cursor = res.nextCursor || null;
+    } while (cursor && infos.length < 500);
+  } catch (e) {
+    setStatus("会话列表加载失败：" + formatError(e), "err");
+    return;
+  }
+  renderSessionList(infos);
+}
+
+function resetChat() {
+  transcript = [];
+  $("chat").innerHTML = "";
+  toolEls.clear(); assistantEls.clear(); thoughtEls.clear();
+  lastAssistantEl = null;
+  needsTranscriptRender = false;
+}
+
+/**
+ * Switch sessions on the SAME websocket. The server claims one session per
+ * connection and rejects a second owner, so we never open another socket here:
+ * session/load replaces this connection's binding in place.
+ */
+async function switchSession(id) {
+  if (!sessionId || id === sessionId || promptRunning) return;
+  if (!ws || ws.readyState !== 1) return;
+  resetChat();
+  try {
+    await request("session/load", { sessionId: id, cwd: "/" });
+  } catch (e) {
+    addMsg("error", "切换会话失败：" + formatError(e));
+    // The chat was cleared for the replay: restore the current session from
+    // the server so a failed switch never leaves the tab blank.
+    try {
+      await request("session/load", { sessionId, cwd: "/" });
+      flushTranscript();
+    } catch (_) { /* keep the error already shown */ }
+    await loadSessions().catch(() => {});
+    return;
+  }
+  sessionId = id;
+  saveTab();
+  flushTranscript();
+  setStatus(`已连接 · session: ${sessionId.slice(0, 8)}…`, "ok");
+  await loadSessions();
+}
+
+async function createSession() {
+  if (!sessionId || promptRunning || !ws || ws.readyState !== 1) return;
+  let sess;
+  try {
+    sess = await request("session/new", { cwd: "/", mcpServers: [] });
+  } catch (e) {
+    addMsg("error", "新建会话失败：" + formatError(e));
+    return;
+  }
+  sessionId = sess.sessionId;
+  resetChat();
+  addMsg("system", `会话已创建：${sessionId.slice(0, 8)}…`);
+  saveTab();
+  await loadSessions();
+}
+
 // ---- connection lifecycle -------------------------------------------------
 function cancelReconnect() {
   if (reconnectTimer != null) { clearTimeout(reconnectTimer); reconnectTimer = null; }
@@ -760,6 +890,15 @@ async function openConnection(reuse) {
         toolEls.clear(); assistantEls.clear(); thoughtEls.clear();
         lastAssistantEl = null;
         addMsg("system", `会话已创建：${sessionId}`);
+      } else if (!transcript.length) {
+        // Session id survived but the local transcript did not: ask the
+        // server to replay it on this same connection.
+        try {
+          await request("session/load", { sessionId, cwd: "/" });
+          flushTranscript();
+        } catch (e) {
+          addMsg("error", "历史回放失败：" + formatError(e));
+        }
       }
       saveTab();
       reconnectAttempt = 0;
@@ -767,6 +906,7 @@ async function openConnection(reuse) {
       $("sendBtn").disabled = false;
       $("connectBtn").disabled = false;
       connecting = false;
+      loadSessions().catch(() => {});
       if (needsTranscriptRender) {
         // Replay first, then announce: the notice is recorded last and
         // cannot be pulled into the replay loop as it grows.
@@ -852,6 +992,7 @@ async function recoverSession(text, reason) {
   const sess = await request("session/new", { cwd: ".", mcpServers: [] });
   sessionId = sess.sessionId;
   saveTab();
+  loadSessions().catch(() => {});
   const note = reason === "session_in_use"
     ? `原会话被其他连接占用，已新建：${sessionId.slice(0, 8)}…`
     : `原会话已失效（服务重启或已过期），已新建：${sessionId.slice(0, 8)}…`;
@@ -923,6 +1064,8 @@ function cancel() {
 $("connectBtn").addEventListener("click", connect);
 $("sendBtn").addEventListener("click", send);
 $("cancelBtn").addEventListener("click", cancel);
+$("refreshSessions").addEventListener("click", () => loadSessions().catch(() => {}));
+$("newSession").addEventListener("click", () => createSession().catch(() => {}));
 // Enter is also the IME's "confirm candidate" key: while composing, let the
 // browser handle it so Chinese input does not send the prompt mid-selection.
 const input = $("input");

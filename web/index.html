@@ -63,13 +63,19 @@
   .aside-head .actions { display: flex; gap: 6px; }
   button.small { padding: 4px 8px; font-size: 12px; }
   #sessionList { min-height: 0; overflow-y: auto; padding: 8px; display: flex; flex-direction: column; gap: 6px; }
+  .session-row { display: flex; gap: 4px; align-items: stretch; }
   .session-item {
-    text-align: left; background: transparent; color: var(--text);
+    flex: 1; min-width: 0; text-align: left; background: transparent; color: var(--text);
     border: 1px solid transparent; border-radius: 7px; padding: 8px 9px;
-    display: block; width: 100%;
+    display: block;
   }
-  .session-item:hover { background: var(--panel2); }
-  .session-item.active { background: #e8efff; border-color: #bfdbfe; }
+  .session-item:hover, .session-row:hover .session-item { background: var(--panel2); }
+  .session-row.active .session-item { background: #e8efff; border-color: #bfdbfe; }
+  .session-del {
+    flex: 0 0 28px; padding: 0; background: #fff; color: var(--muted);
+    border: 1px solid var(--border); border-radius: 6px; font-size: 16px; line-height: 1;
+  }
+  .session-del:hover { color: var(--err); border-color: #ffccc7; }
   .session-item .sid { font-size: 12px; font-weight: 600; }
   .session-item .when { font-size: 11px; color: var(--muted); }
   main {
@@ -726,14 +732,21 @@ function renderSessionList(infos) {
   }
   for (const info of infos) {
     const id = info.sessionId;
-    const btn = el("button", "session-item" + (id === sessionId ? " active" : ""));
+    const row = el("div", "session-row" + (id === sessionId ? " active" : ""));
+    const btn = el("button", "session-item");
     btn.type = "button";
     btn.appendChild(el("div", "sid", id.slice(0, 8) + "…"));
     if (info.updatedAt) {
       btn.appendChild(el("div", "when", String(info.updatedAt).slice(0, 16).replace("T", " ")));
     }
     btn.addEventListener("click", () => switchSession(id));
-    list.appendChild(btn);
+    const del = el("button", "session-del", "×");
+    del.type = "button";
+    del.title = "删除会话";
+    del.addEventListener("click", (e) => { e.stopPropagation(); deleteSession(id); });
+    row.appendChild(btn);
+    row.appendChild(del);
+    list.appendChild(row);
   }
 }
 
@@ -768,6 +781,49 @@ function resetChat() {
   toolEls.clear(); assistantEls.clear(); thoughtEls.clear();
   lastAssistantEl = null;
   needsTranscriptRender = false;
+}
+
+/** Attach to the most recent reachable session; create one only as a last resort. */
+async function attachToRecentOrCreate() {
+  resetChat();
+  let joined = false;
+  const infos = await fetchSessionInfos().catch(() => []);
+  for (const info of infos) {
+    try {
+      await request("session/load", {
+        sessionId: info.sessionId, cwd: "/", mcpServers: [],
+      });
+      sessionId = info.sessionId;
+      joined = true;
+      break;
+    } catch (_) { /* taken or gone: try the next most recent session */ }
+  }
+  if (joined) {
+    flushTranscript();
+    addMsg("system", `已接入最近会话：${sessionId.slice(0, 8)}…`);
+  } else {
+    const sess = await request("session/new", { cwd: "/", mcpServers: [] });
+    sessionId = sess.sessionId;
+    resetChat();
+    addMsg("system", `会话已创建：${sessionId}`);
+  }
+  saveTab();
+}
+
+async function deleteSession(id) {
+  if (!sessionId || promptRunning || !ws || ws.readyState !== 1) return;
+  if (!window.confirm(`删除会话 ${id.slice(0, 8)}…？该操作只标记删除，消息记录仍保留。`)) return;
+  try {
+    await request("session/delete", { sessionId: id });
+  } catch (e) {
+    addMsg("error", "删除会话失败：" + formatError(e));
+    return;
+  }
+  if (id === sessionId) {
+    sessionId = null;
+    await attachToRecentOrCreate();
+  }
+  await loadSessions().catch(() => {});
 }
 
 /**
@@ -892,31 +948,9 @@ async function openConnection(reuse) {
       }
       const appId = auth && auth._meta ? auth._meta.appId : "?";
       if (!sessionId) {
-        // No local session id: join the most recent existing session instead
-        // of creating yet another empty one. Only the 新建会话 button calls
-        // session/new explicitly.
-        resetChat();
-        let joined = false;
-        const infos = await fetchSessionInfos().catch(() => []);
-        for (const info of infos) {
-          try {
-            await request("session/load", {
-              sessionId: info.sessionId, cwd: "/", mcpServers: [],
-            });
-            sessionId = info.sessionId;
-            joined = true;
-            break;
-          } catch (_) { /* taken or gone: try the next most recent session */ }
-        }
-        if (joined) {
-          flushTranscript();
-          addMsg("system", `已接入最近会话：${sessionId.slice(0, 8)}…`);
-        } else {
-          const sess = await request("session/new", { cwd: "/", mcpServers: [] });
-          sessionId = sess.sessionId;
-          resetChat();
-          addMsg("system", `会话已创建：${sessionId}`);
-        }
+        // No local session id: attach to the most recent session. Only the
+        // 新建会话 button (or an empty list) calls session/new.
+        await attachToRecentOrCreate();
       } else if (!transcript.length) {
         // Session id survived but the local transcript did not: ask the
         // server to replay it on this same connection.

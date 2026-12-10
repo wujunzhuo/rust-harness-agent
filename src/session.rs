@@ -297,6 +297,32 @@ impl SessionRegistry {
             .map_err(|err| SessionError::Storage(err.to_string()))
     }
 
+    /// Soft-delete a session, drop any live turn slot for it, and release the
+    /// caller's claim. Messages are kept in the log (the `deleted_at` marker
+    /// hides the session from list/load/exists); TTL GC hard-deletes later.
+    pub async fn delete_session(
+        &self,
+        app_id: &str,
+        session_id: &str,
+        owner_id: &str,
+    ) -> Result<bool, SessionError> {
+        let deleted = self
+            .store
+            .soft_delete_session(app_id, session_id, now_millis())
+            .await
+            .map_err(|err| SessionError::Storage(err.to_string()))?;
+        if deleted {
+            let key = key(app_id, session_id);
+            let mut inner = self.inner.lock().await;
+            inner.turns.remove(&key);
+            inner.created.remove(&key);
+            inner.repair_checked.remove(&key);
+            drop(inner);
+            self.release_session(app_id, session_id, owner_id).await;
+        }
+        Ok(deleted)
+    }
+
     /// Claim a session for one connection. A session already held by another
     /// connection is rejected; an unknown session is reported so the client
     /// can create a fresh one. Repeated claims by the same owner are no-ops.

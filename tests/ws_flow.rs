@@ -25,9 +25,9 @@ use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
     AuthMethod, AuthMethodId, AuthenticateRequest, CancelNotification, ContentBlock,
-    InitializeRequest, ListSessionsRequest, LoadSessionRequest, NewSessionRequest, PromptRequest,
-    SessionId, SessionNotification, SessionUpdate, StopReason, TextContent, ToolCall, ToolCallId,
-    ToolCallStatus, ToolCallUpdate, ToolKind,
+    DeleteSessionRequest, InitializeRequest, ListSessionsRequest, LoadSessionRequest,
+    NewSessionRequest, PromptRequest, SessionId, SessionNotification, SessionUpdate, StopReason,
+    TextContent, ToolCall, ToolCallId, ToolCallStatus, ToolCallUpdate, ToolKind,
 };
 use agent_client_protocol::{Agent, Client, on_receive_notification};
 use agent_client_protocol_http::{AcpHttpServer, HttpClient};
@@ -2121,4 +2121,49 @@ async fn session_load_is_rejected_while_another_connection_holds_it() {
     .await;
     let _ = release_tx.send(());
     owner.await.unwrap();
+}
+
+#[serial]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_delete_soft_deletes_and_hides_the_session() {
+    let env = start_test_env(vec![]).await;
+    connect_collecting(&env.ws_url, |cx, _updates| {
+        Box::pin(async move {
+            initialize_and_authenticate(&cx, TEST_API_KEY).await;
+            let first = cx
+                .send_request(NewSessionRequest::new(std::env::temp_dir()))
+                .block_task()
+                .await
+                .unwrap()
+                .session_id;
+            let second = cx
+                .send_request(NewSessionRequest::new(std::env::temp_dir()))
+                .block_task()
+                .await
+                .unwrap()
+                .session_id;
+
+            cx.send_request(DeleteSessionRequest::new(first.clone()))
+                .block_task()
+                .await
+                .unwrap();
+            let listed = cx
+                .send_request(ListSessionsRequest::new())
+                .block_task()
+                .await
+                .unwrap();
+            assert_eq!(listed.sessions.len(), 1);
+            assert_eq!(listed.sessions[0].session_id, second);
+
+            let error = cx
+                .send_request(LoadSessionRequest::new(first, std::env::temp_dir()))
+                .block_task()
+                .await
+                .unwrap_err();
+            let data = error.data.as_ref().expect("error carries data");
+            assert_eq!(data["reason"], json!("session_not_found"));
+            Ok(())
+        })
+    })
+    .await;
 }

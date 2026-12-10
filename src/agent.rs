@@ -22,12 +22,14 @@ use std::time::Duration;
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
     AgentCapabilities, AuthMethod, AuthMethodAgent, AuthMethodId, AuthenticateRequest,
-    AuthenticateResponse, CancelNotification, Content, ContentBlock, ContentChunk, Implementation,
-    InitializeRequest, InitializeResponse, ListSessionsRequest, ListSessionsResponse,
-    LoadSessionRequest, LoadSessionResponse, MessageId, NewSessionRequest, NewSessionResponse,
-    PromptCapabilities, PromptRequest, PromptResponse, SessionCapabilities, SessionId, SessionInfo,
-    SessionListCapabilities, SessionNotification, SessionUpdate, TextContent, ToolCall,
-    ToolCallContent, ToolCallId, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind,
+    AuthenticateResponse, CancelNotification, Content, ContentBlock, ContentChunk,
+    DeleteSessionRequest, DeleteSessionResponse, Implementation, InitializeRequest,
+    InitializeResponse, ListSessionsRequest, ListSessionsResponse, LoadSessionRequest,
+    LoadSessionResponse, MessageId, NewSessionRequest, NewSessionResponse, PromptCapabilities,
+    PromptRequest, PromptResponse, SessionCapabilities, SessionDeleteCapabilities, SessionId,
+    SessionInfo, SessionListCapabilities, SessionNotification, SessionUpdate, TextContent,
+    ToolCall, ToolCallContent, ToolCallId, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields,
+    ToolKind,
 };
 use agent_client_protocol::{
     Agent, Client, ConnectTo, Error as RpcError, on_receive_notification, on_receive_request,
@@ -343,6 +345,10 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
     let load_owner = owner_id.clone();
     let list_server = server.clone();
     let list_binding = binding.clone();
+    let delete_server = server.clone();
+    let delete_binding = binding.clone();
+    let delete_session_binding = session_binding.clone();
+    let delete_owner = owner_id.clone();
     let cancel_server = server.clone();
     let cancel_binding = binding.clone();
     let cancel_session_binding = session_binding;
@@ -371,7 +377,9 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
                 let capabilities = AgentCapabilities::new()
                     .load_session(true)
                     .session_capabilities(
-                        SessionCapabilities::new().list(SessionListCapabilities::new()),
+                        SessionCapabilities::new()
+                            .list(SessionListCapabilities::new())
+                            .delete(SessionDeleteCapabilities::new()),
                     )
                     .prompt_capabilities(
                         PromptCapabilities::new()
@@ -659,6 +667,48 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
                 };
                 replay_history(&cx, &req.session_id, &history);
                 responder.respond(LoadSessionResponse::new())
+            },
+            on_receive_request!(),
+        )
+        // ------------------------------------------------------------------
+        // session/delete: soft-delete any session of the bound app
+        // ------------------------------------------------------------------
+        .on_receive_request(
+            async move |req: DeleteSessionRequest, responder, _cx| {
+                let Some(bound) = delete_binding.lock().unwrap().clone() else {
+                    let _ = responder.respond_with_error(
+                        AgentError::Unauthenticated {
+                            detail: "unauthenticated",
+                        }
+                        .into(),
+                    );
+                    return Ok(());
+                };
+                let session_id = req.session_id.0.to_string();
+                match delete_server
+                    .sessions
+                    .delete_session(&bound.app_id, &session_id, &delete_owner)
+                    .await
+                {
+                    Ok(true) => {
+                        // Deleting the currently bound session leaves the
+                        // connection unbound; the client picks another one.
+                        let mut slot = delete_session_binding.lock().unwrap();
+                        if slot.as_deref() == Some(session_id.as_str()) {
+                            *slot = None;
+                        }
+                        responder.respond(DeleteSessionResponse::new())
+                    }
+                    Ok(false) => {
+                        let _ = responder
+                            .respond_with_error(AgentError::SessionNotFound(session_id).into());
+                        Ok(())
+                    }
+                    Err(err) => {
+                        let _ = responder.respond_with_error(AgentError::from(err).into());
+                        Ok(())
+                    }
+                }
             },
             on_receive_request!(),
         )

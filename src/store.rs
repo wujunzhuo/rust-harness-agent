@@ -128,6 +128,14 @@ pub trait SessionStore: Send + Sync {
 
     async fn create(&self, app: &str, session: &str, last_seen_ms: i64) -> Result<()>;
 
+    /// Soft-delete a session. Returns whether a live row was marked.
+    async fn soft_delete_session(
+        &self,
+        app: &str,
+        session: &str,
+        deleted_at_ms: i64,
+    ) -> Result<bool>;
+
     /// Sessions of one app, newest first. `cursor` is `(last_seen_ms, session_id)`
     /// of the previous page's last row.
     async fn list_sessions(
@@ -220,6 +228,12 @@ enum Command {
         app: String,
         session: String,
         last_seen_ms: i64,
+    },
+    SoftDeleteSession {
+        app: String,
+        session: String,
+        deleted_at_ms: i64,
+        reply: oneshot::Sender<Result<bool>>,
     },
     Append {
         app: String,
@@ -344,6 +358,21 @@ impl SessionStore for SqliteStore {
             app: app.into(),
             session: session.into(),
             last_seen_ms,
+        })
+        .await
+    }
+
+    async fn soft_delete_session(
+        &self,
+        app: &str,
+        session: &str,
+        deleted_at_ms: i64,
+    ) -> Result<bool> {
+        self.read(|reply| Command::SoftDeleteSession {
+            app: app.into(),
+            session: session.into(),
+            deleted_at_ms,
+            reply,
         })
         .await
     }
@@ -557,6 +586,7 @@ fn init_schema(conn: &Connection) -> Result<()> {
              last_seen_ms INTEGER NOT NULL,
              max_turn_id INTEGER NOT NULL DEFAULT 0,
              next_seq INTEGER NOT NULL DEFAULT 1,
+             deleted_at INTEGER,
              PRIMARY KEY (app_id, session_id)
          );
          CREATE TABLE IF NOT EXISTS message (
@@ -642,6 +672,22 @@ fn run(mut conn: Connection, mut rx: mpsc::Receiver<Command>) -> Result<()> {
                     params![app, session, last_seen_ms],
                 )?;
             }
+            Command::SoftDeleteSession {
+                app,
+                session,
+                deleted_at_ms,
+                reply,
+            } => {
+                let result = conn
+                    .execute(
+                        "UPDATE session SET deleted_at = ?3
+                         WHERE app_id = ?1 AND session_id = ?2 AND deleted_at IS NULL",
+                        params![app, session, deleted_at_ms],
+                    )
+                    .map(|rows| rows > 0)
+                    .map_err(StoreError::from);
+                let _ = reply.send(result);
+            }
             Command::Append {
                 app,
                 session,
@@ -721,7 +767,7 @@ fn run(mut conn: Connection, mut rx: mpsc::Receiver<Command>) -> Result<()> {
                 let result = (|| -> Result<Option<Value>> {
                     let text: Option<String> = conn.query_row(
                         "SELECT checkpoint FROM session
-                         WHERE app_id = ?1 AND session_id = ?2",
+                         WHERE app_id = ?1 AND session_id = ?2 AND deleted_at IS NULL",
                         params![app, session],
                         |row| row.get(0),
                     )?;
@@ -749,7 +795,7 @@ fn run(mut conn: Connection, mut rx: mpsc::Receiver<Command>) -> Result<()> {
                 let result = (|| -> Result<Vec<SessionMeta>> {
                     let mut stmt = conn.prepare(
                         "SELECT session_id, last_seen_ms FROM session
-                         WHERE app_id = ?1
+                         WHERE app_id = ?1 AND deleted_at IS NULL
                            AND (?2 IS NULL OR last_seen_ms < ?2
                                 OR (last_seen_ms = ?2 AND session_id < ?3))
                          ORDER BY last_seen_ms DESC, session_id DESC
@@ -789,7 +835,8 @@ fn run(mut conn: Connection, mut rx: mpsc::Receiver<Command>) -> Result<()> {
             } => {
                 let result = conn
                     .query_row(
-                        "SELECT 1 FROM session WHERE app_id = ?1 AND session_id = ?2",
+                        "SELECT 1 FROM session WHERE app_id = ?1 AND session_id = ?2
+                         AND deleted_at IS NULL",
                         params![app, session],
                         |_| Ok(()),
                     )
@@ -1007,6 +1054,29 @@ mod tests {
         assert!(calls.contains("echo hi"));
         assert!(created_at.ends_with('Z') && created_at.len() == 24);
         assert_eq!(model.as_deref(), Some("req-model"));
+    }
+
+    #[tokio::test]
+    async fn soft_delete_hides_a_session_but_keeps_its_messages() {
+        let store = SqliteStore::memory();
+        store.create("app", "s1", 1_000).await.unwrap();
+        let mut message = message(1, Role::User, "hi");
+        message.seq = store.allocate_seq("app", "s1").await.unwrap() as i64;
+        store.append("app", "s1", &message).await.unwrap();
+
+        assert!(store.exists("app", "s1").await.unwrap());
+        assert!(store.soft_delete_session("app", "s1", 2_000).await.unwrap());
+        assert!(!store.exists("app", "s1").await.unwrap());
+        assert!(!store.soft_delete_session("app", "s1", 3_000).await.unwrap());
+        assert!(
+            store
+                .list_sessions("app", None, 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        // Soft delete only marks the session: the record log is untouched.
+        assert_eq!(store.list_by_session("app", "s1").await.unwrap().len(), 1);
     }
 
     #[tokio::test]

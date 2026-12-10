@@ -21,7 +21,7 @@
 
 - `initialize` / `authenticate`（`app-api-key`，API key 放在 `_meta.apiKey`）
 - `session/new` / `session/prompt` / `session/cancel`
-- `session/list` / `session/load`（标准能力，见下文）
+- `session/list` / `session/load` / `session/delete`（标准能力，见下文）
 
 其余方法未注册，SDK 返回 `Method not found`。除 `initialize` / `authenticate`
 外的 session 方法在认证前返回 `auth_required`。工具进度使用标准的
@@ -47,6 +47,10 @@ LLM 请求在**开始流式输出之前**遇到 429、连接错误或 5xx 时会
 `session/load` 在响应前用一串标准 `session/update` 回放已存的历史 transcript，
 并把该会话绑定为当前连接唯一的会话。两者都要求先 `authenticate`。
 ACP 没有"直接返回历史数据"的方法，transcript 只能通过 `session/load` 的回放取得。
+
+`session/delete` 是**软删除**：只把 `session.deleted_at` 标记为当前时间，消息记录保留，
+之后由 TTL GC 物理清理。已删除的会话不出现在 `session/list`，也不能再 `session/load`
+或对其开启 turn；删除当前绑定的会话会清空该连接的绑定。
 
 连接断开会释放占用，之后别的连接才能接管。占用表是进程内的，服务重启后自然释放。
 
@@ -129,7 +133,7 @@ cargo run -- serve                      # 默认 127.0.0.1:8080；不带子命�
 `SqliteStore` 同时实现这两个 trait（单写入线程、FIFO、退出时 drain）。
 
 三个表均为单数：`app`（app 配置）、`session`（checkpoint、`last_seen_ms`、
-`max_turn_id`、`next_seq`）、`message`（消息记录）。`turn_id` 和 `seq` 都由
+`max_turn_id`、`next_seq`、`deleted_at`）、`message`（消息记录）。`turn_id` 和 `seq` 都由
 `session` 行上的计数器原子分配，不再从消息表做 `MAX()`；失败的轮次/写入会留下
 号码空洞，只要求单调。`message` 每行是一条消息，列有 `app_id`、`session_id`、
 `turn_id`、`seq`、`role`（`system` / `developer` / `user` / `assistant` / `tool`）、
@@ -148,7 +152,7 @@ prompt，库里的原始消息不变。
 因此摘要只会落后于可见历史。checkpoint 带 `turn_id`，只覆盖完整的轮次。
 
 表结构变更不做启动迁移：旧库的 `apps` / `sessions` / `messages` 需要手工改名，
-给 `session` 加 `max_turn_id` / `next_seq` 两列（从旧消息表回填），并给 `message`
+给 `session` 加 `max_turn_id` / `next_seq` / `deleted_at` 三列（前两列从旧消息表回填），并给 `message`
 加 `tokens INTEGER` 与 `tokenizer INTEGER` 两列（按现有 tokenizer 回填；
 留 NULL 也会在首次装配时补算）。旧版只有 `json` 列的 `messages` 需人工处理。
 
@@ -160,7 +164,8 @@ prompt，库里的原始消息不变。
 因此仍严格保持"一个连接一个 session"。本地 `sessionStorage` 优先：有 transcript
 就用本地回放；有 sessionId 但 transcript 丢失时用 `session/load` 从服务端补回；
 **没有本地 sessionId 时先 `session/list` 接入最近的会话，不会凭空新建空会话**。
-只有点左侧「＋」才调用 `session/new`。存储按标签页隔离，不跨窗口共享；
+只有点左侧「＋」才调用 `session/new`；每项右侧的「×」用 `session/delete` 软删除会话。
+存储按标签页隔离，不跨窗口共享；
 断线自动重连并重新接入原会话。直接打开，或：
 
 ```bash

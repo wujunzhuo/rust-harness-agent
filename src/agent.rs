@@ -867,6 +867,28 @@ mod tests {
     }
 
     #[test]
+    fn load_session_request_requires_mcp_servers_field() {
+        // The SDK schema does not mark `mcpServers` as serde-default: clients
+        // must send it (an empty array is enough). The demo UI used to omit it
+        // and every session/load was rejected with -32602.
+        assert!(
+            serde_json::from_value::<LoadSessionRequest>(json!({
+                "sessionId": "s",
+                "cwd": "/"
+            }))
+            .is_err()
+        );
+        assert!(
+            serde_json::from_value::<LoadSessionRequest>(json!({
+                "sessionId": "s",
+                "cwd": "/",
+                "mcpServers": []
+            }))
+            .is_ok()
+        );
+    }
+
+    #[test]
     fn prompt_text_joins_text_blocks_only() {
         let blocks = vec![
             ContentBlock::Text(TextContent::new("hello")),

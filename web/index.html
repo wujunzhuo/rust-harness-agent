@@ -289,6 +289,7 @@ const TAB_KEY = "harnessAgent.tab";
 let transcript = [];
 let restoring = false;
 let needsTranscriptRender = false;
+let sessionListGeneration = 0;
 let reconnectTimer = null;
 let reconnectAttempt = 0;
 let intentionalClose = false;
@@ -738,6 +739,7 @@ function renderSessionList(infos) {
 
 async function loadSessions() {
   if (!ws || ws.readyState !== 1) return;
+  const generation = ++sessionListGeneration;
   const infos = [];
   let cursor;
   try {
@@ -750,6 +752,7 @@ async function loadSessions() {
     setStatus("会话列表加载失败：" + formatError(e), "err");
     return;
   }
+  if (generation !== sessionListGeneration) return; // ignore a stale response
   renderSessionList(infos);
 }
 
@@ -771,13 +774,13 @@ async function switchSession(id) {
   if (!ws || ws.readyState !== 1) return;
   resetChat();
   try {
-    await request("session/load", { sessionId: id, cwd: "/" });
+    await request("session/load", { sessionId: id, cwd: "/", mcpServers: [] });
   } catch (e) {
     addMsg("error", "切换会话失败：" + formatError(e));
     // The chat was cleared for the replay: restore the current session from
     // the server so a failed switch never leaves the tab blank.
     try {
-      await request("session/load", { sessionId, cwd: "/" });
+      await request("session/load", { sessionId, cwd: "/", mcpServers: [] });
       flushTranscript();
     } catch (_) { /* keep the error already shown */ }
     await loadSessions().catch(() => {});
@@ -894,7 +897,7 @@ async function openConnection(reuse) {
         // Session id survived but the local transcript did not: ask the
         // server to replay it on this same connection.
         try {
-          await request("session/load", { sessionId, cwd: "/" });
+          await request("session/load", { sessionId, cwd: "/", mcpServers: [] });
           flushTranscript();
         } catch (e) {
           addMsg("error", "历史回放失败：" + formatError(e));

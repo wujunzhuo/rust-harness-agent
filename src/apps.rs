@@ -5,7 +5,7 @@
 //! limits come from [`ServerLimits`] and are not customer configurable. The
 //! table is re-read on every `authenticate` — nothing is cached, so edits apply
 //! to the next connection without a restart. Loading validates everything up
-//! front and fails loudly. Use `scripts/add_app.py` to add an app.
+//! front and fails loudly. Use `harness-agent create-app` to add an app.
 
 use std::collections::HashSet;
 
@@ -155,7 +155,7 @@ impl AppsRegistry {
 pub enum AppsError {
     #[error("cannot load apps from storage: {0}")]
     Storage(String),
-    #[error("no apps are configured; add one with scripts/add_app.py")]
+    #[error("no apps are configured; add one with harness-agent create-app")]
     Empty,
     #[error("duplicate app id '{0}'")]
     DuplicateId(String),

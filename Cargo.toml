@@ -16,6 +16,8 @@ agent-client-protocol-http = { version = "5.7", features = ["server", "client"] 
 # Must match the axum version used by agent-client-protocol-http.
 axum = "0.8"
 bytes = "1"
+# CLI subcommands: `serve` and `create-app`.
+clap = { version = "4", features = ["derive"] }
 futures = "0.3"
 # OpenAI-compatible chat completions client (SSE streaming).
 reqwest = { version = "0.13", default-features = false, features = [

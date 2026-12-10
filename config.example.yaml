@@ -6,8 +6,8 @@
 bindAddr: 127.0.0.1:8080
 
 # SQLite file holding apps, session history and checkpoints.
-# Parent directories are created automatically. Add apps with
-# `python3 scripts/add_app.py data/sessions.db <id> <apiKey> <baseUrl> <model>`.
+# Parent directories are created automatically. Add an app with
+# `harness-agent create-app <model> [--base-url ...] [--llm-api-key ...]`.
 dbPath: data/sessions.db
 
 # Idle session TTL in seconds. GC sweeps expired sessions every 60s and

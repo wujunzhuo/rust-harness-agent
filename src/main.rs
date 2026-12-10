@@ -1,25 +1,65 @@
-//! harness-agent server entry point.
+//! harness-agent entry point.
 //!
-//! Architecture: a single axum router exposing the multi-tenant ACP v1 agent
-//! at `/acp` (WebSocket + HTTP/SSE) plus `/health`. Every connection
-//! authenticates against one tenant app; server-level settings come from
-//! `config.yaml` (see [`harness_agent::config`]) while apps, sessions and
-//! checkpoints live in SQLite (see [`harness_agent::apps`] and
-//! [`harness_agent::store`]). A background task garbage-collects idle sessions
-//! past the configured TTL.
+//! CLI: `harness-agent` / `harness-agent serve` starts the ACP v1 agent server;
+//! `harness-agent create-app MODEL` inserts a tenant app into the SQLite file
+//! named by `config.yaml`. The server exposes `/acp` (WebSocket + HTTP/SSE) and
+//! `/health`. Apps, sessions and checkpoints live in SQLite (see
+//! [`harness_agent::apps`] and [`harness_agent::store`]).
 
 use std::error::Error;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use agent_client_protocol_http::{AcpHttpServer, CorsOptions, ServerOptions};
+use clap::{Parser, Subcommand};
+use uuid::Uuid;
 
 use harness_agent::agent::{ServerCtx, build_agent};
 use harness_agent::apps::AppsRegistry;
 use harness_agent::config::{DEFAULT_CONFIG_PATH, ServerConfig};
+use harness_agent::store::{AppRow, SqliteStore, Store};
 
 /// How often the session GC sweeps for expired sessions.
 const GC_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Default provider endpoint for new apps.
+const DEFAULT_BASE_URL: &str = "https://api.vivgrid.com/v1";
+
+#[derive(Debug, Parser)]
+#[command(name = "harness-agent", version, about = "Multi-tenant ACP v1 agent")]
+struct Cli {
+    #[command(subcommand)]
+    command: Option<Commands>,
+}
+
+#[derive(Debug, Subcommand)]
+enum Commands {
+    /// Run the server (the default when no subcommand is given).
+    Serve,
+    /// Add a tenant app to the configured SQLite database.
+    CreateApp(CreateAppArgs),
+}
+
+#[derive(Debug, clap::Args)]
+struct CreateAppArgs {
+    /// Model name passed to the provider.
+    model: String,
+    /// OpenAI-compatible base URL, without `/chat/completions`.
+    #[arg(long, default_value = DEFAULT_BASE_URL)]
+    base_url: String,
+    /// Bearer token for the provider (optional).
+    #[arg(long, default_value = "")]
+    llm_api_key: String,
+    /// Read the system prompt from a file; otherwise use the built-in prompt.
+    #[arg(long)]
+    system_prompt_file: Option<PathBuf>,
+    /// Model context window in tokens.
+    #[arg(long, default_value_t = harness_agent::context::DEFAULT_MODEL_WINDOW)]
+    model_window: usize,
+    /// Tokens reserved for the reply.
+    #[arg(long, default_value_t = harness_agent::context::DEFAULT_MAX_OUTPUT_TOKENS)]
+    max_output_tokens: usize,
+}
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
@@ -32,8 +72,65 @@ async fn main() -> Result<(), Box<dyn Error>> {
         )
         .init();
 
+    let cli = Cli::parse();
     let config = ServerConfig::load(Path::new(DEFAULT_CONFIG_PATH))?;
+    match cli.command.unwrap_or(Commands::Serve) {
+        Commands::Serve => serve(config).await,
+        Commands::CreateApp(args) => create_app(config, args).await,
+    }
+}
 
+async fn create_app(config: ServerConfig, args: CreateAppArgs) -> Result<(), Box<dyn Error>> {
+    if args.model.trim().is_empty() || args.base_url.trim().is_empty() {
+        return Err("model and base URL must not be empty".into());
+    }
+    let reserved = args
+        .max_output_tokens
+        .saturating_add(harness_agent::context::DEFAULT_SAFETY_MARGIN_TOKENS);
+    if args.model_window == 0 || args.max_output_tokens == 0 || reserved >= args.model_window {
+        return Err(format!(
+            "model window ({}) must exceed max output tokens + safety margin ({reserved})",
+            args.model_window
+        )
+        .into());
+    }
+    let system_prompt = match args.system_prompt_file {
+        Some(path) => Some(std::fs::read_to_string(path)?),
+        None => None,
+    };
+
+    if let Some(parent) = config
+        .db_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    // Opening the store also creates the schema when the DB is new.
+    let store = SqliteStore::open(&config.db_path)?;
+    let app_id = Uuid::now_v7().simple().to_string();
+    // The auth secret is generated too: the operator only has to save it.
+    let api_key = Uuid::now_v7().simple().to_string();
+    store
+        .insert_app(AppRow {
+            id: app_id.clone(),
+            api_key: api_key.clone(),
+            llm_base_url: args.base_url,
+            llm_model: args.model,
+            llm_api_key: args.llm_api_key,
+            system_prompt,
+            context_model_window: args.model_window as i64,
+            context_max_output_tokens: args.max_output_tokens as i64,
+        })
+        .await?;
+    store.close().await?;
+
+    println!("created app {app_id}");
+    println!("api key: {api_key}");
+    Ok(())
+}
+
+async fn serve(config: ServerConfig) -> Result<(), Box<dyn Error>> {
     if let Some(parent) = config
         .db_path
         .parent()
@@ -98,4 +195,37 @@ async fn main() -> Result<(), Box<dyn Error>> {
     // queued writes before the process exits.
     server.sessions.close().await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn cli_parses_default_serve_and_create_app() {
+        let cli = Cli::try_parse_from(["harness-agent"]).unwrap();
+        assert!(cli.command.is_none());
+
+        let cli = Cli::try_parse_from(["harness-agent", "serve"]).unwrap();
+        assert!(matches!(cli.command, Some(Commands::Serve)));
+
+        let cli = Cli::try_parse_from(["harness-agent", "create-app", "m"]).unwrap();
+        match cli.command {
+            Some(Commands::CreateApp(args)) => {
+                assert_eq!(args.model, "m");
+                assert_eq!(args.base_url, DEFAULT_BASE_URL);
+                assert_eq!(
+                    args.model_window,
+                    harness_agent::context::DEFAULT_MODEL_WINDOW
+                );
+            }
+            other => panic!("expected create-app: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cli_definition_is_valid() {
+        Cli::command().debug_assert();
+    }
 }

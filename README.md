@@ -51,22 +51,29 @@
 
 ## 添加 app
 
-app 的每个客户可配置字段都是 `apps` 表里的一列，用脚本添加：
+app 的每个客户可配置字段都是 `apps` 表里的一列，用 CLI 子命令创建。**app id 和
+鉴权用的 API key 都由服务端生成并打印，需要自己保存好**：
 
 ```bash
-python3 scripts/add_app.py data/sessions.db local dev-api-key \
-    https://api.deepseek.com/v1 deepseek-chat --llm-api-key sk-... \
+cargo run -- create-app qwen4-35b-a3b          # baseUrl 用默认值
+cargo run -- create-app deepseek-chat \
+    --base-url https://api.deepseek.com/v1 --llm-api-key sk-... \
     --model-window 131072 --max-output-tokens 8192
 ```
 
-| 列 | 默认值 | 含义 |
+数据库路径取自 `config.yaml` 的 `dbPath`。`create-app` 参数：
+
+| 参数 | 默认值 | 含义 |
 | --- | --- | --- |
-| `id` / `api_key` | 必填 | 租户标识 / `authenticate` 用的 API key，各自唯一 |
-| `llm_base_url` / `llm_model` | 必填 | OpenAI 兼容端点（不含 `/chat/completions`）/ 模型名 |
-| `llm_api_key` | 空 | provider 的 Bearer token |
-| `system_prompt` | 内置通用 agent 提示词（仅有 bash） | NULL/空表示用内置提示词，`--system-prompt-file` 可覆盖 |
-| `context_model_window` | 32768 | 模型上下文窗口（token） |
-| `context_max_output_tokens` | 4096 | 给回复预留的 token |
+| `MODEL` | 必填 | 位置参数，模型名 |
+| `--base-url` | `https://api.vivgrid.com/v1` | OpenAI 兼容端点（不含 `/chat/completions`） |
+| `--llm-api-key` | 空 | provider 的 Bearer token |
+| `--system-prompt-file` | 内置通用 agent 提示词（仅有 bash） | 从文件读系统提示 |
+| `--model-window` | 32768 | 模型上下文窗口（token） |
+| `--max-output-tokens` | 4096 | 给回复预留的 token |
+
+服务端生成的 `id`（UUID）和 `api_key` 打印在命令行，客户端在 `authenticate` 的
+`_meta.apiKey` 里使用后者。
 
 其余都是**服务端常量**（`src/config.rs` 的 `ServerLimits`），客户不能配：LLM/tool
 超时（120s）、单轮工具往返上限（32）、单 app 并发工具数（4）、安全余量（512）、
@@ -80,8 +87,8 @@ app 表在每次 `authenticate` 时重读，改完下一连接即生效。
 
 ```bash
 cp config.example.yaml config.yaml      # 设置 dbPath 等
-python3 scripts/add_app.py ...           # 添加一个 app
-cargo run                               # 默认 127.0.0.1:8080
+cargo run -- create-app <model>         # 添加一个 app（保存输出的 API key）
+cargo run -- serve                      # 默认 127.0.0.1:8080；不带子命令等价
 ```
 
 客户端连接 `ws://127.0.0.1:8080/acp`，依次 `initialize`、`authenticate`，

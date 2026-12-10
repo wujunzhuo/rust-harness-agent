@@ -34,6 +34,7 @@ use agent_client_protocol_http::{AcpHttpServer, HttpClient};
 use serial_test::serial;
 
 use harness_agent::agent::{ServerCtx, build_agent};
+use harness_agent::config::ServerLimits;
 use harness_agent::store::{AppRow, SqliteStore, Store};
 
 // ---------------------------------------------------------------------------
@@ -254,26 +255,24 @@ struct TestEnv {
 /// The test app's shared secret (see [`app_spec`]).
 const TEST_API_KEY: &str = "test-api-key";
 
-/// One config entry pointing at a mock LLM.
-fn app_spec(id: &str, api_key: &str, base_url: &str) -> Value {
-    json!({
-        "id": id,
-        "apiKey": api_key,
-        "llm": { "baseUrl": base_url, "model": "mock-model", "apiKey": "test-key" },
-    })
+/// One app row pointing at a mock LLM.
+fn app_spec(id: &str, api_key: &str, base_url: &str) -> AppRow {
+    AppRow {
+        id: id.into(),
+        api_key: api_key.into(),
+        llm_base_url: base_url.into(),
+        llm_model: "mock-model".into(),
+        llm_api_key: "test-key".into(),
+        system_prompt: None,
+        context_model_window: 32_768,
+        context_max_output_tokens: 4_096,
+    }
 }
 
-/// Insert app rows into a store. JSON is the wire format kept in SQLite.
-async fn seed_apps(store: &dyn Store, apps: Vec<Value>) {
+/// Insert app rows into a store.
+async fn seed_apps(store: &dyn Store, apps: Vec<AppRow>) {
     for app in apps {
-        store
-            .insert_app(AppRow {
-                id: app["id"].as_str().unwrap_or("").to_string(),
-                api_key: app["apiKey"].as_str().unwrap_or("").to_string(),
-                config: app.to_string(),
-            })
-            .await
-            .expect("seed app");
+        store.insert_app(app).await.expect("seed app");
     }
 }
 
@@ -289,14 +288,20 @@ async fn start_test_env(script: Vec<Scripted>) -> TestEnv {
     TestEnv { ws_url, mock }
 }
 
-/// Like [`start_test_env`], but with a short configured LLM deadline.
+/// Like [`start_test_env`], but with a short server-enforced LLM deadline.
 async fn start_test_env_with_timeout(script: Vec<Scripted>, timeout_secs: u64) -> TestEnv {
     let (llm_base_url, mock) = start_mock_llm(script).await;
-    let mut spec = app_spec("test", TEST_API_KEY, &llm_base_url);
-    spec["llm"]["timeoutSecs"] = json!(timeout_secs);
     let store = SqliteStore::memory();
-    seed_apps(store.as_ref(), vec![spec]).await;
-    let ws_url = start_acp_server(store).await;
+    seed_apps(
+        store.as_ref(),
+        vec![app_spec("test", TEST_API_KEY, &llm_base_url)],
+    )
+    .await;
+    let limits = ServerLimits {
+        llm_timeout: Duration::from_secs(timeout_secs),
+        ..ServerLimits::default()
+    };
+    let ws_url = start_acp_server_with_limits(store, limits).await;
     TestEnv { ws_url, mock }
 }
 
@@ -317,7 +322,7 @@ async fn start_mock_llm(script: Vec<Scripted>) -> (String, MockLlm) {
 }
 
 /// ACP server with a specific SQLite store, for restart-recovery tests.
-async fn start_acp_server_with_db(db_path: PathBuf, apps: Vec<Value>) -> String {
+async fn start_acp_server_with_db(db_path: PathBuf, apps: Vec<AppRow>) -> String {
     let server = ServerCtx::open(Duration::from_secs(900), &db_path).unwrap();
     seed_apps(server.store.as_ref(), apps).await;
     spawn_acp_server(server).await
@@ -326,6 +331,16 @@ async fn start_acp_server_with_db(db_path: PathBuf, apps: Vec<Value>) -> String 
 /// Start the ACP server with an in-memory store (like main.rs, minus the file).
 async fn start_acp_server(store: Arc<dyn Store>) -> String {
     spawn_acp_server(ServerCtx::with_store(store, Duration::from_secs(900))).await
+}
+
+/// Start with explicit server limits (deadline/policy tests).
+async fn start_acp_server_with_limits(store: Arc<dyn Store>, limits: ServerLimits) -> String {
+    spawn_acp_server(ServerCtx::with_store_and_limits(
+        store,
+        Duration::from_secs(900),
+        limits,
+    ))
+    .await
 }
 
 async fn spawn_acp_server(server: ServerCtx) -> String {
@@ -1157,24 +1172,21 @@ async fn context_compression_summarizes_old_turns_into_a_checkpoint() {
         },
     ])
     .await;
-    let apps = vec![json!({
-        "id": "test",
-        "apiKey": TEST_API_KEY,
-        "llm": { "baseUrl": llm_base_url, "model": "mock-model", "apiKey": "test-key" },
-        "context": {
-            "modelWindow": 4096,
-            "maxOutputTokens": 256,
-            "safetyMarginTokens": 64,
-            "tokenBudget": 1500,
-            "maxTurns": 16,
-            "compressAtRatio": 0.2,
-            "summaryTargetRatio": 0.1,
-            "summaryMaxTokens": 100
-        }
-    })];
+    let mut spec = app_spec("test", TEST_API_KEY, &llm_base_url);
+    spec.context_model_window = 4_096;
+    spec.context_max_output_tokens = 256;
     let store = SqliteStore::memory();
-    seed_apps(store.as_ref(), apps).await;
-    let ws_url = start_acp_server(store).await;
+    seed_apps(store.as_ref(), vec![spec]).await;
+    let limits = ServerLimits {
+        safety_margin_tokens: 64,
+        token_budget: Some(1_500),
+        max_turns: 16,
+        compress_at_ratio: 0.2,
+        summary_target_ratio: 0.1,
+        summary_max_tokens: 100,
+        ..ServerLimits::default()
+    };
+    let ws_url = start_acp_server_with_limits(store, limits).await;
     let env = TestEnv { ws_url, mock };
 
     connect_collecting(&env.ws_url, |cx, _updates| {

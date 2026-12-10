@@ -51,37 +51,30 @@
 
 ## 添加 app
 
-app 以 JSON 存在 `dbPath` 指向的数据库的 `apps` 表里，用脚本添加：
+app 的每个客户可配置字段都是 `apps` 表里的一列，用脚本添加：
 
 ```bash
 python3 scripts/add_app.py data/sessions.db local dev-api-key \
     https://api.deepseek.com/v1 deepseek-chat --llm-api-key sk-... \
-    --context-json '{"modelWindow":131072,"maxOutputTokens":8192}'
+    --model-window 131072 --max-output-tokens 8192
 ```
 
-字段（camelCase，省略即用默认值；未知字段会在加载时报错）：
-
-| 字段 | 默认值 | 含义 |
+| 列 | 默认值 | 含义 |
 | --- | --- | --- |
-| `id` / `apiKey` | 必填 | 租户标识 / `authenticate` 用的 API key，各自唯一 |
-| `llm.baseUrl` / `llm.model` | 必填 | OpenAI 兼容端点（不含 `/chat/completions`）/ 模型名 |
-| `llm.apiKey` | 空 | Bearer token |
-| `llm.timeoutSecs` | 120 | 单次 LLM 请求的整体截止时间（含建连、响应头、流） |
-| `toolTimeoutSecs` | 120 | 单次工具调用超时 |
-| `maxToolIterations` | 32 | 一轮内 LLM/工具往返上限 |
-| `maxConcurrentToolCalls` | 4 | 单 app 同时执行的工具数 |
-| `context.modelWindow` | 32768 | 模型上下文窗口（token） |
-| `context.maxOutputTokens` | 4096 | 给回复预留的 token |
-| `context.safetyMarginTokens` | 512 | 窗口余量 |
-| `context.tokenBudget` | 自动 | 显式历史软预算 |
-| `context.maxTurns` | 64 | 保留的用户轮次 |
-| `context.compressAtRatio` / `compressAtTokens` | 0.8 / 无 | 压缩触发阈值 |
-| `context.summaryTargetRatio` / `summaryMaxTokens` | 0.6 / 1024 | 压缩目标与摘要上限 |
-| `context.tokenizer` | `cl100k_base` | 可选 `o200k_base`、`p50k_base`、`r50k_base` |
-| `systemPrompt` | 内置通用 agent 提示词（仅有 bash） | 系统提示 |
+| `id` / `api_key` | 必填 | 租户标识 / `authenticate` 用的 API key，各自唯一 |
+| `llm_base_url` / `llm_model` | 必填 | OpenAI 兼容端点（不含 `/chat/completions`）/ 模型名 |
+| `llm_api_key` | 空 | provider 的 Bearer token |
+| `system_prompt` | 内置通用 agent 提示词（仅有 bash） | NULL/空表示用内置提示词，`--system-prompt-file` 可覆盖 |
+| `context_model_window` | 32768 | 模型上下文窗口（token） |
+| `context_max_output_tokens` | 4096 | 给回复预留的 token |
 
-`--extra-json` 可以合并任意顶层字段（如 `toolTimeoutSecs`），`--system-prompt-file`
-从文件读取系统提示。app 表在每次 `authenticate` 时重读，改完下一连接即生效。
+其余都是**服务端常量**（`src/config.rs` 的 `ServerLimits`），客户不能配：LLM/tool
+超时（120s）、单轮工具往返上限（32）、单 app 并发工具数（4）、安全余量（512）、
+历史软预算、保留轮数（64）、压缩阈值（0.8）、摘要比例（0.6）和摘要上限（1024）。
+tokenizer 固定 `cl100k_base`，未来按模型自动判断。未来这些限制可以改成服务端配置
+或按 free/pro 分级。
+
+app 表在每次 `authenticate` 时重读，改完下一连接即生效。
 
 ## 运行
 
@@ -100,7 +93,7 @@ cargo run                               # 默认 127.0.0.1:8080
   stdout/stderr；工作目录调用结束即删除，不跨调用保留。需要跨轮次引用的文件请
   放到客户端自己的 blob 存储
 
-同一条 assistant 消息里的多个工具调用并行执行，最多 `maxConcurrentToolCalls` 个同时执行（app 级配置，默认 4）；单条模型回复最多接受 64 个调用；单轮工具循环上限 `maxToolIterations`（默认 32）。工具无审批、无沙箱，仅适合内网或受信环境。
+同一条 assistant 消息里的多个工具调用并行执行，最多 4 个同时执行（服务端限制）；单条模型回复最多接受 64 个调用；单轮工具循环上限 32（服务端限制）。工具无审批、无沙箱，仅适合内网或受信环境。
 
 ## 上下文
 

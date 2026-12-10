@@ -1,9 +1,10 @@
 //! Configuration: process-level settings and per-app runtime settings.
 //!
 //! Architecture: [`ServerConfig`] (bind address, SQLite path, session TTL) is
-//! read once at startup from `config.yaml`. Each tenant app's runtime settings
-//! ([`AppConfig`]) live in the `apps` table of that SQLite file (see
-//! [`crate::apps`]) and are re-read on every `authenticate`.
+//! read once at startup from `config.yaml`. The `apps` table of that SQLite
+//! file holds only customer-chosen settings (provider endpoint, model, system
+//! prompt, context window); everything else is a server-enforced limit from
+//! [`ServerLimits`], re-assembled into [`AppConfig`] on every `authenticate`.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -11,6 +12,7 @@ use std::time::Duration;
 use serde::Deserialize;
 
 use crate::context::ContextConfig;
+use crate::tokens::TokenizerKind;
 
 /// Built-in system prompt for apps that do not set one.
 pub const DEFAULT_SYSTEM_PROMPT: &str = "You are a general-purpose agent running on a server. Your only tool is `bash`, which runs a single shell command in a fresh temporary directory. There is no persistent workspace and no file-editing tool: use shell commands to inspect data, run programs and produce results, and verify your work as you go. Be concise.";
@@ -18,10 +20,51 @@ pub const DEFAULT_SYSTEM_PROMPT: &str = "You are a general-purpose agent running
 /// Default path of the server config file (relative to the cwd).
 pub const DEFAULT_CONFIG_PATH: &str = "config.yaml";
 
-/// Default upper bound on LLM round-trips inside one user turn.
+/// Server-enforced LLM deadline for one streaming request.
+pub const LLM_TIMEOUT_SECS: u64 = 120;
+/// Server-enforced deadline for one tool call.
+pub const TOOL_TIMEOUT_SECS: u64 = 120;
+/// Upper bound on LLM round-trips inside one user turn.
 pub const DEFAULT_MAX_TOOL_ITERATIONS: usize = 32;
-/// Default maximum concurrent tool executions per app.
+/// Maximum concurrent tool executions per app.
 pub const DEFAULT_MAX_CONCURRENT_TOOL_CALLS: usize = 4;
+
+/// Limits and policy knobs the server enforces for every app. Not customer
+/// configurable; later they can come from server config or a tenant tier.
+#[derive(Debug, Clone)]
+pub struct ServerLimits {
+    pub llm_timeout: Duration,
+    pub tool_timeout: Duration,
+    pub max_tool_iterations: usize,
+    pub max_concurrent_tool_calls: usize,
+    pub safety_margin_tokens: usize,
+    pub token_budget: Option<usize>,
+    pub max_turns: usize,
+    pub compress_at_ratio: f64,
+    pub compress_at_tokens: Option<usize>,
+    pub summary_target_ratio: f64,
+    pub summary_max_tokens: usize,
+    pub tokenizer: TokenizerKind,
+}
+
+impl Default for ServerLimits {
+    fn default() -> Self {
+        Self {
+            llm_timeout: Duration::from_secs(LLM_TIMEOUT_SECS),
+            tool_timeout: Duration::from_secs(TOOL_TIMEOUT_SECS),
+            max_tool_iterations: DEFAULT_MAX_TOOL_ITERATIONS,
+            max_concurrent_tool_calls: DEFAULT_MAX_CONCURRENT_TOOL_CALLS,
+            safety_margin_tokens: crate::context::DEFAULT_SAFETY_MARGIN_TOKENS,
+            token_budget: None,
+            max_turns: crate::context::DEFAULT_MAX_TURNS,
+            compress_at_ratio: crate::context::DEFAULT_COMPRESS_AT_RATIO,
+            compress_at_tokens: None,
+            summary_target_ratio: crate::context::DEFAULT_SUMMARY_TARGET_RATIO,
+            summary_max_tokens: crate::context::DEFAULT_SUMMARY_MAX_TOKENS,
+            tokenizer: TokenizerKind::default(),
+        }
+    }
+}
 
 /// Process-level configuration.
 #[derive(Debug, Clone)]
@@ -113,7 +156,8 @@ pub enum ConfigError {
     },
 }
 
-/// Per-app runtime configuration, from one app YAML file.
+/// Per-app runtime configuration: customer fields from the `apps` table plus
+/// server-enforced limits from [`ServerLimits`].
 #[derive(Debug, Clone)]
 pub struct AppConfig {
     /// Base URL of an OpenAI-compatible API (without the `/chat/completions`

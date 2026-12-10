@@ -33,7 +33,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::apps::AppsRegistry;
-use crate::config::AppConfig;
+use crate::config::{AppConfig, ServerLimits};
 use crate::error::AgentError;
 use crate::execution::{ExecutionBackend, SubprocessBackend};
 use crate::llm::LlmClient;
@@ -59,6 +59,8 @@ pub struct ServerCtx {
     pub sessions: SessionRegistry,
     /// How long an idle session survives before the GC drops it.
     pub session_ttl: Duration,
+    /// Server-enforced budgets and limits, applied to every app.
+    pub limits: ServerLimits,
     /// Backend implementation for shell command tools.
     pub execution: Arc<dyn ExecutionBackend>,
     /// Shared semaphore registry keyed by app id.
@@ -72,9 +74,19 @@ impl ServerCtx {
 
     /// Use a shared store backend (tests and direct wiring).
     pub fn with_store(store: Arc<dyn Store>, session_ttl: Duration) -> Self {
+        Self::with_store_and_limits(store, session_ttl, ServerLimits::default())
+    }
+
+    /// Use explicit server limits (tests and future server-side tiers).
+    pub fn with_store_and_limits(
+        store: Arc<dyn Store>,
+        session_ttl: Duration,
+        limits: ServerLimits,
+    ) -> Self {
         Self {
             sessions: SessionRegistry::with_store(store.clone()),
             session_ttl,
+            limits,
             store,
             execution: Arc::new(SubprocessBackend),
             tool_semaphores: Arc::new(Mutex::new(HashMap::new())),
@@ -330,7 +342,12 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
 
                 // Re-read the apps table now: hot reload — edits apply to the
                 // next connection without a restart.
-                let registry = match AppsRegistry::load_store(auth_server.store.as_ref()).await {
+                let registry = match AppsRegistry::load_store_with_limits(
+                    auth_server.store.as_ref(),
+                    &auth_server.limits,
+                )
+                .await
+                {
                     Ok(registry) => registry,
                     Err(err) => {
                         tracing::error!(err = %err, "config load failed during authenticate");

@@ -51,13 +51,19 @@ impl From<oneshot::error::RecvError> for StoreError {
     }
 }
 
-/// One persisted app configuration row. `config` is JSON in the app's wire
-/// format (camelCase fields); it is validated again on every load.
+/// One customer-configured app row. Only fields the customer may choose are
+/// stored here; all budgets and limits are server-enforced.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppRow {
     pub id: String,
     pub api_key: String,
-    pub config: String,
+    pub llm_base_url: String,
+    pub llm_model: String,
+    pub llm_api_key: String,
+    /// NULL means use the built-in system prompt.
+    pub system_prompt: Option<String>,
+    pub context_model_window: i64,
+    pub context_max_output_tokens: i64,
 }
 
 /// One message as it is stored: the same fields as
@@ -397,7 +403,12 @@ fn init_schema(conn: &Connection) -> Result<()> {
         "CREATE TABLE IF NOT EXISTS apps (
              id TEXT PRIMARY KEY,
              api_key TEXT NOT NULL UNIQUE,
-             config TEXT NOT NULL
+             llm_base_url TEXT NOT NULL,
+             llm_model TEXT NOT NULL,
+             llm_api_key TEXT NOT NULL,
+             system_prompt TEXT,
+             context_model_window INTEGER NOT NULL,
+             context_max_output_tokens INTEGER NOT NULL
          );
          CREATE TABLE IF NOT EXISTS sessions (
              app_id TEXT NOT NULL,
@@ -432,13 +443,21 @@ fn run(mut conn: Connection, mut rx: mpsc::Receiver<Command>) -> Result<()> {
         match command {
             Command::ListApps { reply } => {
                 let result = (|| -> Result<Vec<AppRow>> {
-                    let mut stmt =
-                        conn.prepare("SELECT id, api_key, config FROM apps ORDER BY id")?;
+                    let mut stmt = conn.prepare(
+                        "SELECT id, api_key, llm_base_url, llm_model, llm_api_key,
+                                system_prompt, context_model_window, context_max_output_tokens
+                         FROM apps ORDER BY id",
+                    )?;
                     let rows = stmt.query_map([], |row| {
                         Ok(AppRow {
                             id: row.get(0)?,
                             api_key: row.get(1)?,
-                            config: row.get(2)?,
+                            llm_base_url: row.get(2)?,
+                            llm_model: row.get(3)?,
+                            llm_api_key: row.get(4)?,
+                            system_prompt: row.get(5)?,
+                            context_model_window: row.get(6)?,
+                            context_max_output_tokens: row.get(7)?,
                         })
                     })?;
                     rows.collect::<std::result::Result<Vec<_>, _>>()
@@ -449,8 +468,20 @@ fn run(mut conn: Connection, mut rx: mpsc::Receiver<Command>) -> Result<()> {
             Command::InsertApp { row, reply } => {
                 let result = conn
                     .execute(
-                        "INSERT INTO apps(id, api_key, config) VALUES (?1, ?2, ?3)",
-                        params![row.id, row.api_key, row.config],
+                        "INSERT INTO apps(id, api_key, llm_base_url, llm_model, llm_api_key,
+                                          system_prompt, context_model_window,
+                                          context_max_output_tokens)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                        params![
+                            row.id,
+                            row.api_key,
+                            row.llm_base_url,
+                            row.llm_model,
+                            row.llm_api_key,
+                            row.system_prompt,
+                            row.context_model_window,
+                            row.context_max_output_tokens,
+                        ],
                     )
                     .map(|_| ())
                     .map_err(StoreError::from);
@@ -802,9 +833,12 @@ mod tests {
         let row = AppRow {
             id: "local".into(),
             api_key: "secret".into(),
-            config:
-                r#"{"id":"local","apiKey":"secret","llm":{"baseUrl":"http://x/v1","model":"m"}}"#
-                    .into(),
+            llm_base_url: "http://x/v1".into(),
+            llm_model: "m".into(),
+            llm_api_key: "provider-key".into(),
+            system_prompt: None,
+            context_model_window: 32_768,
+            context_max_output_tokens: 4_096,
         };
         {
             let store = SqliteStore::open(&path).unwrap();

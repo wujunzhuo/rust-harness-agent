@@ -42,6 +42,9 @@ pub enum AgentError {
     /// The session is currently claimed by another connection.
     #[error("session is already in use by another connection")]
     SessionInUse,
+    /// A prompt/cancel named a session other than this connection's bound one.
+    #[error("this connection is bound to a different session")]
+    SessionAlreadyBound,
     /// The connection must `authenticate` before it may use sessions (or the
     /// `authenticate` attempt failed). `detail` is the stable `data.reason`.
     #[error("authentication required ({detail})")]
@@ -74,6 +77,7 @@ impl AgentError {
             Self::EmptyPrompt => "empty_prompt",
             Self::TurnInProgress => "turn_in_progress",
             Self::SessionInUse => "session_in_use",
+            Self::SessionAlreadyBound => "session_already_bound",
             Self::Unauthenticated { detail } => detail,
             Self::AppsFile(_) => "apps_file_error",
             Self::Internal(_) => "internal_error",
@@ -91,6 +95,7 @@ impl AgentError {
             | Self::LlmProvider { .. }
             | Self::TurnInProgress
             | Self::SessionInUse
+            | Self::SessionAlreadyBound
             | Self::AppsFile(_)
             | Self::Internal(_)
             | Self::Storage(_)

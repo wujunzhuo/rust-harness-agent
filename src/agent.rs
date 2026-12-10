@@ -224,6 +224,9 @@ impl Drop for CancelOnDrop {
 pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
     // Per-connection binding slot: empty until `authenticate` succeeds.
     let binding: Arc<Mutex<Option<BoundApp>>> = Arc::new(Mutex::new(None));
+    // One session per connection: set by authenticate (_meta.sessionId) or by
+    // the first session/new. prompt/cancel must name this exact session.
+    let session_binding: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     // Stable identity of this connection, used to claim sessions. Released
     // when the connection terminates so a later client can take them over.
     let owner_id = Uuid::now_v7().simple().to_string();
@@ -232,15 +235,19 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
     let init_owner = owner_id.clone();
     let auth_server = server.clone();
     let auth_binding = binding.clone();
+    let auth_session = session_binding.clone();
     let auth_owner = owner_id.clone();
     let new_server = server.clone();
     let new_binding = binding.clone();
+    let new_session_binding = session_binding.clone();
     let new_owner = owner_id.clone();
     let prompt_server = server.clone();
     let prompt_binding = binding.clone();
+    let prompt_session_binding = session_binding.clone();
     let prompt_owner = owner_id.clone();
     let cancel_server = server.clone();
     let cancel_binding = binding.clone();
+    let cancel_session_binding = session_binding;
     let cancel_owner = owner_id;
 
     Agent
@@ -371,13 +378,16 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
                     .and_then(|meta| meta.get("sessionId"))
                     .and_then(Value::as_str)
                     .filter(|id| !id.is_empty())
-                    && let Err(err) = auth_server
+                {
+                    if let Err(err) = auth_server
                         .sessions
                         .claim_session(&bound.app_id, session_id, &auth_owner)
                         .await
-                {
-                    let _ = responder.respond_with_error(AgentError::from(err).into());
-                    return Ok(());
+                    {
+                        let _ = responder.respond_with_error(AgentError::from(err).into());
+                        return Ok(());
+                    }
+                    *auth_session.lock().unwrap() = Some(session_id.to_string());
                 }
 
                 tracing::info!(app = %bound.app_id, "connection authenticated");
@@ -421,6 +431,17 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
                     let _ = responder.respond_with_error(AgentError::from(err).into());
                     return Ok(());
                 }
+                // A new session explicitly replaces this connection's binding.
+                let previous = {
+                    let mut bound_session = new_session_binding.lock().unwrap();
+                    bound_session.replace(session_id.clone())
+                };
+                if let Some(old) = previous {
+                    new_server
+                        .sessions
+                        .release_session(&bound.app_id, &old, &new_owner)
+                        .await;
+                }
                 responder.respond(NewSessionResponse::new(session_id))
             },
             on_receive_request!(),
@@ -443,6 +464,23 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
                 if text.trim().is_empty() {
                     let _ = responder.respond_with_error(AgentError::EmptyPrompt.into());
                     return Ok(());
+                }
+
+                // One connection, one session: a prompt may only name the
+                // session this connection claimed at authenticate/new.
+                match prompt_session_binding.lock().unwrap().clone() {
+                    None => {
+                        let _ = responder.respond_with_error(
+                            AgentError::SessionNotFound(req.session_id.0.to_string()).into(),
+                        );
+                        return Ok(());
+                    }
+                    Some(bound) if bound.as_str() != &*req.session_id.0 => {
+                        let _ =
+                            responder.respond_with_error(AgentError::SessionAlreadyBound.into());
+                        return Ok(());
+                    }
+                    Some(_) => {}
                 }
 
                 // Sessions are owned by one connection at a time, so a second
@@ -551,10 +589,13 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
                 // scrutinee would live across the `.await` below (not Send).
                 let bound = cancel_binding.lock().unwrap().clone();
                 if let Some(bound) = bound {
-                    if !cancel_server
-                        .sessions
-                        .is_owner(&bound.app_id, &notif.session_id.0, &cancel_owner)
-                        .await
+                    let is_bound = cancel_session_binding.lock().unwrap().as_deref()
+                        == Some(&*notif.session_id.0);
+                    if !is_bound
+                        || !cancel_server
+                            .sessions
+                            .is_owner(&bound.app_id, &notif.session_id.0, &cancel_owner)
+                            .await
                     {
                         return Ok(());
                     }

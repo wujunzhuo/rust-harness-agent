@@ -292,6 +292,19 @@ impl SessionRegistry {
             .is_none_or(|owner| owner == owner_id)
     }
 
+    /// Release one session when its owner rotates to a new one.
+    pub async fn release_session(&self, app_id: &str, session_id: &str, owner_id: &str) {
+        let mut inner = self.inner.lock().await;
+        let key = key(app_id, session_id);
+        if inner
+            .owners
+            .get(&key)
+            .is_some_and(|owner| owner == owner_id)
+        {
+            inner.owners.remove(&key);
+        }
+    }
+
     /// Release all sessions held by a terminated connection.
     pub async fn release_owner(&self, owner_id: &str) {
         let mut inner = self.inner.lock().await;

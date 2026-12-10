@@ -31,11 +31,13 @@
 `invalid_api_key`、`session_in_use`、`timeout`、`turn_in_progress`、
 `context_overflow`）。
 
-会话同时只属于一个连接：`authenticate` 可在 `_meta.sessionId` 里请求续用已有
-session；若它仍被其他连接占用，返回 `session_in_use`，客户端应改走 `session/new`
-新建会话（需要延续上下文时由客户端自己带上）。连接断开会释放占用，之后别的连接
-才能接管；`session/prompt` 也会校验归属，避免两个客户端把上下文串到一起。占用表
-是进程内的，服务重启后所有占用自然释放。
+会话同时只属于一个连接，且连接与 session 一一绑定：`authenticate` 可在
+`_meta.sessionId` 里请求续用已有 session；若它仍被其他连接占用，返回
+`session_in_use`，客户端应改走 `session/new` 新建会话（需要延续上下文时由客户端
+自己带上）。绑定后 `session/prompt` / `session/cancel` 必须带同一个 sessionId，
+否则分别返回 `session_already_bound` / 被忽略；`session/new` 会显式把绑定换成新
+会话并释放旧占用。连接断开会释放占用，之后别的连接才能接管。占用表是进程内的，
+服务重启后所有占用自然释放。
 
 ## 配置
 

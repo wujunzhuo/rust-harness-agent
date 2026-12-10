@@ -409,7 +409,8 @@ async fn a_session_cannot_be_claimed_by_two_connections() {
                 .session_id;
             assert_ne!(fresh.0, session_id.0);
 
-            // Prompting the other connection's session is rejected as well.
+            // This connection is bound to its own session, so prompting the
+            // other connection's id is rejected too.
             let error = cx
                 .send_request(PromptRequest::new(session_id, vec![text_block("hi")]))
                 .block_task()
@@ -417,7 +418,7 @@ async fn a_session_cannot_be_claimed_by_two_connections() {
                 .unwrap_err();
             assert_eq!(
                 error.data.as_ref().unwrap()["reason"],
-                json!("session_in_use")
+                json!("session_already_bound")
             );
             Ok(())
         })
@@ -425,6 +426,47 @@ async fn a_session_cannot_be_claimed_by_two_connections() {
     .await;
     let _ = close_tx.send(());
     first.await.unwrap();
+}
+
+#[serial]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_new_replaces_the_connection_binding() {
+    let env = start_test_env(vec![Scripted::Text {
+        chunks: vec!["ok".into()],
+        chunk_delay_ms: 0,
+    }])
+    .await;
+    connect_collecting(&env.ws_url, |cx, _| {
+        Box::pin(async move {
+            let first = authenticate_and_new_session(&cx, TEST_API_KEY).await;
+            let second = cx
+                .send_request(NewSessionRequest::new(std::env::temp_dir()))
+                .block_task()
+                .await
+                .unwrap()
+                .session_id;
+            assert_ne!(first.0, second.0);
+
+            let error = cx
+                .send_request(PromptRequest::new(first, vec![text_block("hi")]))
+                .block_task()
+                .await
+                .unwrap_err();
+            assert_eq!(
+                error.data.as_ref().unwrap()["reason"],
+                json!("session_already_bound")
+            );
+
+            let response = cx
+                .send_request(PromptRequest::new(second, vec![text_block("hi")]))
+                .block_task()
+                .await
+                .unwrap();
+            assert_eq!(response.stop_reason, StopReason::EndTurn);
+            Ok(())
+        })
+    })
+    .await;
 }
 
 #[serial]
@@ -598,6 +640,22 @@ async fn initialize_and_authenticate(cx: &ConnectionTo<Agent>, api_key: &str) {
         .await
         .unwrap();
     cx.send_request(authenticate_request(api_key))
+        .block_task()
+        .await
+        .unwrap();
+}
+
+/// `initialize` + `authenticate` claiming an existing session by id.
+async fn initialize_and_authenticate_session(
+    cx: &ConnectionTo<Agent>,
+    api_key: &str,
+    session_id: &str,
+) {
+    cx.send_request(InitializeRequest::new(ProtocolVersion::V1))
+        .block_task()
+        .await
+        .unwrap();
+    cx.send_request(authenticate_request_with_session(api_key, session_id))
         .block_task()
         .await
         .unwrap();
@@ -1457,9 +1515,11 @@ async fn session_survives_reconnect_within_ttl() {
 
     // Connection 2: authenticate fresh, reuse the session by id.
     let session_id = session_id.lock().unwrap().clone().expect("captured");
+    let claimed = session_id.0.to_string();
     connect_collecting(&env.ws_url, move |cx, _updates| {
+        let claimed = claimed.clone();
         Box::pin(async move {
-            initialize_and_authenticate(&cx, TEST_API_KEY).await;
+            initialize_and_authenticate_session(&cx, TEST_API_KEY, &claimed).await;
             let response = cx
                 .send_request(PromptRequest::new(session_id, vec![text_block("turn two")]))
                 .block_task()
@@ -1547,12 +1607,12 @@ async fn session_history_survives_a_server_restart() {
     connect_collecting(&start_acp_server_with_db(db_path, vec![]).await, |cx, _| {
         let saved = saved_id.clone();
         Box::pin(async move {
-            initialize_and_authenticate(&cx, TEST_API_KEY).await;
             let session_id = saved
                 .lock()
                 .unwrap()
                 .clone()
                 .expect("session id from first run");
+            initialize_and_authenticate_session(&cx, TEST_API_KEY, &session_id.0).await;
             let response = cx
                 .send_request(PromptRequest::new(
                     session_id,

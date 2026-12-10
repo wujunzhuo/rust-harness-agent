@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use crate::token::TokenCounter;
 
 /// Default total context window assumed for an app that does not override it.
-pub const DEFAULT_MODEL_WINDOW: usize = 32_768;
+pub const DEFAULT_MODEL_WINDOW: usize = 131_072;
 /// Default tokens reserved for the model's reply.
 pub const DEFAULT_MAX_OUTPUT_TOKENS: usize = 4_096;
 /// Default safety headroom below the theoretical window.

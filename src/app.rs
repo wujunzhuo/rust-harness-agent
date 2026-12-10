@@ -233,6 +233,8 @@ mod tests {
         assert_eq!(acme.max_tool_iterations, 32);
         assert_eq!(acme.max_concurrent_tool_calls, 4);
         assert_eq!(acme.context.model_window, DEFAULT_MODEL_WINDOW);
+        let configured = acme.context.model_window;
+        assert!(configured >= 128 * 1024);
         assert_eq!(acme.context.tokenizer, TokenizerKind::Cl100kBase);
     }
 
@@ -240,11 +242,11 @@ mod tests {
     async fn custom_system_prompt_and_window_are_kept() {
         let mut row = app_row("acme", "secret");
         row.system_prompt = Some("Be terse.".into());
-        row.context_model_window = 131_072;
+        row.context_model_window = 262_144;
         let registry = load(vec![row]).await.unwrap();
         let config = &registry.apps[0].config;
         assert_eq!(config.system_prompt, "Be terse.");
-        assert_eq!(config.context.model_window, 131_072);
+        assert_eq!(config.context.model_window, 262_144);
     }
 
     #[tokio::test]

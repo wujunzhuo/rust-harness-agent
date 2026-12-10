@@ -66,7 +66,7 @@ cargo run -- create-app
 | `--base-url` | `https://api.vivgrid.com/v1` | OpenAI 兼容端点（不含 `/chat/completions`） |
 | `--llm-api-key` | 空 | provider 的 Bearer token |
 | `--system-prompt-file` | 内置通用 agent 提示词（仅有 bash） | 从文件读系统提示 |
-| `--model-window` | 32768 | 模型上下文窗口（token） |
+| `--model-window` | 131072 | 模型上下文窗口（token，128K） |
 | `--max-output-tokens` | 4096 | 给回复预留的 token |
 
 服务端生成的 `id`（UUID）和 `api_key` 打印在命令行，客户端在 `authenticate` 的

@@ -95,40 +95,6 @@ pub enum StoreError {
     Channel,
 }
 
-/// What the tenant cares about: whether sessions outlive the connection.
-/// The platform decides which store implements that semantic (currently
-/// SQLite for persistent, in-memory for ephemeral). Retention periods, etc.
-/// can be added here later without exposing engine names to tenants.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum SessionPersistence {
-    /// Sessions survive reconnects and process restarts.
-    #[default]
-    Persistent,
-    /// Sessions die when their owning connection disconnects.
-    Ephemeral,
-}
-
-impl SessionPersistence {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Persistent => "persistent",
-            Self::Ephemeral => "ephemeral",
-        }
-    }
-}
-
-impl std::str::FromStr for SessionPersistence {
-    type Err = ();
-
-    fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
-        match value {
-            "persistent" => Ok(Self::Persistent),
-            "ephemeral" => Ok(Self::Ephemeral),
-            _ => Err(()),
-        }
-    }
-}
-
 /// One customer-configured app row. Only fields the customer may choose are
 /// stored here; all budgets and limits are server-enforced.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -144,7 +110,10 @@ pub struct AppRow {
     /// endpoint instead of storing a fixed value.
     pub context_model_window: Option<i64>,
     pub context_max_output_tokens: i64,
-    pub session_persistence: SessionPersistence,
+    /// Whether this app's sessions survive the owning connection. The
+    /// platform maps `false` (the default) to an ephemeral store and `true`
+    /// to persistent storage.
+    pub persistent_session: bool,
 }
 
 /// Minimal session metadata used by `session/list`.

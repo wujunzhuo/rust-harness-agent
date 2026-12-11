@@ -13,7 +13,7 @@
 
 use crate::config::{AppConfig, DEFAULT_SYSTEM_PROMPT, ServerLimits};
 use crate::context::{ContextConfig, DEFAULT_MODEL_WINDOW};
-use crate::store::{AppRow, AppStore, SessionPersistence};
+use crate::store::{AppRow, AppStore};
 
 /// A validated app, ready to serve.
 #[derive(Debug, Clone)]
@@ -30,7 +30,7 @@ pub struct LoadedApp {
     /// True when `context_model_window` was NULL in the database.
     pub auto_window: bool,
     /// Whether this app's sessions should outlive the connection.
-    pub session_persistence: SessionPersistence,
+    pub persistent_session: bool,
 }
 
 /// Read the app presenting `api_key` at `POST /api/access_token`.
@@ -159,7 +159,7 @@ fn from_row(row: AppRow, limits: &ServerLimits) -> Result<LoadedApp, AppError> {
         api_key: row.api_key,
         config,
         auto_window,
-        session_persistence: row.session_persistence,
+        persistent_session: row.persistent_session,
     })
 }
 
@@ -192,7 +192,7 @@ mod tests {
             system_prompt: None,
             context_model_window: Some(DEFAULT_MODEL_WINDOW as i64),
             context_max_output_tokens: crate::context::DEFAULT_MAX_OUTPUT_TOKENS as i64,
-            session_persistence: SessionPersistence::Persistent,
+            persistent_session: true,
         }
     }
 
@@ -313,15 +313,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn session_persistence_is_carried_from_the_app_row() {
+    async fn persistent_session_is_carried_from_the_app_row() {
         let mut row = app_row("acme", "secret");
-        row.session_persistence = SessionPersistence::Ephemeral;
+        row.persistent_session = false;
         let store = store_with(vec![row]).await;
         let app = load_by_id(store.as_ref(), &ServerLimits::default(), "acme")
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(app.session_persistence, SessionPersistence::Ephemeral);
+        assert!(!app.persistent_session);
     }
 
     #[tokio::test]

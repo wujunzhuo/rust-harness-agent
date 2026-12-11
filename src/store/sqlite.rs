@@ -13,8 +13,7 @@ use std::thread::JoinHandle;
 use tokio::sync::{mpsc, oneshot};
 
 use super::{
-    AppRow, AppStore, Result, SessionMeta, SessionPersistence, SessionStore, Snapshot, StoreError,
-    StoredMessage,
+    AppRow, AppStore, Result, SessionMeta, SessionStore, Snapshot, StoreError, StoredMessage,
 };
 use crate::context::{Role, ToolCallRequest};
 
@@ -407,7 +406,7 @@ fn init_schema(conn: &Connection) -> Result<()> {
              system_prompt TEXT,
              context_model_window INTEGER,
              context_max_output_tokens INTEGER NOT NULL,
-             session_persistence TEXT NOT NULL DEFAULT 'persistent'
+             persistent_session INTEGER NOT NULL DEFAULT 0
          );
          CREATE TABLE IF NOT EXISTS session (
              app_id TEXT NOT NULL,
@@ -456,7 +455,7 @@ fn run(mut conn: Connection, mut rx: mpsc::Receiver<Command>) {
                     .execute(
                         "INSERT INTO app(id, api_key, llm_base_url, llm_model, llm_api_key,
                                           system_prompt, context_model_window,
-                                          context_max_output_tokens, session_persistence)
+                                          context_max_output_tokens, persistent_session)
                          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                         params![
                             row.id,
@@ -467,7 +466,7 @@ fn run(mut conn: Connection, mut rx: mpsc::Receiver<Command>) {
                             row.system_prompt,
                             row.context_model_window,
                             row.context_max_output_tokens,
-                            row.session_persistence.as_str(),
+                            row.persistent_session,
                         ],
                     )
                     .map(|_| ())
@@ -728,7 +727,7 @@ fn run(mut conn: Connection, mut rx: mpsc::Receiver<Command>) {
 fn read_app_row(conn: &Connection, column: &str, value: &str) -> Result<Option<AppRow>> {
     let sql = format!(
         "SELECT id, api_key, llm_base_url, llm_model, llm_api_key,
-                system_prompt, context_model_window, context_max_output_tokens, session_persistence
+                system_prompt, context_model_window, context_max_output_tokens, persistent_session
          FROM app WHERE {column} = ?1"
     );
     let mut stmt = conn.prepare(&sql)?;
@@ -742,18 +741,7 @@ fn read_app_row(conn: &Connection, column: &str, value: &str) -> Result<Option<A
             system_prompt: row.get(5)?,
             context_model_window: row.get(6)?,
             context_max_output_tokens: row.get(7)?,
-            session_persistence: {
-                let raw: String = row.get(8)?;
-                raw.parse::<SessionPersistence>().map_err(|_| {
-                    rusqlite::Error::FromSqlConversionFailure(
-                        8,
-                        rusqlite::types::Type::Text,
-                        Box::new(StoreError::Decode(format!(
-                            "unknown session persistence {raw}"
-                        ))),
-                    )
-                })?
-            },
+            persistent_session: row.get(8)?,
         })
     })
     .optional()
@@ -1181,7 +1169,7 @@ mod tests {
             system_prompt: None,
             context_model_window: Some(32_768),
             context_max_output_tokens: 4_096,
-            session_persistence: SessionPersistence::Persistent,
+            persistent_session: true,
         };
         {
             let store = SqliteStore::open(&path).unwrap();

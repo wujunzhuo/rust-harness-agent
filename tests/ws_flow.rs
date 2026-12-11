@@ -39,7 +39,7 @@ use harness_agent::agent::{ServerCtx, build_agent};
 use harness_agent::api;
 use harness_agent::auth::{DEV_JWT_SECRET, issue_access_token, verify_access_token};
 use harness_agent::config::ServerLimits;
-use harness_agent::store::{AppRow, AppStore, SessionPersistence, SessionStore, SqliteStore};
+use harness_agent::store::{AppRow, AppStore, SessionStore, SqliteStore};
 
 // ---------------------------------------------------------------------------
 // Mock OpenAI-compatible LLM server
@@ -375,7 +375,7 @@ fn app_spec(id: &str, api_key: &str, base_url: &str) -> AppRow {
         system_prompt: None,
         context_model_window: Some(32_768),
         context_max_output_tokens: 4_096,
-        session_persistence: SessionPersistence::Persistent,
+        persistent_session: true,
     }
 }
 
@@ -2794,7 +2794,7 @@ async fn ephemeral_sessions_are_dropped_when_the_owner_disconnects() {
     .await;
     let store = SqliteStore::memory();
     let mut app = app_spec("test", TEST_API_KEY, &llm_base_url);
-    app.session_persistence = SessionPersistence::Ephemeral;
+    app.persistent_session = false;
     seed_apps(store.as_ref(), vec![app]).await;
     let ws_url = start_acp_server(store).await;
     let saved: Arc<Mutex<Option<SessionId>>> = Arc::new(Mutex::new(None));

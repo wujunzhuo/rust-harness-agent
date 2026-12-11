@@ -28,9 +28,7 @@ use uuid::Uuid;
 
 use crate::context::{ChatMessage, INTERRUPTED_TURN_NOTICE, Role, SummaryCheckpoint};
 use crate::llm_token::TokenizerKind;
-use crate::store::{
-    MemorySessionStore, SessionMeta, SessionPersistence, SessionStore, SqliteStore, StoredMessage,
-};
+use crate::store::{MemorySessionStore, SessionMeta, SessionStore, SqliteStore, StoredMessage};
 
 /// Errors returned by [`SessionRegistry`].
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -90,7 +88,7 @@ pub struct SessionRegistry {
     memory_store: Arc<dyn SessionStore>,
     /// Persistence semantics chosen per app. The platform maps these to a
     /// store in `store_for`; separate from `inner` so routing needs no await.
-    persistence: Arc<std::sync::RwLock<HashMap<String, SessionPersistence>>>,
+    persistent_apps: Arc<std::sync::RwLock<HashSet<String>>>,
     inner: Arc<Mutex<RegistryInner>>,
 }
 
@@ -122,7 +120,7 @@ impl SessionRegistry {
         Self {
             store,
             memory_store,
-            persistence: Arc::new(std::sync::RwLock::new(HashMap::new())),
+            persistent_apps: Arc::new(std::sync::RwLock::new(HashSet::new())),
             inner: Arc::new(Mutex::new(RegistryInner::default())),
         }
     }
@@ -134,34 +132,28 @@ impl SessionRegistry {
         Ok(Self::with_store(store))
     }
 
-    /// Route an app's persistence semantics to a concrete store. This is the
+    /// Route the app's persistence flag to a concrete store. This is the
     /// platform's choice; tenants only say whether sessions should persist.
     fn store_for(&self, app: &str) -> Arc<dyn SessionStore> {
-        match self.persistence_for(app) {
-            SessionPersistence::Ephemeral => self.memory_store.clone(),
-            SessionPersistence::Persistent => self.store.clone(),
+        if self.persistent_apps.read().unwrap().contains(app) {
+            self.store.clone()
+        } else {
+            self.memory_store.clone()
         }
     }
 
-    fn persistence_for(&self, app: &str) -> SessionPersistence {
-        self.persistence
-            .read()
-            .unwrap()
-            .get(app)
-            .copied()
-            .unwrap_or_default()
-    }
-
     /// Record the semantics an app selected when it authenticated.
-    pub fn set_persistence(&self, app: &str, persistence: SessionPersistence) {
-        self.persistence
-            .write()
-            .unwrap()
-            .insert(app.to_string(), persistence);
+    pub fn set_persistent_session(&self, app: &str, persistent: bool) {
+        let mut apps = self.persistent_apps.write().unwrap();
+        if persistent {
+            apps.insert(app.to_string());
+        } else {
+            apps.remove(app);
+        }
     }
 
     fn is_ephemeral(&self, app: &str) -> bool {
-        self.persistence_for(app) == SessionPersistence::Ephemeral
+        !self.persistent_apps.read().unwrap().contains(app)
     }
 
     /// List sessions through this app's configured store.
@@ -638,6 +630,7 @@ mod tests {
     async fn messages_carry_turn_id_seq_and_utc_timestamp() {
         let store = SqliteStore::memory();
         let registry = SessionRegistry::with_store(store.clone());
+        registry.set_persistent_session(APP, true);
         let id = registry.create(APP, SUBJECT).await.unwrap();
 
         let first = registry.begin_turn(APP, SUBJECT, &id).await.unwrap();
@@ -844,7 +837,7 @@ mod tests {
     #[tokio::test]
     async fn releasing_an_owner_drops_only_ephemeral_sessions() {
         let ephemeral = SessionRegistry::new();
-        ephemeral.set_persistence(APP, SessionPersistence::Ephemeral);
+        ephemeral.set_persistent_session(APP, false);
         let id = ephemeral.create(APP, SUBJECT).await.unwrap();
         ephemeral
             .claim_session(APP, SUBJECT, &id, "owner-1")
@@ -855,7 +848,7 @@ mod tests {
         assert!(ephemeral.history(APP, SUBJECT, &id).await.is_none());
 
         let persistent = SessionRegistry::new();
-        persistent.set_persistence(APP, SessionPersistence::Persistent);
+        persistent.set_persistent_session(APP, true);
         let id = persistent.create(APP, SUBJECT).await.unwrap();
         persistent
             .claim_session(APP, SUBJECT, &id, "owner-2")
@@ -886,6 +879,7 @@ mod tests {
         let path = dir.path().join("sessions.db");
         let id = {
             let registry = SessionRegistry::open(&path).unwrap();
+            registry.set_persistent_session(APP, true);
             let id = registry.create(APP, SUBJECT).await.unwrap();
             registry
                 .append(APP, SUBJECT, &id, 1, ChatMessage::user("before restart"))
@@ -908,6 +902,7 @@ mod tests {
             id
         };
         let registry = SessionRegistry::open(&path).unwrap();
+        registry.set_persistent_session(APP, true);
         let history = registry.history(APP, SUBJECT, &id).await.unwrap();
         assert_eq!(history.len(), 1);
         assert_eq!(history[0].content, "before restart");
@@ -919,6 +914,7 @@ mod tests {
         let path = dir.path().join("sessions.db");
         let id = {
             let registry = SessionRegistry::open(&path).unwrap();
+            registry.set_persistent_session(APP, true);
             let id = registry.create(APP, SUBJECT).await.unwrap();
             // A crash after the user message but before the answer.
             registry
@@ -929,6 +925,7 @@ mod tests {
             id
         };
         let registry = SessionRegistry::open(&path).unwrap();
+        registry.set_persistent_session(APP, true);
         let (history, _) = registry.snapshot(APP, SUBJECT, &id).await.unwrap();
         assert_eq!(history.len(), 2);
         assert_eq!(history[1].role, Role::Assistant);

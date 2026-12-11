@@ -7,7 +7,7 @@
 - 三层命名空间：`app`（服务端租户）→ `subject`（租户的终端用户，对 Rust 透明的 opaque 身份）→ `session`（会话）
 - app API key 只存在于租户服务端（Python）；浏览器只拿 JWT 连接 ACP
 - 一条 WebSocket 可同时拥有多个 session；同一个 session 仍只允许一条连接占用
-- 会话按创建顺序展示；app 行用 `session_persistence` 表达用户语义（`persistent` / `ephemeral`），平台据此选择存储实现：前者 SQLite、后者内存且随连接断开清理。远程导出/清理由外部任务处理，不在 agent 内实现
+- 会话按创建顺序展示；app 行的 `persistent_session` 是布尔值，默认 false（临时会话，内存存储、随连接断开清理），置 true 则会话持久化到 SQLite。远程导出/清理由外部任务处理，不在 agent 内实现
 - 工具执行、token 预算、上下文压缩和摘要 checkpoint 都在服务端完成
 
 ## 接口

@@ -16,7 +16,7 @@ use uuid::Uuid;
 use harness_agent::agent::{ServerCtx, build_agent};
 use harness_agent::api;
 use harness_agent::config::{DEFAULT_CONFIG_PATH, ServerConfig};
-use harness_agent::store::{AppRow, AppStore, SessionPersistence, SessionStore, SqliteStore};
+use harness_agent::store::{AppRow, AppStore, SessionStore, SqliteStore};
 
 /// Default provider endpoint for new apps.
 const DEFAULT_BASE_URL: &str = "https://api.vivgrid.com/v1";
@@ -60,9 +60,10 @@ struct CreateAppArgs {
     /// Tokens reserved for the reply.
     #[arg(long, default_value_t = harness_agent::context::DEFAULT_MAX_OUTPUT_TOKENS)]
     max_output_tokens: usize,
-    /// Whether this app's sessions should persist: persistent or ephemeral.
-    #[arg(long, default_value = "persistent")]
-    session_persistence: String,
+    /// Keep this app's sessions across disconnects and restarts.
+    /// Without it, sessions are ephemeral and die with the connection.
+    #[arg(long)]
+    persistent_session: bool,
 }
 
 #[tokio::main]
@@ -102,10 +103,6 @@ async fn create_app(config: ServerConfig, args: CreateAppArgs) -> Result<(), Box
             .into());
         }
     }
-    let session_persistence = args
-        .session_persistence
-        .parse::<SessionPersistence>()
-        .map_err(|_| "session persistence must be persistent or ephemeral")?;
     let system_prompt = match args.system_prompt_file {
         Some(path) => Some(std::fs::read_to_string(path)?),
         None => None,
@@ -133,7 +130,7 @@ async fn create_app(config: ServerConfig, args: CreateAppArgs) -> Result<(), Box
             system_prompt,
             context_model_window: args.model_window.map(|window| window as i64),
             context_max_output_tokens: args.max_output_tokens as i64,
-            session_persistence,
+            persistent_session: args.persistent_session,
         })
         .await?;
     store.close().await?;
@@ -222,7 +219,7 @@ mod tests {
                 assert_eq!(args.base_url, DEFAULT_BASE_URL);
                 // No stored window: discover it from the provider.
                 assert_eq!(args.model_window, None);
-                assert_eq!(args.session_persistence, "persistent");
+                assert!(!args.persistent_session);
             }
             other => panic!("expected create-app: {other:?}"),
         }
@@ -241,16 +238,11 @@ mod tests {
             Some(Commands::CreateApp(args)) if args.model_window == Some(65_536)
         ));
 
-        let cli = Cli::try_parse_from([
-            "harness-agent",
-            "create-app",
-            "--session-persistence",
-            "ephemeral",
-        ])
-        .unwrap();
+        let cli =
+            Cli::try_parse_from(["harness-agent", "create-app", "--persistent-session"]).unwrap();
         assert!(matches!(
             cli.command,
-            Some(Commands::CreateApp(args)) if args.session_persistence == "ephemeral"
+            Some(Commands::CreateApp(args)) if args.persistent_session
         ));
 
         let cli = Cli::try_parse_from(["harness-agent", "serve", "--config", "/tmp/custom.yaml"])

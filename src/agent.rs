@@ -539,7 +539,7 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
                 // can run on this connection.
                 auth_server
                     .sessions
-                    .set_persistence(&loaded.id, loaded.session_persistence);
+                    .set_persistent_session(&loaded.id, loaded.persistent_session);
 
                 // Discovery may await the provider; do it before taking the
                 // binding lock so the guard is never held across an await.

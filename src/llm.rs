@@ -142,6 +142,27 @@ impl LlmClient {
         &self.config.llm_model
     }
 
+    /// Discover this model's context window from the provider's `/models`
+    /// endpoint. Any failure (transport, status, shape) yields `None`, so the
+    /// caller can keep a configured or built-in default. The whole request,
+    /// including the response body, is bounded by `timeout`.
+    pub async fn discover_model_window(&self, timeout: Duration) -> Option<usize> {
+        let mut request = self.http.get(self.config.models_url());
+        if !self.config.llm_api_key.is_empty() {
+            request = request.bearer_auth(&self.config.llm_api_key);
+        }
+        let body = tokio::time::timeout(timeout, async {
+            let response = request.send().await.ok()?;
+            if !response.status().is_success() {
+                return None;
+            }
+            response.json::<Value>().await.ok()
+        })
+        .await
+        .ok()??;
+        parse_model_window(&body, &self.config.llm_model)
+    }
+
     pub fn new(config: &AppConfig) -> Self {
         // No request-level `.timeout()`: a single absolute deadline (passed
         // by the caller) covers send, headers, error bodies and the stream,
@@ -340,6 +361,29 @@ impl LlmClient {
         }
         Ok(text)
     }
+}
+
+/// Extract a positive context window from an OpenAI-compatible `/models`
+/// response. vLLM calls it `max_model_len`; compatible proxies may use
+/// `context_length`. The configured model wins; a lone entry is a safe fallback.
+fn parse_model_window(body: &Value, model: &str) -> Option<usize> {
+    let data = body.get("data")?.as_array()?;
+    let entry = data
+        .iter()
+        .find(|entry| entry.get("id").and_then(Value::as_str) == Some(model))
+        .or_else(|| (data.len() == 1).then_some(&data[0]))?;
+    let positive = |value: Option<&Value>| {
+        value
+            .and_then(Value::as_u64)
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|n| *n > 0)
+    };
+    for key in ["max_model_len", "context_length", "max_context_length"] {
+        if let Some(window) = positive(entry.get(key)) {
+            return Some(window);
+        }
+    }
+    positive(body.get("max_model_len"))
 }
 
 /// Classify a transport-level (pre-response) reqwest failure.
@@ -1007,6 +1051,58 @@ mod tests {
         assert_eq!(
             wire[3],
             json!({"role": "tool", "tool_call_id": "c1", "content": "hi"})
+        );
+    }
+
+    #[test]
+    fn model_window_parsing_prefers_the_named_model() {
+        let body = json!({"data": [
+            {"id": "other", "max_model_len": 1_000},
+            {"id": "test-model", "context_length": 4_096},
+        ]});
+        assert_eq!(parse_model_window(&body, "test-model"), Some(4_096));
+        // A zero or missing value is not a usable window.
+        assert_eq!(
+            parse_model_window(&json!({"data": [{"id": "x", "max_model_len": 0}]}), "x"),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn discover_model_window_reads_max_model_len() {
+        let app = Router::new().route(
+            "/v1/models",
+            axum::routing::get(|| async {
+                Response::builder()
+                    .body(Body::from(
+                        r#"{"object":"list","data":[{"id":"test-model","max_model_len":65536}]}"#,
+                    ))
+                    .unwrap()
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = test_client(&format!("http://{addr}/v1"));
+        assert_eq!(
+            client.discover_model_window(Duration::from_secs(5)).await,
+            Some(65_536)
+        );
+    }
+
+    #[tokio::test]
+    async fn discover_model_window_returns_none_on_provider_error() {
+        let app = Router::new().route(
+            "/v1/models",
+            axum::routing::get(|| async { StatusCode::INTERNAL_SERVER_ERROR }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = test_client(&format!("http://{addr}/v1"));
+        assert_eq!(
+            client.discover_model_window(Duration::from_secs(5)).await,
+            None
         );
     }
 

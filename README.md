@@ -38,8 +38,10 @@ Python 服务 `web/serve.py` 对外暴露同源的 `/api/config`（返回 wsUrl�
 
 ```bash
 cp config.example.yaml config.yaml       # 填入 jwtSecret
-cargo run -- create-app                  # 生成 app id 与 API key
+cargo run -- create-app                  # 生成 app id 与 API key（可加 --model-window 固定上下文窗口）
 cargo run -- serve
+# 不传 --model-window 时，ACP 连接在 authenticate 阶段从 provider 的
+# /v1/models 读取 max_model_len；失败则回退到内置的 128K。
 python3 web/serve.py --app-key <API key> \
   [--host 127.0.0.1] [--port 8000] \
   [--api-url http://127.0.0.1:8080] [--ws-url ws://127.0.0.1:8080/acp]

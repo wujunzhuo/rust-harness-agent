@@ -71,7 +71,9 @@ pub struct AppRow {
     pub llm_api_key: String,
     /// NULL means use the built-in system prompt.
     pub system_prompt: Option<String>,
-    pub context_model_window: i64,
+    /// NULL means discover the model window from the provider's `/models`
+    /// endpoint instead of storing a fixed value.
+    pub context_model_window: Option<i64>,
     pub context_max_output_tokens: i64,
 }
 
@@ -658,7 +660,7 @@ fn init_schema(conn: &Connection) -> Result<()> {
              llm_model TEXT NOT NULL,
              llm_api_key TEXT NOT NULL,
              system_prompt TEXT,
-             context_model_window INTEGER NOT NULL,
+             context_model_window INTEGER,
              context_max_output_tokens INTEGER NOT NULL
          );
          CREATE TABLE IF NOT EXISTS session (
@@ -1417,7 +1419,7 @@ mod tests {
             llm_model: "m".into(),
             llm_api_key: "provider-key".into(),
             system_prompt: None,
-            context_model_window: 32_768,
+            context_model_window: Some(32_768),
             context_max_output_tokens: 4_096,
         };
         {

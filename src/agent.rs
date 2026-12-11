@@ -40,10 +40,10 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::app::load_by_id;
+use crate::app::{LoadedApp, load_by_id};
 use crate::auth::{DEV_JWT_SECRET, verify_access_token};
 use crate::config::{AppConfig, ServerLimits};
-use crate::context::{ChatMessage, Role};
+use crate::context::{ChatMessage, DEFAULT_MODEL_WINDOW, Role};
 use crate::error::AgentError;
 use crate::execution::{ExecutionBackend, SubprocessBackend};
 use crate::llm::LlmClient;
@@ -78,6 +78,9 @@ pub struct ServerCtx {
     pub execution: Arc<dyn ExecutionBackend>,
     /// Shared semaphore registry keyed by app id.
     tool_semaphores: AppSemaphoreRegistry,
+    /// Discovered model windows, keyed by (base URL, model). Filled lazily so
+    /// `/models` is queried once per provider, not once per connection.
+    model_windows: Arc<Mutex<HashMap<String, usize>>>,
     /// Persistent secret used to sign and verify `access_token` JWTs.
     pub jwt_secret: String,
     /// Lifetime of issued access tokens.
@@ -109,6 +112,7 @@ impl ServerCtx {
             store,
             execution: Arc::new(SubprocessBackend),
             tool_semaphores: Arc::new(Mutex::new(HashMap::new())),
+            model_windows: Arc::new(Mutex::new(HashMap::new())),
             jwt_secret: DEV_JWT_SECRET.to_string(),
             jwt_ttl: Duration::from_secs(crate::config::DEFAULT_JWT_TTL_SECS),
         }
@@ -151,6 +155,35 @@ impl ServerCtx {
             }
         }
     }
+
+    /// Effective context window for a freshly loaded app. Rows without a
+    /// stored window are discovered from the provider and cached; a failed
+    /// discovery falls back to the built-in default and is retried later.
+    async fn model_window_for(&self, app: &LoadedApp) -> usize {
+        if !app.auto_window {
+            return app.config.context.model_window;
+        }
+        let key = format!("{}|{}", app.config.llm_base_url, app.config.llm_model);
+        if let Some(window) = self.model_windows.lock().unwrap().get(&key).copied() {
+            return window;
+        }
+        let client = LlmClient::new(&app.config);
+        let discovered = client.discover_model_window(Duration::from_secs(3)).await;
+        let reserved = app
+            .config
+            .context
+            .max_output_tokens
+            .saturating_add(app.config.context.safety_margin_tokens);
+        let Some(window) = discovered.filter(|window| *window > reserved) else {
+            tracing::warn!(
+                model = %app.config.llm_model,
+                "model window discovery failed; using the built-in default"
+            );
+            return DEFAULT_MODEL_WINDOW;
+        };
+        self.model_windows.lock().unwrap().insert(key, window);
+        window
+    }
 }
 
 /// Per-app runtime state, built when a connection authenticates.
@@ -181,12 +214,15 @@ pub struct BoundApp {
 
 impl BoundApp {
     fn from_loaded(
-        loaded: &crate::app::LoadedApp,
+        loaded: &LoadedApp,
         subject_id: &str,
         execution: Arc<dyn ExecutionBackend>,
         tool_semaphore: Arc<tokio::sync::Semaphore>,
+        model_window: usize,
     ) -> Self {
-        let config = Arc::new(loaded.config.clone());
+        let mut resolved = loaded.config.clone();
+        resolved.context.model_window = model_window;
+        let config = Arc::new(resolved);
         Self {
             app_id: loaded.id.clone(),
             subject_id: subject_id.to_string(),
@@ -482,6 +518,10 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
                     }
                 };
 
+                // Discovery may await the provider; do it before taking the
+                // binding lock so the guard is never held across an await.
+                let model_window = auth_server.model_window_for(&loaded).await;
+
                 // Check and set under one lock: concurrent authenticate requests
                 // on this connection must not both bind successfully.
                 let mut slot = auth_binding.lock().unwrap();
@@ -499,6 +539,7 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
                     &claims.sub,
                     auth_server.execution.clone(),
                     auth_server.semaphore_for(&loaded),
+                    model_window,
                 );
 
                 tracing::info!(

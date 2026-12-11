@@ -12,7 +12,7 @@
 //! at write time. Use `harness-agent create-app` to add an app.
 
 use crate::config::{AppConfig, DEFAULT_SYSTEM_PROMPT, ServerLimits};
-use crate::context::ContextConfig;
+use crate::context::{ContextConfig, DEFAULT_MODEL_WINDOW};
 use crate::store::{AppRow, Store};
 
 /// A validated app, ready to serve.
@@ -23,8 +23,12 @@ pub struct LoadedApp {
     /// Shared secret accepted only by `POST /api/access_token`; it is never
     /// sent to browsers or included in a JWT.
     pub api_key: String,
-    /// Runtime configuration for this app.
+    /// Runtime configuration for this app. When the app row has no stored
+    /// window, `context.model_window` is a temporary default and the caller
+    /// should discover the real value from the provider.
     pub config: AppConfig,
+    /// True when `context_model_window` was NULL in the database.
+    pub auto_window: bool,
 }
 
 /// Read the app presenting `api_key` at `POST /api/access_token`.
@@ -88,11 +92,18 @@ fn from_row(row: AppRow, limits: &ServerLimits) -> Result<LoadedApp, AppError> {
             message: "llm_model must not be empty".into(),
         });
     }
-    let model_window =
-        usize::try_from(row.context_model_window).map_err(|_| AppError::Invalid {
-            app: app.clone(),
-            message: "context_model_window must be positive".into(),
-        })?;
+    let (model_window, auto_window) = match row.context_model_window {
+        Some(raw) => (
+            usize::try_from(raw).map_err(|_| AppError::Invalid {
+                app: app.clone(),
+                message: "context_model_window must be positive".into(),
+            })?,
+            false,
+        ),
+        // A placeholder: the real window is fetched from the provider before
+        // the app is bound to a connection.
+        None => (DEFAULT_MODEL_WINDOW, true),
+    };
     let max_output_tokens = i32::try_from(row.context_max_output_tokens)
         .ok()
         .filter(|&tokens| tokens > 0)
@@ -104,7 +115,9 @@ fn from_row(row: AppRow, limits: &ServerLimits) -> Result<LoadedApp, AppError> {
             ),
         })? as usize;
     let reserved = max_output_tokens.saturating_add(limits.safety_margin_tokens);
-    if reserved >= model_window {
+    // With auto-discovery the placeholder is not the real window; the
+    // discovered value is checked against `reserved` when the app is bound.
+    if !auto_window && reserved >= model_window {
         return Err(AppError::Invalid {
             app,
             message: format!(
@@ -143,6 +156,7 @@ fn from_row(row: AppRow, limits: &ServerLimits) -> Result<LoadedApp, AppError> {
         id: app,
         api_key: row.api_key,
         config,
+        auto_window,
     })
 }
 
@@ -173,7 +187,7 @@ mod tests {
             llm_model: "m".into(),
             llm_api_key: "provider-key".into(),
             system_prompt: None,
-            context_model_window: DEFAULT_MODEL_WINDOW as i64,
+            context_model_window: Some(DEFAULT_MODEL_WINDOW as i64),
             context_max_output_tokens: crate::context::DEFAULT_MAX_OUTPUT_TOKENS as i64,
         }
     }
@@ -271,7 +285,7 @@ mod tests {
     async fn custom_system_prompt_and_window_are_kept() {
         let mut row = app_row("acme", "secret");
         row.system_prompt = Some("Be terse.".into());
-        row.context_model_window = 262_144;
+        row.context_model_window = Some(262_144);
         let store = store_with(vec![row]).await;
         let app = load_by_id(store.as_ref(), &ServerLimits::default(), "acme")
             .await
@@ -279,6 +293,19 @@ mod tests {
             .unwrap();
         assert_eq!(app.config.system_prompt, "Be terse.");
         assert_eq!(app.config.context.model_window, 262_144);
+    }
+
+    #[tokio::test]
+    async fn missing_window_uses_a_placeholder_and_is_marked_for_discovery() {
+        let mut row = app_row("acme", "secret");
+        row.context_model_window = None;
+        let store = store_with(vec![row]).await;
+        let app = load_by_id(store.as_ref(), &ServerLimits::default(), "acme")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(app.auto_window);
+        assert_eq!(app.config.context.model_window, DEFAULT_MODEL_WINDOW);
     }
 
     #[tokio::test]
@@ -302,7 +329,7 @@ mod tests {
         ));
 
         let mut row = app_row("acme", "secret");
-        row.context_model_window = 1_000;
+        row.context_model_window = Some(1_000);
         let store = store_with(vec![row]).await;
         assert!(matches!(
             load_by_id(store.as_ref(), &limits, "acme").await,

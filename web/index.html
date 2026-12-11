@@ -73,10 +73,12 @@
   .session-item:hover, .session-row:hover .session-item { background: var(--panel2); }
   .session-row.active .session-item { background: #e8efff; border-color: #bfdbfe; }
   .session-del {
-    flex: 0 0 28px; padding: 0; background: #fff; color: var(--muted);
-    border: 1px solid var(--border); border-radius: 6px; font-size: 16px; line-height: 1;
+    flex: 0 0 18px; padding: 0; background: transparent; color: #b9c0ca;
+    border: 0; border-radius: 4px; font-size: 12px; line-height: 1;
+    opacity: .55; transition: opacity .12s ease, background .12s ease;
   }
-  .session-del:hover { color: var(--err); border-color: #ffccc7; }
+  .session-row:hover .session-del { opacity: 1; }
+  .session-del:hover { color: var(--err); background: #fff2f0; }
   .session-item .sid { font-size: 12px; font-weight: 600; }
   .session-item .when { font-size: 11px; color: var(--muted); }
   main {
@@ -820,8 +822,7 @@ function renderSessionList() {
     const row = el("div", "session-row" + (id === activeSessionId ? " active" : ""));
     const btn = el("button", "session-item");
     btn.type = "button";
-    btn.appendChild(el("div", "sid", sessionTitles.get(id) || id.slice(0, 8) + "…"));
-    btn.appendChild(el("div", "when", "#" + id.slice(-4)));
+    btn.appendChild(el("div", "sid", sessionTitles.get(id) || "新会话"));
     btn.addEventListener("click", () => switchSession(id).catch(() => {}));
     const del = el("button", "session-del", "×");
     del.type = "button";
@@ -852,7 +853,7 @@ async function attachToRecentOrCreate() {
       });
       activeSessionId = info.sessionId;
       showActivePane();
-      addMsg("system", `已接入最近会话：${info.sessionId.slice(0, 8)}…`, s);
+      addMsg("system", "已接入最近的会话", s);
       saveTab();
       return;
     } catch (_) {
@@ -866,13 +867,13 @@ async function attachToRecentOrCreate() {
   sortSessionInfos();
   activeSessionId = created.sessionId;
   showActivePane();
-  addMsg("system", `会话已创建：${created.sessionId.slice(0, 8)}…`, s);
+  addMsg("system", "已创建新会话", s);
   saveTab();
 }
 
 async function deleteSession(id) {
   if (!ws || ws.readyState !== 1) return;
-  if (!window.confirm(`删除会话 ${id.slice(0, 8)}…？该操作只标记删除，消息记录仍保留。`)) return;
+  if (!window.confirm("删除这个会话？该操作只标记删除，消息记录仍保留。")) return;
   try {
     await request("session/delete", { sessionId: id });
   } catch (e) {
@@ -936,7 +937,7 @@ async function createSession() {
   sortSessionInfos();
   activeSessionId = created.sessionId;
   showActivePane();
-  addMsg("system", `会话已创建：${created.sessionId.slice(0, 8)}…`, s);
+  addMsg("system", "已创建新会话", s);
   saveTab();
   renderSessionList();
 }
@@ -1123,7 +1124,7 @@ async function recoverSession(text, reason) {
   }
   showActivePane();
   renderSessionList();
-  addMsg("system", `原会话不可用，已接入：${activeSessionId.slice(0, 8)}…`);
+  addMsg("system", "原会话不可用，已接入另一个会话");
   addMsg("user", text);
   return true;
 }

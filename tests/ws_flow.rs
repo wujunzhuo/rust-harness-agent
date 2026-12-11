@@ -2735,6 +2735,56 @@ async fn access_token_endpoint_exchanges_the_app_key_for_a_jwt() {
 
 #[serial]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn app_info_endpoint_returns_app_table_settings() {
+    let env = start_test_env(vec![]).await;
+    let http_base = env.ws_url.replacen("ws://", "http://", 1);
+    let client = reqwest::Client::new();
+    let url = format!("{http_base}/api/app");
+
+    let response = client.get(&url).send().await.unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["error"], json!("missing_access_token"));
+
+    let response = client
+        .get(&url)
+        .bearer_auth(access_token_for(TEST_API_KEY))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["appId"], json!("test"));
+    assert_eq!(body["model"], json!("mock-model"));
+    assert_eq!(body["contextModelWindow"], json!(32_768));
+    assert_eq!(body["contextMaxOutputTokens"], json!(4_096));
+}
+
+#[serial]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn app_info_reports_an_auto_window_as_null() {
+    let (llm_base_url, _mock) = start_mock_llm(vec![]).await;
+    let store = SqliteStore::memory();
+    let mut app = app_spec("test", TEST_API_KEY, &llm_base_url);
+    app.context_model_window = None;
+    seed_apps(store.as_ref(), vec![app]).await;
+    let ws_url = start_acp_server(store).await;
+    let http_base = ws_url.replacen("ws://", "http://", 1);
+
+    let response = reqwest::Client::new()
+        .get(format!("{http_base}/api/app"))
+        .bearer_auth(access_token_for(TEST_API_KEY))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["model"], json!("mock-model"));
+    assert!(body["contextModelWindow"].is_null());
+}
+
+#[serial]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn chat_completion_endpoint_proxies_provider_responses_verbatim() {
     let completion = json!({
         "id": "chatcmpl-mock",

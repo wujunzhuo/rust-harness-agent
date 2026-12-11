@@ -14,9 +14,9 @@ GET /api/access_token on this server; this server exchanges the app key plus the
 browser's opaque ``subject`` (a persistent cookie) for a JWT by calling the
 the API's POST /api/access_token, then returns only that JWT to the page.
 
-The page also calls POST /api/v1/chat/completions here (OpenAI-compatible). This
+The page also calls GET /api/app and POST /api/v1/chat/completions here. This
 server attaches the cached access token as an Authorization header and forwards
-the body to the upstream API, so the browser needs no credentials or CORS.
+the request to the upstream API, so the browser needs no credentials or CORS.
 """
 
 import argparse
@@ -99,6 +99,29 @@ def fetch_access_token(subject):
     return token
 
 
+def fetch_app_info(access_token):
+    """Fetch the app row's model/context settings from the agent API."""
+    request = urllib.request.Request(
+        f"{api_url}/api/app",
+        headers={"Authorization": f"Bearer {access_token}"},
+        method="GET",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=10) as response:
+            data = json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        try:
+            reason = json.loads(exc.read().decode("utf-8")).get("error", "upstream_error")
+        except Exception:
+            reason = "upstream_error"
+        raise TokenError(exc.code, reason) from exc
+    except (urllib.error.URLError, TimeoutError, ValueError) as exc:
+        raise TokenError(502, "api_unavailable") from exc
+    if not isinstance(data, dict):
+        raise TokenError(502, "invalid_upstream_response")
+    return data
+
+
 def call_chat_completion(payload, access_token):
     """Forward an OpenAI-style completion to the API with the cached token."""
     body = json.dumps(payload).encode("utf-8")
@@ -161,6 +184,16 @@ class DemoHandler(SimpleHTTPRequestHandler):
             return
         if path == "/api/config":
             self._json(200, {"wsUrl": ws_url})
+            return
+        if path == "/api/app":
+            try:
+                subject = subject_from_cookie(self)
+                token = fetch_access_token(subject)
+                info = fetch_app_info(token["accessToken"])
+            except TokenError as exc:
+                self._json(exc.status, {"error": exc.reason})
+                return
+            self._json(200, info)
             return
         if path == "/api/access_token":
             try:
@@ -236,7 +269,8 @@ def main():
     server = ThreadingHTTPServer((args.host, args.port), DemoHandler)
     print(
         f"serving {ROOT} on http://{args.host}:{args.port} "
-        f"(api {api_url}; ws {ws_url}; /api/config, /api/access_token, /api/v1/chat/completions)"
+        f"(api {api_url}; ws {ws_url}; /api/config, /api/access_token, "
+        f"/api/app, /api/v1/chat/completions)"
     )
     try:
         server.serve_forever()

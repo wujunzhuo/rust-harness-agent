@@ -21,7 +21,7 @@ use axum::body::{Body, Bytes};
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::post;
+use axum::routing::{get, post};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -49,6 +49,7 @@ pub struct ApiState {
 pub fn router(state: ApiState) -> Router {
     Router::new()
         .route("/api/access_token", post(access_token))
+        .route("/api/app", get(app_info))
         .route("/api/v1/chat/completions", post(chat_completion))
         .with_state(state)
 }
@@ -70,6 +71,55 @@ struct IssueResponse {
 
 fn error(status: StatusCode, reason: &'static str) -> Response {
     (status, Json(json!({ "error": reason }))).into_response()
+}
+
+/// Configuration stored on the app row, for the browser header. These are the
+/// *request* settings, not the model a provider may report on a response.
+#[derive(Debug, Serialize)]
+struct AppInfoResponse {
+    #[serde(rename = "appId")]
+    app_id: String,
+    model: String,
+    /// `null` when the row stores no window and the agent discovers it at
+    /// connection time.
+    #[serde(rename = "contextModelWindow")]
+    context_model_window: Option<usize>,
+    #[serde(rename = "contextMaxOutputTokens")]
+    context_max_output_tokens: usize,
+}
+
+/// Return the app's configured model and context budgets. The JWT selects the
+/// app; nothing is discovered or persisted here.
+async fn app_info(State(state): State<ApiState>, headers: HeaderMap) -> Response {
+    let access_token = match bearer_token(&headers) {
+        Some(token) => token,
+        None => return error(StatusCode::UNAUTHORIZED, "missing_access_token"),
+    };
+    let claims = match verify_access_token(&state.jwt_secret, access_token) {
+        Ok(claims) => claims,
+        Err(_) => return error(StatusCode::UNAUTHORIZED, "invalid_access_token"),
+    };
+    let app = match load_by_id(
+        state.store.as_ref(),
+        &ServerLimits::default(),
+        &claims.app_id,
+    )
+    .await
+    {
+        Ok(Some(app)) => app,
+        Ok(None) => return error(StatusCode::UNAUTHORIZED, "unknown_app"),
+        Err(err) => {
+            tracing::error!(err = %err, "app lookup failed during app info");
+            return error(StatusCode::INTERNAL_SERVER_ERROR, "apps_file_error");
+        }
+    };
+    Json(AppInfoResponse {
+        app_id: app.id,
+        model: app.config.llm_model.clone(),
+        context_model_window: (!app.auto_window).then_some(app.config.context.model_window),
+        context_max_output_tokens: app.config.context.max_output_tokens,
+    })
+    .into_response()
 }
 
 /// Exchange an app API key + subject for a signed access token.

@@ -28,6 +28,12 @@
     display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
   }
   header h1 { font-size: 15px; margin: 0 12px 0 0; font-weight: 600; }
+  header .app-info {
+    margin-left: auto; display: flex; gap: 12px; flex-wrap: wrap;
+    font-size: 12px; color: var(--muted);
+  }
+  header .app-info b { color: var(--text); font-weight: 600; }
+  header .app-info-label { margin-right: 4px; }
   header input {
     background: #fff; border: 1px solid var(--border); color: var(--text);
     border-radius: 6px; padding: 6px 9px; font-size: 13px;
@@ -259,6 +265,8 @@
 <header>
   <h1>harness-agent</h1>
   <span id="status" class="status" title="WebSocket 连接状态"></span>
+  <div id="appInfo" class="app-info"
+       title="app 表配置：请求模型名、上下文窗口、回复预算；可能与消息下方 provider 返回的 model 不同"></div>
 </header>
 <div id="workspace">
   <aside>
@@ -404,6 +412,35 @@ function formatError(err) {
   const reason = err.data && err.data.reason ? ` (${err.data.reason})` : "";
   const msg = err.message || JSON.stringify(err);
   return `#${err.code} ${msg}${reason}`;
+}
+
+// Header shows app-table settings, not the model a provider reports per reply.
+function formatTokens(n) {
+  return Number.isFinite(n) && n >= 1024 && n % 1024 === 0
+    ? `${n / 1024}K` : String(n ?? "—");
+}
+function renderAppInfo(info) {
+  const box = $("appInfo");
+  if (!box) return;
+  box.innerHTML = "";
+  const rows = [
+    ["model", String(info.model || "—")],
+    ["context", info.contextModelWindow == null ? "auto" : formatTokens(info.contextModelWindow)],
+    ["output", formatTokens(info.contextMaxOutputTokens)],
+  ];
+  for (const [label, value] of rows) {
+    const item = el("span");
+    item.appendChild(el("span", "app-info-label", label));
+    item.appendChild(el("b", "", value));
+    box.appendChild(item);
+  }
+}
+async function loadAppInfo() {
+  try {
+    const res = await fetch("/api/app", { credentials: "same-origin", cache: "no-store" });
+    if (!res.ok) return;
+    renderAppInfo(await res.json());
+  } catch (_) { /* informational only: never block the connection */ }
 }
 
 // ---- rendering helpers ---------------------------------------------------
@@ -1074,6 +1111,7 @@ async function openConnection(reuse) {
         methodId: "access-token",
         _meta: { accessToken: token },
       });
+      loadAppInfo();
 
       if (reuse && sessions.size) {
         // Re-claim every saved session on this new connection. Replay from the

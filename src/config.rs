@@ -92,9 +92,9 @@ pub struct ServerConfig {
 }
 
 impl ServerConfig {
-    /// Load from `path`. A missing file yields server defaults (the app
-    /// directory is validated separately at startup); a malformed file is a
-    /// hard error (fail fast).
+    /// Load from `path`. The file is mandatory: it holds the persistent JWT
+    /// secret. A missing or malformed file is a hard error (fail fast); apps
+    /// and sessions live in the SQLite database named by `dbPath`.
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
         let file: ServerConfigFile = match std::fs::read_to_string(path) {
             Ok(text) => serde_yaml_ng::from_str(&text).map_err(|source| ConfigError::Parse {

@@ -294,6 +294,8 @@ let activeSessionId = null;
 const sessions = new Map();        // sessionId -> per-session state
 const sessionTitles = new Map();    // sessionId -> locally chosen title (never sent to the agent)
 const pending = new Map();         // request id -> {resolve, reject}
+const failedSessions = new Set();  // load failures: skip them on the next refresh
+let nextThoughtKey = 1;            // fallback key for chunks without messageId
 
 // ---- per-tab state -------------------------------------------------------
 // sessionStorage is scoped to this tab. It now holds several sessions, each
@@ -320,6 +322,12 @@ function newSessionState(id, transcript) {
 function activeSession() {
   return activeSessionId ? sessions.get(activeSessionId) || null : null;
 }
+function markSessionUnreachable(id, persistent) {
+  // Only a missing session is hidden across refreshes; "in use" is transient.
+  if (persistent) failedSessions.add(id);
+  sessionTitles.delete(id);
+  sessionInfos = sessionInfos.filter((item) => item.sessionId !== id);
+}
 
 function loadTab() {
   try { return JSON.parse(sessionStorage.getItem(TAB_KEY) || "{}") || {}; }
@@ -330,6 +338,7 @@ function saveTab() {
     sessionStorage.setItem(TAB_KEY, JSON.stringify({
       sessions: [...sessions.values()].map((s) => ({ id: s.id, transcript: s.transcript })),
       titles: Object.fromEntries(sessionTitles),
+      failedSessions: [...failedSessions],
       activeSessionId,
     }));
   } catch (_) { /* storage disabled or full: the demo still works */ }
@@ -342,6 +351,9 @@ for (const item of (Array.isArray(saved.sessions) ? saved.sessions : [])) {
 }
 for (const [id, title] of Object.entries(saved.titles || {})) {
   if (typeof title === "string") sessionTitles.set(id, title);
+}
+for (const id of (Array.isArray(saved.failedSessions) ? saved.failedSessions : [])) {
+  if (typeof id === "string") failedSessions.add(id);
 }
 activeSessionId = sessions.has(saved.activeSessionId)
   ? saved.activeSessionId
@@ -644,8 +656,10 @@ function deepText(node) {
   if (typeof node === "string") return node;
   if (typeof node !== "object") return "";
   if (typeof node.text === "string") return node.text;
-  for (const v of Object.values(node)) {
-    const t = deepText(v);
+  for (const [key, value] of Object.entries(node)) {
+    // `type` is a discriminator ("content"/"text"/"diff"), not display text.
+    if (key === "type") continue;
+    const t = deepText(value);
     if (t) return t;
   }
   return "";
@@ -696,7 +710,7 @@ function handleUpdate(params) {
       const c = u.content;
       const t = c && c.type === "text" ? c.text : "";
       if (!t) break;
-      const key = u.messageId || "thought";
+      const key = u.messageId || `thought-${nextThoughtKey++}`;
       const follow = isNearBottom();
       let box = s.thoughtEls.get(key);
       if (!box) {
@@ -827,6 +841,7 @@ function maybeTitleFromHistory(s) {
 // The page owns its list and sorts it locally by the UUIDv7 id (time-ordered),
 // so switching sessions or running a prompt never reshuffles the sidebar.
 let sessionInfos = [];
+const MAX_SESSION_PAGES = 100;      // hard cap for the cursor loop (~10k sessions)
 
 function sortSessionInfos() {
   sessionInfos.sort((a, b) => String(b.sessionId).localeCompare(String(a.sessionId)));
@@ -858,17 +873,19 @@ async function fetchSessionInfos() {
   const all = [];
   const seen = new Set();
   let cursor = null;
+  let pages = 0;
   // The server pages session/list at 100 per page using an opaque session-id
   // cursor. Follow it so older sessions are not silently dropped, with a
-  // guard against a malformed server echoing a cursor forever.
+  // guard against a malformed server echoing a cursor forever and a hard cap.
   do {
     const res = await request("session/list", cursor ? { cursor } : {});
     if (Array.isArray(res.sessions)) all.push(...res.sessions);
     const next = res.nextCursor || res.next_cursor;
     cursor = next && !seen.has(next) ? next : null;
     if (cursor) seen.add(cursor);
-  } while (cursor);
-  sessionInfos = all;
+  } while (cursor && ++pages < MAX_SESSION_PAGES);
+  // Sessions that failed `session/load` stay hidden until they load or are deleted.
+  sessionInfos = all.filter((info) => !failedSessions.has(info.sessionId));
   sortSessionInfos();
   renderSessionList();
   return sessionInfos;
@@ -884,18 +901,19 @@ async function attachToRecentOrCreate() {
       await request("session/load", {
         sessionId: info.sessionId, cwd: "/", mcpServers: [],
       });
+      failedSessions.delete(info.sessionId);
       activeSessionId = info.sessionId;
       showActivePane();
       maybeTitleFromHistory(s);
       addMsg("system", "已接入最近的会话", s);
       saveTab();
       return;
-    } catch (_) {
+    } catch (e) {
       // Replay may have created this pane before failing: remove it too, and
-      // stop offering the dead session on the next reload.
+      // stop offering a missing session on the next reload.
       if (s.pane) s.pane.remove();
       sessions.delete(info.sessionId);
-      sessionInfos = sessionInfos.filter((item) => item.sessionId !== info.sessionId);
+      markSessionUnreachable(info.sessionId, e?.data?.reason === "session_not_found");
       saveTab();
     }
   }
@@ -919,13 +937,15 @@ async function deleteSession(id) {
     if (e?.data?.reason === "turn_in_progress") {
       addMsg("error", "该会话仍在运行，请等待当前回复结束或停止回复后再删除。", sessions.get(id));
     } else {
-      addMsg("error", "删除会话失败：" + formatError(e));
+      addMsg("error", "删除会话失败：" + formatError(e), sessions.get(id));
     }
     return;
   }
   const s = sessions.get(id);
   if (s && s.pane) s.pane.remove();
   sessions.delete(id);
+  failedSessions.delete(id);
+  sessionTitles.delete(id);
   sessionInfos = sessionInfos.filter((info) => info.sessionId !== id);
   if (activeSessionId === id) {
     activeSessionId = sessions.keys().next().value || null;
@@ -942,18 +962,20 @@ async function deleteSession(id) {
  */
 async function switchSession(id) {
   if (!ws || ws.readyState !== 1 || id === activeSessionId) return;
+  const previous = activeSession();
   let s = sessions.get(id);
   if (!s) {
     s = newSessionState(id, []);
     sessions.set(id, s);
     try {
       await request("session/load", { sessionId: id, cwd: "/", mcpServers: [] });
+      failedSessions.delete(id);
       maybeTitleFromHistory(s);
     } catch (e) {
       if (s.pane) s.pane.remove();
       sessions.delete(id);
-      sessionInfos = sessionInfos.filter((item) => item.sessionId !== id);
-      addMsg("error", "切换会话失败：" + formatError(e));
+      markSessionUnreachable(id, e?.data?.reason === "session_not_found");
+      addMsg("error", "切换会话失败：" + formatError(e), previous);
       renderSessionList();
       saveTab();
       return;
@@ -975,7 +997,7 @@ async function createSession() {
   try {
     created = await request("session/new", { cwd: "/", mcpServers: [] });
   } catch (e) {
-    addMsg("error", "新建会话失败：" + formatError(e));
+    addMsg("error", "新建会话失败：" + formatError(e), activeSession());
     return;
   }
   const s = newSessionState(created.sessionId, []);
@@ -1067,6 +1089,7 @@ async function openConnection(reuse) {
             await request("session/load", {
               sessionId: old.id, cwd: "/", mcpServers: [],
             });
+            failedSessions.delete(old.id);
             maybeTitleFromHistory(s);
           } catch (_) {
             failed.push(old.id);
@@ -1076,6 +1099,7 @@ async function openConnection(reuse) {
           const s = sessions.get(id);
           if (s && s.pane) s.pane.remove();
           sessions.delete(id);
+          markSessionUnreachable(id, false);
         }
         if (!sessions.size) {
           await attachToRecentOrCreate();
@@ -1099,7 +1123,7 @@ async function openConnection(reuse) {
       connecting = false;
       fetchSessionInfos().catch(() => {});
     } catch (_) {
-      addMsg("error", "连接失败，稍后自动重试");
+      addMsg("error", "连接失败，稍后自动重试", activeSession());
       connecting = false;
       try { socket.close(); } catch (_) { /* ignore */ }
     }

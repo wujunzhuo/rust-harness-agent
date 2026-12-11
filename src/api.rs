@@ -28,7 +28,7 @@ use serde_json::{Value, json};
 use crate::app::{load_by_api_key, load_by_id};
 use crate::auth::{issue_access_token, verify_access_token};
 use crate::config::ServerLimits;
-use crate::store::Store;
+use crate::store::AppStore;
 
 /// Maximum length of the opaque subject supplied by the tenant server.
 const MAX_SUBJECT_LEN: usize = 256;
@@ -38,7 +38,7 @@ const LLM_DEADLINE: Duration = Duration::from_secs(15);
 
 #[derive(Clone)]
 pub struct ApiState {
-    pub store: Arc<dyn Store>,
+    pub store: Arc<dyn AppStore>,
     pub jwt_secret: String,
     pub jwt_ttl: Duration,
     /// HTTP client used to reach the app's provider.

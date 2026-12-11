@@ -13,7 +13,7 @@
 
 use crate::config::{AppConfig, DEFAULT_SYSTEM_PROMPT, ServerLimits};
 use crate::context::{ContextConfig, DEFAULT_MODEL_WINDOW};
-use crate::store::{AppRow, Store};
+use crate::store::{AppRow, AppStore, SessionPersistence};
 
 /// A validated app, ready to serve.
 #[derive(Debug, Clone)]
@@ -29,6 +29,8 @@ pub struct LoadedApp {
     pub config: AppConfig,
     /// True when `context_model_window` was NULL in the database.
     pub auto_window: bool,
+    /// Whether this app's sessions should outlive the connection.
+    pub session_persistence: SessionPersistence,
 }
 
 /// Read the app presenting `api_key` at `POST /api/access_token`.
@@ -36,7 +38,7 @@ pub struct LoadedApp {
 /// `Ok(None)` means the key is unknown. Only this row is read and validated;
 /// unrelated apps cannot affect the result.
 pub async fn load_by_api_key(
-    store: &dyn Store,
+    store: &dyn AppStore,
     limits: &ServerLimits,
     api_key: &str,
 ) -> Result<Option<LoadedApp>, AppError> {
@@ -54,7 +56,7 @@ pub async fn load_by_api_key(
 ///
 /// `Ok(None)` means the app was removed after the token was issued.
 pub async fn load_by_id(
-    store: &dyn Store,
+    store: &dyn AppStore,
     limits: &ServerLimits,
     id: &str,
 ) -> Result<Option<LoadedApp>, AppError> {
@@ -157,6 +159,7 @@ fn from_row(row: AppRow, limits: &ServerLimits) -> Result<LoadedApp, AppError> {
         api_key: row.api_key,
         config,
         auto_window,
+        session_persistence: row.session_persistence,
     })
 }
 
@@ -176,7 +179,7 @@ mod tests {
     use super::*;
     use crate::context::DEFAULT_MODEL_WINDOW;
     use crate::llm_token::TokenizerKind;
-    use crate::store::{SessionStore, SqliteStore};
+    use crate::store::{AppStore, SqliteStore};
     use std::sync::Arc;
 
     fn app_row(id: &str, api_key: &str) -> AppRow {
@@ -189,6 +192,7 @@ mod tests {
             system_prompt: None,
             context_model_window: Some(DEFAULT_MODEL_WINDOW as i64),
             context_max_output_tokens: crate::context::DEFAULT_MAX_OUTPUT_TOKENS as i64,
+            session_persistence: SessionPersistence::Persistent,
         }
     }
 
@@ -306,6 +310,18 @@ mod tests {
             .unwrap();
         assert!(app.auto_window);
         assert_eq!(app.config.context.model_window, DEFAULT_MODEL_WINDOW);
+    }
+
+    #[tokio::test]
+    async fn session_persistence_is_carried_from_the_app_row() {
+        let mut row = app_row("acme", "secret");
+        row.session_persistence = SessionPersistence::Ephemeral;
+        let store = store_with(vec![row]).await;
+        let app = load_by_id(store.as_ref(), &ServerLimits::default(), "acme")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(app.session_persistence, SessionPersistence::Ephemeral);
     }
 
     #[tokio::test]

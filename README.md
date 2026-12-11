@@ -7,7 +7,7 @@
 - 三层命名空间：`app`（服务端租户）→ `subject`（租户的终端用户，对 Rust 透明的 opaque 身份）→ `session`（会话）
 - app API key 只存在于租户服务端（Python）；浏览器只拿 JWT 连接 ACP
 - 一条 WebSocket 可同时拥有多个 session；同一个 session 仍只允许一条连接占用
-- 会话按创建顺序展示；不实现 TTL、GC 或"最近活动"排序，生命周期交给存储层
+- 会话按创建顺序展示；app 行用 `session_persistence` 表达用户语义（`persistent` / `ephemeral`），平台据此选择存储实现：前者 SQLite、后者内存且随连接断开清理。远程导出/清理由外部任务处理，不在 agent 内实现
 - 工具执行、token 预算、上下文压缩和摘要 checkpoint 都在服务端完成
 
 ## 接口
@@ -39,14 +39,13 @@ Python 服务 `web/serve.py` 对外暴露同源的 `/api/config`（返回 wsUrl�
 
 ```bash
 cp config.example.yaml config.yaml       # 填入 jwtSecret
-cargo run -- create-app                  # 生成 app id 与 API key（可加 --model-window 固定上下文窗口）
 cargo run -- serve
-# 不传 --model-window 时，ACP 连接在 authenticate 阶段从 provider 的
-# /v1/models 读取 max_model_len；失败则回退到内置的 128K。
 python3 web/serve.py --app-key <API key> \
   [--host 127.0.0.1] [--port 8000] \
   [--api-url http://127.0.0.1:8080] [--ws-url ws://127.0.0.1:8080/acp]
 ```
+
+创建 app 使用 `harness-agent create-app`，具体参数见其 `--help`。
 
 ## 测试
 

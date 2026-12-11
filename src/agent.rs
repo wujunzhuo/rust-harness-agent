@@ -48,7 +48,7 @@ use crate::error::AgentError;
 use crate::execution::{ExecutionBackend, SubprocessBackend};
 use crate::llm::LlmClient;
 use crate::session::{SessionError, SessionRegistry};
-use crate::store::{SqliteStore, Store};
+use crate::store::{AppStore, SessionStore, SqliteStore};
 use crate::tool::ToolRegistry;
 use crate::turn;
 
@@ -67,9 +67,9 @@ type AppSemaphoreRegistry = Arc<Mutex<HashMap<String, (usize, Arc<tokio::sync::S
 /// Process-level state shared by every connection's agent component.
 #[derive(Clone)]
 pub struct ServerCtx {
-    /// SQLite store holding apps and sessions. The authenticating app is read
-    /// on every `authenticate`, so edits apply to the next connection.
-    pub store: Arc<dyn Store>,
+    /// Persistent app store. The authenticating app is read on every
+    /// `authenticate`, so edits apply to the next connection.
+    pub store: Arc<dyn AppStore>,
     /// Process-level session registry keyed by `(app, subject, session)`.
     pub sessions: SessionRegistry,
     /// Server-enforced budgets and limits, applied to every app.
@@ -98,16 +98,32 @@ impl ServerCtx {
         Self::with_store(SqliteStore::memory())
     }
 
-    /// Use a shared store backend (tests and direct wiring). Uses the dev
-    /// secret so tests can issue tokens without a config file.
-    pub fn with_store(store: Arc<dyn Store>) -> Self {
+    /// Use one shared backend for apps and sessions (tests / direct wiring).
+    /// Uses the dev secret so tests can issue tokens without a config file.
+    pub fn with_store<T>(store: Arc<T>) -> Self
+    where
+        T: AppStore + SessionStore + 'static,
+    {
         Self::with_store_and_limits(store, ServerLimits::default())
     }
 
-    /// Use explicit server limits (tests and future server-side tiers).
-    pub fn with_store_and_limits(store: Arc<dyn Store>, limits: ServerLimits) -> Self {
+    /// Like [`Self::with_store`], with explicit server limits.
+    pub fn with_store_and_limits<T>(store: Arc<T>, limits: ServerLimits) -> Self
+    where
+        T: AppStore + SessionStore + 'static,
+    {
+        Self::with_stores(store.clone(), store, limits)
+    }
+
+    /// Use separate app and session stores. Apps are always persistent;
+    /// per-app session engines are selected at authentication time.
+    pub fn with_stores(
+        store: Arc<dyn AppStore>,
+        sessions: Arc<dyn SessionStore>,
+        limits: ServerLimits,
+    ) -> Self {
         Self {
-            sessions: SessionRegistry::with_store(store.clone()),
+            sessions: SessionRegistry::with_store(sessions),
             limits,
             store,
             execution: Arc::new(SubprocessBackend),
@@ -118,15 +134,16 @@ impl ServerCtx {
         }
     }
 
-    /// Production wiring: one SQLite file shared by apps and sessions, with a
-    /// persistent JWT secret from the server config.
+    /// Production wiring: one SQLite file for apps and the default session
+    /// engine, plus a shared in-memory store for memory-engine apps.
     pub fn open(
         db_path: &Path,
         jwt_secret: String,
         jwt_ttl: Duration,
     ) -> Result<Self, SessionError> {
-        let sessions = SessionRegistry::open(db_path)?;
-        let mut ctx = Self::with_store(sessions.store());
+        let store =
+            SqliteStore::open(db_path).map_err(|err| SessionError::Storage(err.to_string()))?;
+        let mut ctx = Self::with_store(store);
         ctx.jwt_secret = jwt_secret;
         ctx.jwt_ttl = jwt_ttl;
         Ok(ctx)
@@ -518,6 +535,12 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
                     }
                 };
 
+                // Select this app's session engine before any session method
+                // can run on this connection.
+                auth_server
+                    .sessions
+                    .set_persistence(&loaded.id, loaded.session_persistence);
+
                 // Discovery may await the provider; do it before taking the
                 // binding lock so the guard is never held across an await.
                 let model_window = auth_server.model_window_for(&loaded).await;
@@ -613,7 +636,7 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
                 // next page exists; the ACP cursor is always the last id sent.
                 let limit = LIST_SESSIONS_PAGE_SIZE + 1;
                 let rows = match list_server
-                    .store
+                    .sessions
                     .list_sessions(
                         &bound.app_id,
                         &bound.subject_id,

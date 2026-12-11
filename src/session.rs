@@ -28,7 +28,9 @@ use uuid::Uuid;
 
 use crate::context::{ChatMessage, INTERRUPTED_TURN_NOTICE, Role, SummaryCheckpoint};
 use crate::llm_token::TokenizerKind;
-use crate::store::{SqliteStore, Store, StoredMessage};
+use crate::store::{
+    MemorySessionStore, SessionMeta, SessionPersistence, SessionStore, SqliteStore, StoredMessage,
+};
 
 /// Errors returned by [`SessionRegistry`].
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -82,7 +84,13 @@ type Key = (String, String, String);
 /// Shared session registry. Cheap to clone (an `Arc`).
 #[derive(Clone)]
 pub struct SessionRegistry {
-    store: Arc<dyn Store>,
+    /// Default (persistent) session store.
+    store: Arc<dyn SessionStore>,
+    /// Shared ephemeral store for apps that asked for ephemeral sessions.
+    memory_store: Arc<dyn SessionStore>,
+    /// Persistence semantics chosen per app. The platform maps these to a
+    /// store in `store_for`; separate from `inner` so routing needs no await.
+    persistence: Arc<std::sync::RwLock<HashMap<String, SessionPersistence>>>,
     inner: Arc<Mutex<RegistryInner>>,
 }
 
@@ -104,10 +112,17 @@ impl SessionRegistry {
         Self::with_store(SqliteStore::memory())
     }
 
-    /// Use a specific store backend (used by `ServerCtx::open`).
-    pub fn with_store(store: Arc<dyn Store>) -> Self {
+    /// Use a specific default store backend (used by `ServerCtx::open`).
+    pub fn with_store(store: Arc<dyn SessionStore>) -> Self {
+        Self::with_stores(store, Arc::new(MemorySessionStore::new()))
+    }
+
+    /// Use explicit persistent and ephemeral stores.
+    pub fn with_stores(store: Arc<dyn SessionStore>, memory_store: Arc<dyn SessionStore>) -> Self {
         Self {
             store,
+            memory_store,
+            persistence: Arc::new(std::sync::RwLock::new(HashMap::new())),
             inner: Arc::new(Mutex::new(RegistryInner::default())),
         }
     }
@@ -116,30 +131,73 @@ impl SessionRegistry {
     pub fn open(path: &std::path::Path) -> Result<Self, SessionError> {
         let store =
             SqliteStore::open(path).map_err(|err| SessionError::Storage(err.to_string()))?;
-        Ok(Self {
-            store,
-            inner: Arc::new(Mutex::new(RegistryInner::default())),
-        })
+        Ok(Self::with_store(store))
     }
 
-    /// Handle to the shared store (also used for the apps table).
-    pub fn store(&self) -> Arc<dyn Store> {
-        self.store.clone()
+    /// Route an app's persistence semantics to a concrete store. This is the
+    /// platform's choice; tenants only say whether sessions should persist.
+    fn store_for(&self, app: &str) -> Arc<dyn SessionStore> {
+        match self.persistence_for(app) {
+            SessionPersistence::Ephemeral => self.memory_store.clone(),
+            SessionPersistence::Persistent => self.store.clone(),
+        }
     }
 
-    /// Drain queued writes and stop the storage thread.
+    fn persistence_for(&self, app: &str) -> SessionPersistence {
+        self.persistence
+            .read()
+            .unwrap()
+            .get(app)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// Record the semantics an app selected when it authenticated.
+    pub fn set_persistence(&self, app: &str, persistence: SessionPersistence) {
+        self.persistence
+            .write()
+            .unwrap()
+            .insert(app.to_string(), persistence);
+    }
+
+    fn is_ephemeral(&self, app: &str) -> bool {
+        self.persistence_for(app) == SessionPersistence::Ephemeral
+    }
+
+    /// List sessions through this app's configured store.
+    pub async fn list_sessions(
+        &self,
+        app_id: &str,
+        subject_id: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<SessionMeta>, SessionError> {
+        self.store_for(app_id)
+            .list_sessions(app_id, subject_id, after, limit)
+            .await
+            .map_err(|err| SessionError::Storage(err.to_string()))
+    }
+
+    /// Drain queued writes and stop both stores.
     pub async fn close(&self) -> Result<(), SessionError> {
         self.store
             .close()
             .await
-            .map_err(|err| SessionError::Storage(err.to_string()))
+            .map_err(|err| SessionError::Storage(err.to_string()))?;
+        if !Arc::ptr_eq(&self.store, &self.memory_store) {
+            self.memory_store
+                .close()
+                .await
+                .map_err(|err| SessionError::Storage(err.to_string()))?;
+        }
+        Ok(())
     }
 
     /// Create a session under `(app_id, subject_id)` and return its id.
     pub async fn create(&self, app_id: &str, subject_id: &str) -> Result<String, SessionError> {
         // UUID v7 is time-ordered and `.simple()` omits the hyphens.
         let id = Uuid::now_v7().simple().to_string();
-        self.store
+        self.store_for(app_id)
             .create(app_id, subject_id, &id)
             .await
             .map_err(|err| SessionError::Storage(err.to_string()))?;
@@ -177,7 +235,7 @@ impl SessionRegistry {
         model: Option<String>,
     ) -> Result<(), SessionError> {
         let exists = self
-            .store
+            .store_for(app_id)
             .exists(app_id, subject_id, session_id)
             .await
             .map_err(|err| SessionError::Storage(err.to_string()))?;
@@ -187,13 +245,13 @@ impl SessionRegistry {
         // Allocate the sequence number from the session row before recording
         // the message; the message store never runs aggregate queries.
         let seq = self
-            .store
+            .store_for(app_id)
             .allocate_seq(app_id, subject_id, session_id)
             .await
             .map_err(|err| SessionError::Storage(err.to_string()))?;
         let mut stored = stored_message(turn_id, msg, model);
         stored.seq = seq as i64;
-        self.store
+        self.store_for(app_id)
             .append(app_id, subject_id, session_id, &stored)
             .await
             .map_err(|err| SessionError::Storage(err.to_string()))
@@ -213,7 +271,7 @@ impl SessionRegistry {
             .map(|(msg, model)| stored_message(turn_id, msg, model))
             .collect();
         let committed = self
-            .store
+            .store_for(app_id)
             .append_batch(app_id, subject_id, session_id, stored)
             .await
             .map_err(|err| SessionError::Storage(err.to_string()))?;
@@ -231,7 +289,7 @@ impl SessionRegistry {
         session_id: &str,
     ) -> Option<Vec<ChatMessage>> {
         let snapshot = self
-            .store
+            .store_for(app_id)
             .snapshot(app_id, subject_id, session_id)
             .await
             .ok()??;
@@ -260,7 +318,7 @@ impl SessionRegistry {
         session_id: &str,
     ) -> Option<(Vec<ChatMessage>, Option<SummaryCheckpoint>)> {
         let snapshot = self
-            .store
+            .store_for(app_id)
             .snapshot(app_id, subject_id, session_id)
             .await
             .ok()??;
@@ -273,7 +331,9 @@ impl SessionRegistry {
         let mut inner = self.inner.lock().await;
         // A live turn means this is a healthy in-progress turn, not a crash.
         let live = inner.turns.contains_key(&key);
-        if !inner.created.contains(&key)
+        // An ephemeral store is not restarted history: no crash repair needed.
+        if !self.is_ephemeral(app_id)
+            && !inner.created.contains(&key)
             && inner.repair_checked.insert(key)
             && !live
             && interrupted_turn(&messages)
@@ -294,7 +354,7 @@ impl SessionRegistry {
     ) -> Result<(), SessionError> {
         let value = serde_json::to_string(&checkpoint)
             .map_err(|err| SessionError::Storage(err.to_string()))?;
-        self.store
+        self.store_for(app_id)
             .set_checkpoint(app_id, subject_id, session_id, &value)
             .await
             .map_err(|err| SessionError::Storage(err.to_string()))
@@ -309,7 +369,7 @@ impl SessionRegistry {
         session_id: &str,
         entries: Vec<(i64, u64, u8)>,
     ) -> Result<(), SessionError> {
-        self.store
+        self.store_for(app_id)
             .update_token_counts(app_id, subject_id, session_id, entries)
             .await
             .map_err(|err| SessionError::Storage(err.to_string()))
@@ -331,7 +391,7 @@ impl SessionRegistry {
             return Err(SessionError::TurnInProgress);
         }
         let deleted = self
-            .store
+            .store_for(app_id)
             .soft_delete_session(app_id, subject_id, session_id, now_millis())
             .await
             .map_err(|err| SessionError::Storage(err.to_string()))?;
@@ -355,7 +415,7 @@ impl SessionRegistry {
     ) -> Result<(), SessionError> {
         let mut inner = self.inner.lock().await;
         let exists = self
-            .store
+            .store_for(app_id)
             .exists(app_id, subject_id, session_id)
             .await
             .map_err(|err| SessionError::Storage(err.to_string()))?;
@@ -389,10 +449,33 @@ impl SessionRegistry {
             .is_none_or(|owner| owner == owner_id)
     }
 
-    /// Release all sessions held by a terminated connection.
+    /// Release all sessions held by a terminated connection. For apps using
+    /// the memory engine, the session and its messages are dropped as well.
     pub async fn release_owner(&self, owner_id: &str) {
-        let mut inner = self.inner.lock().await;
-        inner.owners.retain(|_, owner| owner != owner_id);
+        let owned: Vec<Key> = {
+            let mut inner = self.inner.lock().await;
+            let keys: Vec<Key> = inner
+                .owners
+                .iter()
+                .filter(|(_, owner)| *owner == owner_id)
+                .map(|(key, _)| key.clone())
+                .collect();
+            inner.owners.retain(|_, owner| owner != owner_id);
+            keys
+        };
+        for (app_id, subject_id, session_id) in owned {
+            if !self.is_ephemeral(&app_id) {
+                continue;
+            }
+            let _ = self
+                .store_for(&app_id)
+                .remove_session(&app_id, &subject_id, &session_id)
+                .await;
+            let mut inner = self.inner.lock().await;
+            let key = key(&app_id, &subject_id, &session_id);
+            inner.created.remove(&key);
+            inner.repair_checked.remove(&key);
+        }
     }
 
     /// Begin a prompt turn. Rejects concurrent prompts for the same session.
@@ -404,7 +487,7 @@ impl SessionRegistry {
     ) -> Result<TurnHandle, SessionError> {
         let mut inner = self.inner.lock().await;
         let exists = self
-            .store
+            .store_for(app_id)
             .exists(app_id, subject_id, session_id)
             .await
             .map_err(|err| SessionError::Storage(err.to_string()))?;
@@ -418,7 +501,7 @@ impl SessionRegistry {
         // Turn numbers are allocated atomically in the session row, not derived
         // from the message log; no FIFO ordering assumption is needed.
         let turn_id = self
-            .store
+            .store_for(app_id)
             .allocate_turn(app_id, subject_id, session_id)
             .await
             .map_err(|err| SessionError::Storage(err.to_string()))?;
@@ -756,6 +839,30 @@ mod tests {
                 .turn_id()
                 > second.turn_id()
         );
+    }
+
+    #[tokio::test]
+    async fn releasing_an_owner_drops_only_ephemeral_sessions() {
+        let ephemeral = SessionRegistry::new();
+        ephemeral.set_persistence(APP, SessionPersistence::Ephemeral);
+        let id = ephemeral.create(APP, SUBJECT).await.unwrap();
+        ephemeral
+            .claim_session(APP, SUBJECT, &id, "owner-1")
+            .await
+            .unwrap();
+        assert!(ephemeral.history(APP, SUBJECT, &id).await.is_some());
+        ephemeral.release_owner("owner-1").await;
+        assert!(ephemeral.history(APP, SUBJECT, &id).await.is_none());
+
+        let persistent = SessionRegistry::new();
+        persistent.set_persistence(APP, SessionPersistence::Persistent);
+        let id = persistent.create(APP, SUBJECT).await.unwrap();
+        persistent
+            .claim_session(APP, SUBJECT, &id, "owner-2")
+            .await
+            .unwrap();
+        persistent.release_owner("owner-2").await;
+        assert!(persistent.history(APP, SUBJECT, &id).await.is_some());
     }
 
     #[tokio::test]

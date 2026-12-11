@@ -39,7 +39,7 @@ use harness_agent::agent::{ServerCtx, build_agent};
 use harness_agent::api;
 use harness_agent::auth::{DEV_JWT_SECRET, issue_access_token, verify_access_token};
 use harness_agent::config::ServerLimits;
-use harness_agent::store::{AppRow, MessageStore, SessionStore, SqliteStore, Store};
+use harness_agent::store::{AppRow, AppStore, SessionPersistence, SessionStore, SqliteStore};
 
 // ---------------------------------------------------------------------------
 // Mock OpenAI-compatible LLM server
@@ -375,11 +375,12 @@ fn app_spec(id: &str, api_key: &str, base_url: &str) -> AppRow {
         system_prompt: None,
         context_model_window: Some(32_768),
         context_max_output_tokens: 4_096,
+        session_persistence: SessionPersistence::Persistent,
     }
 }
 
 /// Insert app rows into a store.
-async fn seed_apps(store: &dyn Store, apps: Vec<AppRow>) {
+async fn seed_apps(store: &dyn AppStore, apps: Vec<AppRow>) {
     for app in apps {
         store.insert_app(app).await.expect("seed app");
     }
@@ -457,12 +458,12 @@ async fn start_acp_server_with_db(db_path: PathBuf, apps: Vec<AppRow>) -> String
 }
 
 /// Start the ACP server with an in-memory store (like main.rs, minus the file).
-async fn start_acp_server(store: Arc<dyn Store>) -> String {
+async fn start_acp_server(store: Arc<SqliteStore>) -> String {
     spawn_acp_server(ServerCtx::with_store(store)).await
 }
 
 /// Start with explicit server limits (deadline/policy tests).
-async fn start_acp_server_with_limits(store: Arc<dyn Store>, limits: ServerLimits) -> String {
+async fn start_acp_server_with_limits(store: Arc<SqliteStore>, limits: ServerLimits) -> String {
     spawn_acp_server(ServerCtx::with_store_and_limits(store, limits)).await
 }
 
@@ -2781,6 +2782,64 @@ async fn app_info_reports_an_auto_window_as_null() {
     let body: Value = response.json().await.unwrap();
     assert_eq!(body["model"], json!("mock-model"));
     assert!(body["context_model_window"].is_null());
+}
+
+#[serial]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ephemeral_sessions_are_dropped_when_the_owner_disconnects() {
+    let (llm_base_url, _mock) = start_mock_llm(vec![Scripted::Text {
+        chunks: vec!["ok".into()],
+        chunk_delay_ms: 0,
+    }])
+    .await;
+    let store = SqliteStore::memory();
+    let mut app = app_spec("test", TEST_API_KEY, &llm_base_url);
+    app.session_persistence = SessionPersistence::Ephemeral;
+    seed_apps(store.as_ref(), vec![app]).await;
+    let ws_url = start_acp_server(store).await;
+    let saved: Arc<Mutex<Option<SessionId>>> = Arc::new(Mutex::new(None));
+
+    connect_collecting(&ws_url, |cx, _updates| {
+        let saved = saved.clone();
+        Box::pin(async move {
+            initialize_and_authenticate(&cx, TEST_API_KEY).await;
+            let session = cx
+                .send_request(NewSessionRequest::new(std::env::temp_dir()))
+                .block_task()
+                .await
+                .unwrap()
+                .session_id;
+            *saved.lock().unwrap() = Some(session.clone());
+            cx.send_request(PromptRequest::new(session, vec![text_block("hi")]))
+                .block_task()
+                .await
+                .unwrap();
+            Ok(())
+        })
+    })
+    .await;
+
+    let dropped = saved.lock().unwrap().clone().unwrap();
+    connect_collecting(&ws_url, |cx, _updates| {
+        let dropped = dropped.clone();
+        Box::pin(async move {
+            initialize_and_authenticate(&cx, TEST_API_KEY).await;
+            // The watcher releases the owner asynchronously; retry briefly.
+            for _ in 0..20 {
+                let infos = cx
+                    .send_request(ListSessionsRequest::new())
+                    .block_task()
+                    .await
+                    .unwrap();
+                if infos.sessions.iter().all(|info| info.session_id != dropped) {
+                    return Ok(());
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            panic!("ephemeral session survived its owner's disconnect");
+        })
+    })
+    .await;
 }
 
 #[serial]

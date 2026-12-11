@@ -18,7 +18,7 @@
 - `POST /api/v1/chat/completions`：OpenAI 兼容的无状态补全，Bearer JWT，不写库
 
 Python 服务 `web/serve.py` 对外暴露同源的 `/api/config`（返回 wsUrl）、
-`/api/access_token` 与 `/api/v1/chat/completions`；后两者转发到 Rust，浏览器不需要任何凭证。
+`/api/access_token` 与 `/api/v1/chat/completions`；后两者转发到 agent API 服务，浏览器不需要任何凭证。
 
 ## 功能
 

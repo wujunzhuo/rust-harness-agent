@@ -12,11 +12,11 @@ The app's API key is a tenant secret: it is supplied to THIS PROCESS only
 (--app-key) and is never sent to the browser. The browser calls
 GET /api/access_token on this server; this server exchanges the app key plus the
 browser's opaque ``subject`` (a persistent cookie) for a JWT by calling the
-Rust service's POST /api/access_token, then returns only that JWT to the page.
+the API's POST /api/access_token, then returns only that JWT to the page.
 
 The page also calls POST /api/v1/chat/completions here (OpenAI-compatible). This
 server attaches the cached access token as an Authorization header and forwards
-the body to the Rust service, so the browser needs no credentials or CORS.
+the body to the upstream API, so the browser needs no credentials or CORS.
 """
 
 import argparse
@@ -66,7 +66,7 @@ def subject_from_cookie(handler):
 
 
 def fetch_access_token(subject):
-    """Exchange the tenant app key + subject for a JWT from the Rust service."""
+    """Exchange the tenant app key + subject for a JWT from the API."""
     now = time.time()
     with _token_lock:
         cached = _token_cache.get(subject)
@@ -90,7 +90,7 @@ def fetch_access_token(subject):
             reason = "upstream_error"
         raise TokenError(502, reason) from exc
     except (urllib.error.URLError, TimeoutError, ValueError) as exc:
-        raise TokenError(502, "rust_service_unavailable") from exc
+        raise TokenError(502, "api_unavailable") from exc
     if not token.get("accessToken") or not isinstance(token.get("expiresAt"), (int, float)):
         raise TokenError(502, "invalid_upstream_response")
 
@@ -99,8 +99,8 @@ def fetch_access_token(subject):
     return token
 
 
-def call_rust_chat_completion(payload, access_token):
-    """Forward an OpenAI-style completion to Rust with the cached token."""
+def call_chat_completion(payload, access_token):
+    """Forward an OpenAI-style completion to the API with the cached token."""
     body = json.dumps(payload).encode("utf-8")
     request = urllib.request.Request(
         f"{api_url}/api/v1/chat/completions",
@@ -122,7 +122,7 @@ def call_rust_chat_completion(payload, access_token):
         # Preserve upstream 4xx so the browser sees a real OpenAI-style error.
         raise TokenError(exc.code, reason) from exc
     except (urllib.error.URLError, TimeoutError, ValueError) as exc:
-        raise TokenError(502, "rust_service_unavailable") from exc
+        raise TokenError(502, "api_unavailable") from exc
     if not isinstance(data, dict) or not isinstance(data.get("choices"), list):
         raise TokenError(502, "invalid_upstream_response")
     return data
@@ -187,7 +187,7 @@ class DemoHandler(SimpleHTTPRequestHandler):
                 return
             subject = subject_from_cookie(self)
             token = fetch_access_token(subject)
-            result = call_rust_chat_completion(payload, token["accessToken"])
+            result = call_chat_completion(payload, token["accessToken"])
         except TokenError as exc:
             self._json(exc.status, {"error": exc.reason})
             return

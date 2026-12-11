@@ -240,7 +240,7 @@ impl Drop for TurnGuard {
     }
 }
 
-/// Cancels the detached turn when the owning connection task goes away.
+/// Cancels the detached turn if its reply task is dropped before completion.
 struct CancelOnDrop {
     token: CancellationToken,
     active: bool,
@@ -780,14 +780,28 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
                     let _ = outcome_tx.send(outcome);
                 });
 
-                // This connection-scoped waiter can be aborted on disconnect.
-                // Its guard cancels the detached turn but never frees its slot.
+                // The HTTP transport can drop the ACP driver before it marks
+                // the connection as closing. Keep the responder outside the
+                // driver's task queue so that teardown cannot drop it unanswered.
                 let mut cancel_guard = CancelOnDrop {
                     token,
                     active: true,
                 };
-                let _ = cx.spawn(async move {
-                    let outcome = match outcome_rx.await {
+                tokio::spawn(async move {
+                    let outcome = tokio::select! {
+                        biased;
+                        _ = cx.terminated() => {
+                            // The turn worker retains the slot until cleanup.
+                            cancel_guard.token.cancel();
+                            cancel_guard.disarm();
+                            let _ = responder.respond(PromptResponse::new(
+                                turn::TurnOutcome::Cancelled.to_stop_reason(),
+                            ));
+                            return;
+                        }
+                        outcome = outcome_rx => outcome,
+                    };
+                    let outcome = match outcome {
                         Ok(outcome) => outcome,
                         Err(_) => Err(AgentError::Internal(
                             "turn task terminated unexpectedly".into(),
@@ -821,7 +835,6 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
                     if let Err(err) = result {
                         tracing::warn!(err = ?err, "failed to answer session/prompt");
                     }
-                    Ok(())
                 });
                 Ok(())
             },

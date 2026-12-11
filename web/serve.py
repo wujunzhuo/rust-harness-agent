@@ -5,6 +5,9 @@ broker, and a /health endpoint.
 Usage:
     python3 web/serve.py --app-key KEY [port]
 
+The ACP WebSocket URL is given to the page by GET /api/config, so the browser
+never needs an address field.
+
 The app's API key is a tenant secret: it is supplied to THIS PROCESS only
 (--app-key or APP_API_KEY) and is never sent to the browser. The browser calls
 GET /api/access_token on this server; this server exchanges the app key plus the
@@ -37,6 +40,7 @@ REFRESH_MARGIN_SECS = 60
 
 app_key = ""
 rust_base_url = ""
+ws_url = ""
 _token_cache = {}
 _token_lock = threading.Lock()
 
@@ -157,6 +161,9 @@ class DemoHandler(SimpleHTTPRequestHandler):
         if path == "/health":
             self._json(200, {"status": "ok"})
             return
+        if path == "/api/config":
+            self._json(200, {"wsUrl": ws_url})
+            return
         if path == "/api/access_token":
             try:
                 subject = subject_from_cookie(self)
@@ -205,17 +212,23 @@ def main():
         default=os.environ.get("RUST_BASE_URL", "http://127.0.0.1:8080"),
         help="base URL of the Rust agent service",
     )
+    parser.add_argument(
+        "--ws-url",
+        default=os.environ.get("WS_URL", "ws://127.0.0.1:8080/acp"),
+        help="ACP WebSocket URL handed to the browser (or WS_URL env var)",
+    )
     args = parser.parse_args()
-    global app_key, rust_base_url
+    global app_key, rust_base_url, ws_url
     app_key = args.app_key
     rust_base_url = args.rust_url.rstrip("/")
+    ws_url = args.ws_url
     if not app_key:
         parser.error("an app API key is required: pass --app-key or set APP_API_KEY")
 
     server = ThreadingHTTPServer(("", args.port), DemoHandler)
     print(
         f"serving {ROOT} on http://localhost:{args.port} "
-        f"(GET /health, GET /api/access_token, POST /api/v1/chat/completions)"
+        f"(ws {ws_url}; /api/config, /api/access_token, /api/v1/chat/completions)"
     )
     try:
         server.serve_forever()

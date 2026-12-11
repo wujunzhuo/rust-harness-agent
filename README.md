@@ -17,8 +17,8 @@
 - `POST /api/access_token`：租户服务端用 app API key + subject 换 JWT
 - `POST /api/v1/chat/completions`：OpenAI 兼容的无状态补全，Bearer JWT，不写库
 
-Python 服务 `web/serve.py` 对外暴露同源的 `/api/access_token` 与
-`/api/v1/chat/completions`，由它转发到 Rust，浏览器不需要任何凭证。
+Python 服务 `web/serve.py` 对外暴露同源的 `/api/config`（返回 wsUrl）、
+`/api/access_token` 与 `/api/v1/chat/completions`；后两者转发到 Rust，浏览器不需要任何凭证。
 
 ## 功能
 
@@ -28,6 +28,7 @@ Python 服务 `web/serve.py` 对外暴露同源的 `/api/access_token` 与
 - 上下文：精确 token 计数，超预算时依次省略旧工具结果、摘要压缩、硬裁剪
 - 内置 `bash` 工具，同一消息里的多个工具调用并行执行
 - 前端多会话分 pane 渲染；会话标题由一次补全生成并只存本地，空会话显示「新会话」
+- 页面自动使用 Python 返回的 wsUrl 连接，失败每 5 秒重连
 
 ## 配置与运行
 
@@ -38,7 +39,7 @@ Python 服务 `web/serve.py` 对外暴露同源的 `/api/access_token` 与
 cp config.example.yaml config.yaml       # 填入 jwtSecret
 cargo run -- create-app                  # 生成 app id 与 API key
 cargo run -- serve
-python3 web/serve.py --app-key <API key>  # http://localhost:8000
+python3 web/serve.py --app-key <API key> [--ws-url ws://127.0.0.1:8080/acp]
 ```
 
 ## 测试

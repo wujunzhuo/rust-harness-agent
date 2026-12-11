@@ -36,8 +36,7 @@
     outline: 2px solid rgba(37, 99, 235, .25); outline-offset: 0;
     border-color: var(--accent);
   }
-  #wsUrl { flex: 1 1 240px; min-width: 200px; }
-  button {
+    button {
     background: var(--accent); color: #fff; border: 0; border-radius: 6px;
     padding: 7px 14px; font-size: 13px; cursor: pointer;
   }
@@ -255,8 +254,6 @@
 <body>
 <header>
   <h1>harness-agent</h1>
-  <input id="wsUrl" spellcheck="false" placeholder="ws://127.0.0.1:8080/acp">
-  <button id="connectBtn">连接</button>
   <span id="status" class="status" title="WebSocket 连接状态"></span>
 </header>
 <div id="workspace">
@@ -301,8 +298,7 @@ const pending = new Map();         // request id -> {resolve, reject}
 const TAB_KEY = "harnessAgent.tab";
 let restoring = false;
 let reconnectTimer = null;
-let reconnectAttempt = 0;
-let intentionalClose = false;
+let wsUrl = null;
 let connecting = false;
 
 function newSessionState(id, transcript) {
@@ -331,12 +327,10 @@ function saveTab() {
       sessions: [...sessions.values()].map((s) => ({ id: s.id, transcript: s.transcript })),
       titles: Object.fromEntries(sessionTitles),
       activeSessionId,
-      wsUrl: $("wsUrl").value,
     }));
   } catch (_) { /* storage disabled or full: the demo still works */ }
 }
 const saved = loadTab();
-$("wsUrl").value = saved.wsUrl || "ws://127.0.0.1:8080/acp";
 for (const item of (Array.isArray(saved.sessions) ? saved.sessions : [])) {
   if (item && typeof item.id === "string") {
     sessions.set(item.id, newSessionState(item.id, item.transcript));
@@ -968,51 +962,57 @@ async function createSession() {
 }
 
 // ---- connection lifecycle ------------------------------------------------
-function cancelReconnect() {
-  if (reconnectTimer != null) { clearTimeout(reconnectTimer); reconnectTimer = null; }
-  reconnectAttempt = 0;
-}
 function scheduleReconnect() {
-  if (reconnectTimer != null || intentionalClose) return;
-  reconnectAttempt += 1;
-  const wait = Math.min(500 * 2 ** Math.min(reconnectAttempt - 1, 4), 8000);
+  if (reconnectTimer != null) return;
   reconnectTimer = setTimeout(() => {
     reconnectTimer = null;
-    openConnection(true);
-  }, wait);
+    openConnection(true).catch(() => {});
+  }, 5000);
+}
+
+async function fetchWsUrl() {
+  const res = await fetch("/api/config", { credentials: "same-origin", cache: "no-store" });
+  if (!res.ok) throw new Error("config");
+  const data = await res.json();
+  if (!data.wsUrl) throw new Error("missing wsUrl");
+  wsUrl = data.wsUrl;
+  return wsUrl;
 }
 
 /** Open a socket. `reuse` re-claims every session saved in this tab. */
 async function openConnection(reuse) {
-  if (connecting) return;
-  const url = $("wsUrl").value.trim();
-  if (!url) return;
-
+  if (connecting || ws) return;
   connecting = true;
-  intentionalClose = false;
   setConnected(false);
-  $("connectBtn").disabled = true;
+
+  if (!wsUrl) {
+    try {
+      await fetchWsUrl();
+    } catch (_) {
+      connecting = false;
+      scheduleReconnect();
+      return;
+    }
+  }
 
   // Fresh exchange on every connection: the token may have expired or the
   // tenant may have rotated its subject cookie.
   let token;
   try {
     token = await fetchAccessToken(true);
-  } catch (e) {
+  } catch (_) {
     connecting = false;
-    intentionalClose = true;
-    $("connectBtn").disabled = false;
+    scheduleReconnect();
     return;
   }
 
   let socket;
   try {
-    socket = new WebSocket(url);
+    socket = new WebSocket(wsUrl);
     ws = socket;
-  } catch (e) {
+  } catch (_) {
     connecting = false;
-    intentionalClose = true;
-    $("connectBtn").disabled = false;
+    scheduleReconnect();
     return;
   }
 
@@ -1063,18 +1063,13 @@ async function openConnection(reuse) {
         }
       }
       saveTab();
-      reconnectAttempt = 0;
       setConnected(true);
       $("sendBtn").disabled = promptRunning;
-      $("connectBtn").disabled = false;
       connecting = false;
       fetchSessionInfos().catch(() => {});
-    } catch (e) {
-      // Auth/init failures are not transient: stop retrying.
-      intentionalClose = true;
-      addMsg("error", "连接失败，请检查服务后重试");
+    } catch (_) {
+      addMsg("error", "连接失败，稍后自动重试");
       connecting = false;
-      $("connectBtn").disabled = false;
       try { socket.close(); } catch (_) { /* ignore */ }
     }
   };
@@ -1104,29 +1099,12 @@ async function openConnection(reuse) {
     setConnected(false);
     $("sendBtn").disabled = true;
     $("cancelBtn").disabled = true;
-    $("connectBtn").disabled = false;
     // Fail any in-flight requests so the UI doesn't hang.
     for (const { reject } of pending.values()) reject({ code: 0, message: "连接已关闭" });
     pending.clear();
     scheduleReconnect();
   };
   socket.onerror = () => { /* onclose follows; status set there */ };
-}
-
-async function connect() {
-  cancelReconnect();
-  intentionalClose = true;
-  if (ws) { try { ws.close(); } catch (_) {} ws = null; }
-  for (const s of sessions.values()) {
-    if (s.pane) s.pane.remove();
-  }
-  sessions.clear();
-  activeSessionId = null;
-  promptRunning = false;
-  runningSessionId = null;
-  $("chat").innerHTML = "";
-  saveTab();
-  await openConnection(false);
 }
 
 // ---- sending turns -------------------------------------------------------
@@ -1226,7 +1204,6 @@ function cancel() {
 }
 
 // ---- wiring --------------------------------------------------------------
-$("connectBtn").addEventListener("click", () => connect().catch(() => {}));
 $("sendBtn").addEventListener("click", () => send().catch(() => {}));
 $("cancelBtn").addEventListener("click", cancel);
 $("newSession").addEventListener("click", () => createSession().catch(() => {}));
@@ -1240,8 +1217,8 @@ input.addEventListener("keydown", (e) => {
   if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send().catch(() => {}); }
 });
 
-// Re-attach on reload with every session saved in this tab.
-if (sessions.size) openConnection(true);
+// Connect on load. Any failure retries every 5 seconds.
+openConnection(true).catch(() => {});
 </script>
 </body>
 </html>

@@ -11,10 +11,9 @@ GET /api/access_token on this server; this server exchanges the app key plus the
 browser's opaque ``subject`` (a persistent cookie) for a JWT by calling the
 Rust service's POST /api/access_token, then returns only that JWT to the page.
 
-The page also calls POST /api/llm here for plain LLM completions (the demo uses
-one to pick a local session title). This server attaches the cached access token
-as an Authorization header and forwards to the Rust service, so the browser
-never talks to Rust directly and no CORS preflight is involved.
+The page also calls POST /api/v1/chat/completion here (OpenAI-compatible). This
+server attaches the cached access token as an Authorization header and forwards
+the body to the Rust service, so the browser needs no credentials or CORS.
 """
 
 import argparse
@@ -98,11 +97,11 @@ def fetch_access_token(subject):
     return token
 
 
-def call_rust_llm(prompt, access_token):
-    """Forward a plain completion to Rust with the cached bearer token."""
-    body = json.dumps({"prompt": prompt}).encode("utf-8")
+def call_rust_chat_completion(payload, access_token):
+    """Forward an OpenAI-style completion to Rust with the cached token."""
+    body = json.dumps(payload).encode("utf-8")
     request = urllib.request.Request(
-        f"{rust_base_url}/api/llm",
+        f"{rust_base_url}/api/v1/chat/completion",
         data=body,
         headers={
             "Content-Type": "application/json",
@@ -118,12 +117,13 @@ def call_rust_llm(prompt, access_token):
             reason = json.loads(exc.read().decode("utf-8")).get("error", "upstream_error")
         except Exception:
             reason = "upstream_error"
-        raise TokenError(502, reason) from exc
+        # Preserve upstream 4xx so the browser sees a real OpenAI-style error.
+        raise TokenError(exc.code, reason) from exc
     except (urllib.error.URLError, TimeoutError, ValueError) as exc:
         raise TokenError(502, "rust_service_unavailable") from exc
-    if not isinstance(data.get("text"), str):
+    if not isinstance(data, dict) or not isinstance(data.get("choices"), list):
         raise TokenError(502, "invalid_upstream_response")
-    return data["text"]
+    return data
 
 
 class DemoHandler(SimpleHTTPRequestHandler):
@@ -171,26 +171,25 @@ class DemoHandler(SimpleHTTPRequestHandler):
 
     def do_POST(self):
         path = self.path.split("?", 1)[0].rstrip("/") or "/"
-        if path != "/api/llm":
+        if path not in ("/api/v1/chat/completion", "/api/v1/chat/completions"):
             self.send_error(404)
             return
         try:
             length = int(self.headers.get("Content-Length", "0"))
-            body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
-            prompt = body.get("prompt", "")
-            if not isinstance(prompt, str) or not prompt.strip():
+            payload = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+            if not isinstance(payload, dict) or not isinstance(payload.get("messages"), list):
                 self._json(400, {"error": "invalid_request"})
                 return
             subject = subject_from_cookie(self)
             token = fetch_access_token(subject)
-            text = call_rust_llm(prompt, token["accessToken"])
+            result = call_rust_chat_completion(payload, token["accessToken"])
         except TokenError as exc:
             self._json(exc.status, {"error": exc.reason})
             return
         except (ValueError, UnicodeDecodeError, KeyError):
             self._json(400, {"error": "invalid_request"})
             return
-        self._json(200, {"text": text})
+        self._json(200, result)
 
 
 def main():
@@ -216,7 +215,7 @@ def main():
     server = ThreadingHTTPServer(("", args.port), DemoHandler)
     print(
         f"serving {ROOT} on http://localhost:{args.port} "
-        f"(GET /health -> ok, GET /api/access_token -> JWT, POST /api/llm -> completion)"
+        f"(GET /health, GET /api/access_token, POST /api/v1/chat/completion)"
     )
     try:
         server.serve_forever()

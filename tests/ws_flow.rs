@@ -2234,14 +2234,14 @@ async fn access_token_endpoint_exchanges_the_app_key_for_a_jwt() {
 
 #[serial]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn llm_endpoint_is_a_plain_authenticated_completion() {
+async fn chat_completion_endpoint_is_openai_compatible() {
     let env = start_test_env(vec![Scripted::Text {
         chunks: vec!["Hello".into()],
         chunk_delay_ms: 0,
     }])
     .await;
     let http_base = env.ws_url.replacen("ws://", "http://", 1);
-    let url = format!("{http_base}/api/llm");
+    let url = format!("{http_base}/api/v1/chat/completion");
     let client = reqwest::Client::new();
 
     let response = client
@@ -2250,18 +2250,38 @@ async fn llm_endpoint_is_a_plain_authenticated_completion() {
             "Authorization",
             format!("Bearer {}", access_token_for(TEST_API_KEY)),
         )
-        .json(&json!({ "prompt": "say hello" }))
+        .json(&json!({
+            "model": "any-model",
+            "messages": [{ "role": "user", "content": "say hello" }],
+            "max_tokens": 32,
+        }))
         .send()
         .await
         .unwrap();
     assert_eq!(response.status(), reqwest::StatusCode::OK);
     let body: Value = response.json().await.unwrap();
-    assert_eq!(body["text"], json!("Hello"));
-    assert!(body.get("sessionId").is_none());
+    assert_eq!(body["object"], json!("chat.completion"));
+    assert_eq!(body["choices"][0]["message"]["role"], json!("assistant"));
+    assert_eq!(body["choices"][0]["message"]["content"], json!("Hello"));
+    assert_eq!(body["choices"][0]["finish_reason"], json!("stop"));
+    assert!(body["usage"]["total_tokens"].as_u64().unwrap() > 0);
+
+    // The standard plural alias works too.
+    let plural = client
+        .post(format!("{http_base}/api/v1/chat/completions"))
+        .header(
+            "Authorization",
+            format!("Bearer {}", access_token_for(TEST_API_KEY)),
+        )
+        .json(&json!({ "messages": [{ "role": "user", "content": "hi" }] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(plural.status(), reqwest::StatusCode::OK);
 
     let missing = client
         .post(&url)
-        .json(&json!({ "prompt": "say hello" }))
+        .json(&json!({ "messages": [{ "role": "user", "content": "hi" }] }))
         .send()
         .await
         .unwrap();

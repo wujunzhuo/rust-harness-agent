@@ -6,10 +6,9 @@
 //! exchanges it for a signed JWT access token and returns only that token to
 //! the frontend.
 //!
-//! `POST /api/llm` is a plain, authenticated LLM completion. It knows nothing
-//! about what the caller does with the reply (the demo uses it to pick a
-//! session title locally), writes nothing to the store, and reuses the app's
-//! provider configuration selected by the access token.
+//! `POST /api/v1/chat/completion` is an OpenAI-compatible, stateless chat
+//! completion. The tenant server forwards it from the browser so no CORS or
+//! credentials reach the page; the app's provider is selected by the token.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -22,12 +21,14 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use uuid::Uuid;
 
 use crate::app::AppRegistry;
 use crate::auth::{issue_access_token, verify_access_token};
 use crate::config::ServerLimits;
-use crate::context::ChatMessage;
+use crate::context::{ChatMessage, Role};
 use crate::llm::LlmClient;
+use crate::llm_token::LlmTokenCounter;
 use crate::store::Store;
 
 /// Maximum length of the opaque subject supplied by the tenant server.
@@ -48,7 +49,8 @@ pub struct ApiState {
 pub fn router(state: ApiState) -> Router {
     Router::new()
         .route("/api/access_token", post(access_token))
-        .route("/api/llm", post(llm_completion))
+        .route("/api/v1/chat/completion", post(chat_completion))
+        .route("/api/v1/chat/completions", post(chat_completion))
         .with_state(state)
 }
 
@@ -111,8 +113,49 @@ async fn access_token(State(state): State<ApiState>, Json(body): Json<IssueReque
 }
 
 #[derive(Debug, Deserialize)]
-struct CompletionRequest {
-    prompt: String,
+struct CompletionMessage {
+    role: String,
+    content: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ChatCompletionRequest {
+    /// Accepted for compatibility; the app token selects the real model.
+    #[serde(rename = "model", default)]
+    _model: Option<String>,
+    messages: Vec<CompletionMessage>,
+    #[serde(default, rename = "max_tokens")]
+    max_tokens: Option<u32>,
+}
+
+#[derive(Debug, Serialize)]
+struct ResponseMessage {
+    role: &'static str,
+    content: String,
+}
+
+#[derive(Debug, Serialize)]
+struct Choice {
+    index: u32,
+    message: ResponseMessage,
+    finish_reason: &'static str,
+}
+
+#[derive(Debug, Serialize)]
+struct Usage {
+    prompt_tokens: usize,
+    completion_tokens: usize,
+    total_tokens: usize,
+}
+
+#[derive(Debug, Serialize)]
+struct ChatCompletionResponse {
+    id: String,
+    object: &'static str,
+    created: i64,
+    model: String,
+    choices: Vec<Choice>,
+    usage: Usage,
 }
 
 fn bearer_token(headers: &HeaderMap) -> Option<&str> {
@@ -125,14 +168,14 @@ fn bearer_token(headers: &HeaderMap) -> Option<&str> {
         .filter(|token| !token.is_empty())
 }
 
-/// One stateless completion with the caller's prompt against the app's LLM.
+/// OpenAI-compatible chat completion against the app's provider.
 ///
-/// Nothing is persisted: the caller decides what to do with `text` (the demo
-/// uses it as a local session title and stores it only in sessionStorage).
-async fn llm_completion(
+/// Nothing is persisted: the caller decides what to do with the reply (the
+/// demo uses it as a local session title).
+async fn chat_completion(
     State(state): State<ApiState>,
     headers: HeaderMap,
-    Json(body): Json<CompletionRequest>,
+    Json(body): Json<ChatCompletionRequest>,
 ) -> Response {
     let access_token = match bearer_token(&headers) {
         Some(token) => token,
@@ -142,8 +185,28 @@ async fn llm_completion(
         Ok(claims) => claims,
         Err(_) => return error(StatusCode::UNAUTHORIZED, "invalid_access_token"),
     };
-    if body.prompt.trim().is_empty() || body.prompt.len() > MAX_PROMPT_LEN {
+    let total_len: usize = body.messages.iter().map(|m| m.content.len()).sum();
+    if body.messages.is_empty() || total_len > MAX_PROMPT_LEN {
         return error(StatusCode::BAD_REQUEST, "invalid_request");
+    }
+    let mut prompt_tokens = 0usize;
+    let mut messages = Vec::with_capacity(body.messages.len());
+    for item in &body.messages {
+        let Ok(role) = item.role.parse::<Role>() else {
+            return error(StatusCode::BAD_REQUEST, "invalid_request");
+        };
+        prompt_tokens += item.content.len(); // rough; only used for `usage`
+        messages.push(ChatMessage {
+            turn_id: 0,
+            seq: 0,
+            tokens: None,
+            tokenizer: None,
+            role,
+            content: item.content.clone(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            tool_name: None,
+        });
     }
     let registry =
         match AppRegistry::load_store_with_limits(state.store.as_ref(), &ServerLimits::default())
@@ -151,27 +214,58 @@ async fn llm_completion(
         {
             Ok(registry) => registry,
             Err(err) => {
-                tracing::error!(err = %err, "app registry load failed during llm completion");
+                tracing::error!(err = %err, "app registry load failed during chat completion");
                 return error(StatusCode::INTERNAL_SERVER_ERROR, "apps_file_error");
             }
         };
     let Some(app) = registry.find_by_id(&claims.app_id) else {
         return error(StatusCode::UNAUTHORIZED, "unknown_app");
     };
+    let max_tokens = body
+        .max_tokens
+        .unwrap_or(LLM_MAX_OUTPUT_TOKENS)
+        .min(LLM_MAX_OUTPUT_TOKENS);
     let llm = LlmClient::new(&app.config);
     let text = match llm
         .complete(
             tokio::time::Instant::now() + LLM_DEADLINE,
-            vec![ChatMessage::user(body.prompt)],
-            LLM_MAX_OUTPUT_TOKENS,
+            messages,
+            max_tokens,
         )
         .await
     {
         Ok(text) => text,
         Err(err) => {
-            tracing::warn!(err = %err, "stateless llm completion failed");
+            tracing::warn!(err = %err, "stateless chat completion failed");
             return error(StatusCode::BAD_GATEWAY, "llm_error");
         }
     };
-    (StatusCode::OK, Json(json!({ "text": text }))).into_response()
+    let counter = LlmTokenCounter::new(app.config.context.tokenizer);
+    let completion_tokens = counter.count(&text);
+    (
+        StatusCode::OK,
+        Json(ChatCompletionResponse {
+            id: format!("chatcmpl-{}", Uuid::now_v7().simple()),
+            object: "chat.completion",
+            created: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs() as i64,
+            model: app.config.llm_model.clone(),
+            choices: vec![Choice {
+                index: 0,
+                message: ResponseMessage {
+                    role: "assistant",
+                    content: text,
+                },
+                finish_reason: "stop",
+            }],
+            usage: Usage {
+                prompt_tokens,
+                completion_tokens,
+                total_tokens: prompt_tokens + completion_tokens,
+            },
+        }),
+    )
+        .into_response()
 }

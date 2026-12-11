@@ -779,14 +779,17 @@ async function ensureTitle(sid, firstMessage) {
       "请用不超过 20 个汉字给下面的用户请求起一个简短会话标题，只输出标题本身，" +
       "不要引号、标点或解释：\n" + firstMessage.slice(0, 500);
     // Same origin as the page: no CORS, no credentials in the browser.
-    const res = await fetch("/api/llm", {
+    const res = await fetch("/api/v1/chat/completion", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ prompt }),
+      body: JSON.stringify({
+        messages: [{ role: "user", content: prompt }],
+        max_tokens: 64,
+      }),
     });
     if (!res.ok) return;
     const data = await res.json();
-    const title = String(data.text || "")
+    const title = String(data.choices?.[0]?.message?.content || "")
       .trim().replace(/^["'“”]+|["'“”]+$/g, "").replace(/\s+/g, " ").slice(0, 24);
     if (title) {
       sessionTitles.set(sid, title);

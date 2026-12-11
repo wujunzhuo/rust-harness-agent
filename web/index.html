@@ -390,9 +390,9 @@ async function fetchAccessToken(force) {
     throw new Error("access_token 获取失败：" + (reason || res.status));
   }
   const data = await res.json();
-  if (!data.accessToken) throw new Error("access_token 响应缺少 accessToken");
-  accessToken = data.accessToken;
-  accessTokenExpiresAt = Number(data.expiresAt) || 0;
+  if (!data.access_token) throw new Error("access_token 响应缺少 access_token");
+  accessToken = data.access_token;
+  accessTokenExpiresAt = Number(data.expires_at) || 0;
   return accessToken;
 }
 
@@ -425,8 +425,8 @@ function renderAppInfo(info) {
   box.innerHTML = "";
   const rows = [
     ["model", String(info.model || "—")],
-    ["context", info.contextModelWindow == null ? "auto" : formatTokens(info.contextModelWindow)],
-    ["output", formatTokens(info.contextMaxOutputTokens)],
+    ["context", info.context_model_window == null ? "auto" : formatTokens(info.context_model_window)],
+    ["output", formatTokens(info.context_max_output_tokens)],
   ];
   for (const [label, value] of rows) {
     const item = el("span");

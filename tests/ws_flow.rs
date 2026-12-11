@@ -2665,13 +2665,13 @@ async fn a_broken_app_row_does_not_block_other_tenants() {
     // The valid tenant still exchanges its key and authenticates over ACP.
     let response = client
         .post(format!("{http_base}/api/access_token"))
-        .json(&json!({ "appKey": TEST_API_KEY, "subject": "browser-1" }))
+        .json(&json!({ "app_key": TEST_API_KEY, "subject": "browser-1" }))
         .send()
         .await
         .unwrap();
     assert_eq!(response.status(), reqwest::StatusCode::OK);
     let body: Value = response.json().await.unwrap();
-    assert!(body["accessToken"].as_str().is_some());
+    assert!(body["access_token"].as_str().is_some());
 
     connect_collecting(&ws_url, |cx, _updates| {
         Box::pin(async move {
@@ -2684,7 +2684,7 @@ async fn a_broken_app_row_does_not_block_other_tenants() {
     // Only the broken app's own lookup fails.
     let response = client
         .post(format!("{http_base}/api/access_token"))
-        .json(&json!({ "appKey": "broken-key", "subject": "browser-1" }))
+        .json(&json!({ "app_key": "broken-key", "subject": "browser-1" }))
         .send()
         .await
         .unwrap();
@@ -2707,15 +2707,15 @@ async fn access_token_endpoint_exchanges_the_app_key_for_a_jwt() {
     // The app key is accepted server-to-server and never returned.
     let response = client
         .post(&url)
-        .json(&json!({ "appKey": TEST_API_KEY, "subject": "browser-1" }))
+        .json(&json!({ "app_key": TEST_API_KEY, "subject": "browser-1" }))
         .send()
         .await
         .unwrap();
     assert_eq!(response.status(), reqwest::StatusCode::OK);
     let body: Value = response.json().await.unwrap();
-    let access_token = body["accessToken"].as_str().expect("accessToken");
-    assert!(body["expiresAt"].as_i64().unwrap() > 0);
-    assert!(body.get("appKey").is_none());
+    let access_token = body["access_token"].as_str().expect("access_token");
+    assert!(body["expires_at"].as_i64().unwrap() > 0);
+    assert!(body.get("app_key").is_none());
     let claims = verify_access_token(DEV_JWT_SECRET, access_token).unwrap();
     assert_eq!(claims.app_id, "test");
     assert_eq!(claims.sub, "browser-1");
@@ -2723,14 +2723,14 @@ async fn access_token_endpoint_exchanges_the_app_key_for_a_jwt() {
     // A wrong app key gets a 401 and no token.
     let response = client
         .post(&url)
-        .json(&json!({ "appKey": "wrong-key", "subject": "browser-1" }))
+        .json(&json!({ "app_key": "wrong-key", "subject": "browser-1" }))
         .send()
         .await
         .unwrap();
     assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
     let body: Value = response.json().await.unwrap();
     assert_eq!(body["error"], json!("invalid_app_key"));
-    assert!(body.get("accessToken").is_none());
+    assert!(body.get("access_token").is_none());
 }
 
 #[serial]
@@ -2754,10 +2754,10 @@ async fn app_info_endpoint_returns_app_table_settings() {
         .unwrap();
     assert_eq!(response.status(), reqwest::StatusCode::OK);
     let body: Value = response.json().await.unwrap();
-    assert_eq!(body["appId"], json!("test"));
+    assert_eq!(body["app_id"], json!("test"));
     assert_eq!(body["model"], json!("mock-model"));
-    assert_eq!(body["contextModelWindow"], json!(32_768));
-    assert_eq!(body["contextMaxOutputTokens"], json!(4_096));
+    assert_eq!(body["context_model_window"], json!(32_768));
+    assert_eq!(body["context_max_output_tokens"], json!(4_096));
 }
 
 #[serial]
@@ -2780,7 +2780,7 @@ async fn app_info_reports_an_auto_window_as_null() {
     assert_eq!(response.status(), reqwest::StatusCode::OK);
     let body: Value = response.json().await.unwrap();
     assert_eq!(body["model"], json!("mock-model"));
-    assert!(body["contextModelWindow"].is_null());
+    assert!(body["context_model_window"].is_null());
 }
 
 #[serial]

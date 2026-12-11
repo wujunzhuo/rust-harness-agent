@@ -70,10 +70,10 @@ def fetch_access_token(subject):
     now = time.time()
     with _token_lock:
         cached = _token_cache.get(subject)
-        if cached and cached["expiresAt"] - now > REFRESH_MARGIN_SECS:
+        if cached and cached["expires_at"] - now > REFRESH_MARGIN_SECS:
             return cached
 
-    body = json.dumps({"appKey": app_key, "subject": subject}).encode("utf-8")
+    body = json.dumps({"app_key": app_key, "subject": subject}).encode("utf-8")
     request = urllib.request.Request(
         f"{api_url}/api/access_token",
         data=body,
@@ -91,7 +91,7 @@ def fetch_access_token(subject):
         raise TokenError(502, reason) from exc
     except (urllib.error.URLError, TimeoutError, ValueError) as exc:
         raise TokenError(502, "api_unavailable") from exc
-    if not token.get("accessToken") or not isinstance(token.get("expiresAt"), (int, float)):
+    if not token.get("access_token") or not isinstance(token.get("expires_at"), (int, float)):
         raise TokenError(502, "invalid_upstream_response")
 
     with _token_lock:
@@ -189,7 +189,7 @@ class DemoHandler(SimpleHTTPRequestHandler):
             try:
                 subject = subject_from_cookie(self)
                 token = fetch_access_token(subject)
-                info = fetch_app_info(token["accessToken"])
+                info = fetch_app_info(token["access_token"])
             except TokenError as exc:
                 self._json(exc.status, {"error": exc.reason})
                 return
@@ -220,7 +220,7 @@ class DemoHandler(SimpleHTTPRequestHandler):
                 return
             subject = subject_from_cookie(self)
             token = fetch_access_token(subject)
-            result = call_chat_completion(payload, token["accessToken"])
+            result = call_chat_completion(payload, token["access_token"])
         except TokenError as exc:
             self._json(exc.status, {"error": exc.reason})
             return

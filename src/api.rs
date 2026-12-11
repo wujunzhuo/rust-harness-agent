@@ -56,16 +56,13 @@ pub fn router(state: ApiState) -> Router {
 
 #[derive(Debug, Deserialize)]
 struct IssueRequest {
-    #[serde(rename = "appKey")]
     app_key: String,
     subject: String,
 }
 
 #[derive(Debug, Serialize)]
 struct IssueResponse {
-    #[serde(rename = "accessToken")]
     access_token: String,
-    #[serde(rename = "expiresAt")]
     expires_at: i64,
 }
 
@@ -77,14 +74,11 @@ fn error(status: StatusCode, reason: &'static str) -> Response {
 /// *request* settings, not the model a provider may report on a response.
 #[derive(Debug, Serialize)]
 struct AppInfoResponse {
-    #[serde(rename = "appId")]
     app_id: String,
     model: String,
     /// `null` when the row stores no window and the agent discovers it at
     /// connection time.
-    #[serde(rename = "contextModelWindow")]
     context_model_window: Option<usize>,
-    #[serde(rename = "contextMaxOutputTokens")]
     context_max_output_tokens: usize,
 }
 
@@ -124,7 +118,7 @@ async fn app_info(State(state): State<ApiState>, headers: HeaderMap) -> Response
 
 /// Exchange an app API key + subject for a signed access token.
 ///
-/// `appKey` is the tenant secret: it is accepted here server-to-server and is
+/// `app_key` is the tenant secret: it is accepted here server-to-server and is
 /// never stored in a JWT or sent back to the caller.
 async fn access_token(State(state): State<ApiState>, Json(body): Json<IssueRequest>) -> Response {
     if body.app_key.is_empty() || body.subject.is_empty() || body.subject.len() > MAX_SUBJECT_LEN {

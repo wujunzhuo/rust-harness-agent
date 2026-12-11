@@ -68,8 +68,7 @@ pub enum LlmDelta {
 /// `[DONE]`/EOF without one).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FinishReason {
-    /// The model produced a complete reply (`stop`, or an unknown value the
-    /// provider invented — treated as a normal end).
+    /// The model produced a complete reply.
     Stop,
     /// The reply was cut off by an output token cap or the provider's length limit.
     Length,
@@ -77,7 +76,7 @@ pub enum FinishReason {
     ToolCalls,
     /// The provider aborted the completion (content filter, backend error).
     ContentFilter,
-    /// Any other provider-reported reason (kept verbatim in the error).
+    /// A provider-specific reason, kept verbatim.
     Other(String),
 }
 
@@ -103,6 +102,31 @@ impl FinishReason {
             Self::Other(value) => value,
         }
     }
+}
+
+/// Validate the terminal chunk before saving a reply or acting on tool calls.
+/// Providers that send only `[DONE]`, or use a custom reason, remain supported.
+pub(crate) fn validate_completion(
+    reason: Option<&FinishReason>,
+    has_tool_calls: bool,
+) -> Result<(), AgentError> {
+    let message = match reason {
+        Some(reason @ (FinishReason::Length | FinishReason::ContentFilter)) => format!(
+            "completion ended with finish_reason={}; the answer is incomplete",
+            reason.as_wire()
+        ),
+        Some(FinishReason::Stop) if has_tool_calls => {
+            "completion ended with finish_reason=stop but included tool calls".into()
+        }
+        Some(FinishReason::ToolCalls) if !has_tool_calls => {
+            "completion ended with finish_reason=tool_calls but no tool calls were received".into()
+        }
+        _ => return Ok(()),
+    };
+    Err(AgentError::LlmProvider {
+        message,
+        status: None,
+    })
 }
 
 /// Client for one OpenAI-compatible provider.
@@ -295,16 +319,24 @@ impl LlmClient {
             .stream_chat_with(deadline, messages, &[], Some(max_completion_tokens))
             .await?;
         let mut text = String::new();
+        let mut finish_reason = None;
+        let mut has_tool_calls = false;
         while let Some(item) = stream.next().await {
             match item? {
                 LlmDelta::Text(chunk) => text.push_str(&chunk),
-                LlmDelta::Model(_)
-                | LlmDelta::Reasoning(_)
-                | LlmDelta::ToolCallStart { .. }
-                | LlmDelta::ToolCallArguments { .. }
-                | LlmDelta::FinishReason(_)
-                | LlmDelta::Usage { .. } => {}
+                LlmDelta::FinishReason(reason) => finish_reason = Some(reason),
+                LlmDelta::ToolCallStart { .. } | LlmDelta::ToolCallArguments { .. } => {
+                    has_tool_calls = true;
+                }
+                LlmDelta::Model(_) | LlmDelta::Reasoning(_) | LlmDelta::Usage { .. } => {}
             }
+        }
+        validate_completion(finish_reason.as_ref(), has_tool_calls)?;
+        if has_tool_calls {
+            return Err(AgentError::LlmProvider {
+                message: "text-only completion unexpectedly included tool calls".into(),
+                status: None,
+            });
         }
         Ok(text)
     }
@@ -669,36 +701,32 @@ impl SseState {
                     // (blank/whitespace-only buffers parse as Ignore).
                     self.finished = true;
                     let rest = std::mem::take(&mut self.buffer);
-                    match process_line(&String::from_utf8_lossy(&rest)) {
-                        Ok(LineAction::Deltas(deltas)) => {
-                            let mut iter = deltas.into_iter();
-                            if let Some(first) = iter.next() {
-                                if matches!(first, LlmDelta::FinishReason(_)) {
-                                    self.saw_finish_reason = true;
-                                }
-                                self.pending = iter;
-                                return Some(Ok(first));
-                            }
-                        }
+                    let deltas = match process_line(&String::from_utf8_lossy(&rest)) {
+                        Ok(LineAction::Deltas(deltas)) => deltas,
                         // A provider may end the stream with `[DONE]` but no
                         // trailing newline; that is an explicit, valid end.
                         Ok(LineAction::Finished) => return None,
                         Ok(LineAction::Error(err)) => return Some(Err(err)),
                         Err(err) => return Some(Err(err)),
-                        Ok(LineAction::Ignore) => {}
-                    }
+                        Ok(LineAction::Ignore) => Vec::new(),
+                    };
                     // A stream that died before reporting `finish_reason`
                     // (and without `[DONE]`) is truncated mid-completion:
                     // surfacing it as a normal end would silently store a
                     // partial answer as the final reply.
-                    if !self.saw_finish_reason {
+                    if !self.saw_finish_reason
+                        && !deltas
+                            .iter()
+                            .any(|delta| matches!(delta, LlmDelta::FinishReason(_)))
+                    {
                         return Some(Err(AgentError::LlmProvider {
                             message: "provider stream ended unexpectedly before finish_reason"
                                 .into(),
                             status: None,
                         }));
                     }
-                    return None;
+                    self.pending = deltas.into_iter();
+                    return self.pending.next().map(Ok);
                 }
             }
         }
@@ -713,6 +741,34 @@ mod tests {
     use axum::response::Response;
     use axum::routing::post;
     use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn eof_without_newline_still_requires_a_terminal_marker() {
+        for expected in [None, Some(FinishReason::Stop)] {
+            let chunk = json!({"choices": [{
+                "delta": {"content": "hi"},
+                "finish_reason": expected.as_ref().map(FinishReason::as_wire),
+            }]});
+            let line = format!("data: {chunk}");
+            let bytes = futures::stream::iter([Ok(Bytes::from(line))]);
+            let mut state = SseState::new(bytes, Instant::now() + Duration::from_secs(1));
+
+            if let Some(reason) = expected {
+                assert_eq!(
+                    state.next_item().await.unwrap().unwrap(),
+                    LlmDelta::FinishReason(reason)
+                );
+                assert_eq!(
+                    state.next_item().await.unwrap().unwrap(),
+                    LlmDelta::Text("hi".into())
+                );
+            } else {
+                let error = state.next_item().await.unwrap().unwrap_err();
+                assert!(error.to_string().contains("ended unexpectedly"));
+            }
+            assert!(state.next_item().await.is_none());
+        }
+    }
 
     #[test]
     fn model_field_yields_model_delta() {

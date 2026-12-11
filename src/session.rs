@@ -301,8 +301,7 @@ impl SessionRegistry {
     }
 
     /// Persist counts recomputed after a tokenizer change. Each entry is
-    /// `(seq, tokens, tokenizer)`; writes are fire-and-forget like other
-    /// message writes.
+    /// `(seq, tokens, tokenizer)`.
     pub async fn cache_token_counts(
         &self,
         app_id: &str,

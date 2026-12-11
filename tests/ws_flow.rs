@@ -1208,6 +1208,51 @@ async fn finish_reason_length_is_reported_instead_of_storing_a_partial_answer() 
 
 #[serial]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn invalid_completion_does_not_run_tools() {
+    for reason in ["length", "content_filter", "stop", "tool_calls"] {
+        let mut body = String::new();
+        if reason != "tool_calls" {
+            body.push_str(&tool_call_start_event(0, "call_rejected", "bash"));
+            body.extend(tool_call_argument_events(
+                0,
+                r#"{"command":"echo must-not-run"}"#,
+                64,
+            ));
+        }
+        body.push_str(&format!(
+            "data: {}\n\ndata: [DONE]\n\n",
+            json!({"choices": [{"index": 0, "delta": {}, "finish_reason": reason}]})
+        ));
+        let env = start_test_env(vec![Scripted::Raw {
+            status: 200,
+            content_type: "text/event-stream",
+            body,
+        }])
+        .await;
+
+        connect_collecting(&env.ws_url, |cx, updates| {
+            Box::pin(async move {
+                let session_id = authenticate_and_new_session(&cx, TEST_API_KEY).await;
+                let error = cx
+                    .send_request(PromptRequest::new(session_id, vec![text_block("hi")]))
+                    .block_task()
+                    .await
+                    .unwrap_err();
+
+                assert_eq!(error.data.unwrap()["reason"], "llm_error");
+                assert!(error.message.contains(&format!("finish_reason={reason}")));
+                assert!(tool_calls_with_status(&updates, ToolCallStatus::Pending).is_empty());
+                assert!(tool_call_updates(&updates, "call_rejected").is_empty());
+                Ok(())
+            })
+        })
+        .await;
+        assert_eq!(env.mock.requests.lock().unwrap().len(), 1);
+    }
+}
+
+#[serial]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explicit_finish_reason_stop_ends_the_turn_normally() {
     // A provider that reports finish_reason=stop (no [DONE] reliance) must
     // still produce a clean end_turn.
@@ -1593,24 +1638,32 @@ async fn reasoning_chunks_are_forwarded_as_agent_thoughts() {
 
 #[serial]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn context_compression_summarizes_old_turns_into_a_checkpoint() {
+async fn context_compression_retries_a_truncated_summary_and_reuses_the_checkpoint() {
     let long_reply = "detail ".repeat(600);
     let (llm_base_url, mock) = start_mock_llm(vec![
         Scripted::Text {
             chunks: vec![long_reply.clone()],
             chunk_delay_ms: 0,
         },
-        // Rolling summary request (triggered before the second chat call).
-        Scripted::Text {
-            chunks: vec!["ROLLING SUMMARY".into()],
-            chunk_delay_ms: 0,
+        Scripted::TextWithFinish {
+            chunks: vec!["TRUNCATED SUMMARY".into()],
+            finish_reason: "length".into(),
         },
         Scripted::Text {
             chunks: vec!["done".into()],
             chunk_delay_ms: 0,
         },
+        // Compression retries before the third chat call.
+        Scripted::Text {
+            chunks: vec!["ROLLING SUMMARY".into()],
+            chunk_delay_ms: 0,
+        },
         Scripted::Text {
             chunks: vec!["done2".into()],
+            chunk_delay_ms: 0,
+        },
+        Scripted::Text {
+            chunks: vec!["done3".into()],
             chunk_delay_ms: 0,
         },
     ])
@@ -1629,7 +1682,7 @@ async fn context_compression_summarizes_old_turns_into_a_checkpoint() {
         summary_max_tokens: 100,
         ..ServerLimits::default()
     };
-    let ws_url = start_acp_server_with_limits(store, limits).await;
+    let ws_url = start_acp_server_with_limits(store.clone(), limits).await;
     let env = TestEnv { ws_url, mock };
 
     connect_collecting(&env.ws_url, |cx, _updates| {
@@ -1654,8 +1707,14 @@ async fn context_compression_summarizes_old_turns_into_a_checkpoint() {
                 .await
                 .unwrap();
             assert_eq!(second.stop_reason, StopReason::EndTurn);
+            let snapshot = store
+                .snapshot("test", "test-subject", &session_id.0)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(snapshot.checkpoint.is_none());
 
-            // The checkpoint is reused: a third turn must not summarize again.
+            // The third turn retries compression and stores a valid checkpoint.
             let third = cx
                 .send_request(PromptRequest::new(
                     session_id.clone(),
@@ -1665,19 +1724,33 @@ async fn context_compression_summarizes_old_turns_into_a_checkpoint() {
                 .await
                 .unwrap();
             assert_eq!(third.stop_reason, StopReason::EndTurn);
+            let fourth = cx
+                .send_request(PromptRequest::new(
+                    session_id,
+                    vec![text_block("fourth question")],
+                ))
+                .block_task()
+                .await
+                .unwrap();
+            assert_eq!(fourth.stop_reason, StopReason::EndTurn);
             Ok(())
         })
     })
     .await;
 
     let requests = env.mock.requests.lock().unwrap();
-    assert_eq!(requests.len(), 4, "chat, summary, chat, chat");
-    for request in [&requests[0], &requests[2], &requests[3]] {
+    assert_eq!(
+        requests.len(),
+        6,
+        "chat, failed summary, chat, summary, chat, chat"
+    );
+    for request in [&requests[0], &requests[2], &requests[4], &requests[5]] {
         assert_eq!(request["max_completion_tokens"], json!(768));
     }
+    assert!(!requests[2].to_string().contains("TRUNCATED SUMMARY"));
 
     // The middle request is the summarization call: no tools, bounded output.
-    let summary = &requests[1];
+    let summary = &requests[3];
     assert_eq!(summary["max_completion_tokens"], json!(100));
     assert!(summary.get("max_tokens").is_none());
     assert!(summary["tools"].is_null());
@@ -1696,8 +1769,8 @@ async fn context_compression_summarizes_old_turns_into_a_checkpoint() {
             .contains("first question")
     );
 
-    // The second chat sees the summary instead of the covered old turn.
-    let messages = requests[2]["messages"].as_array().unwrap();
+    // The third chat sees the summary instead of the covered old turn.
+    let messages = requests[4]["messages"].as_array().unwrap();
     assert!(
         messages.iter().any(|m| {
             m["role"] == json!("system")
@@ -1714,25 +1787,25 @@ async fn context_compression_summarizes_old_turns_into_a_checkpoint() {
     assert!(
         messages
             .iter()
-            .any(|m| m["content"] == json!("second question"))
+            .any(|m| m["content"] == json!("third question"))
     );
 
-    // Third turn reuses the stored checkpoint: no new summary request, and the
+    // The fourth turn reuses the stored checkpoint: no new summary request, and the
     // summary is still injected.
-    let third = requests[3]["messages"].as_array().unwrap();
+    let fourth = requests[5]["messages"].as_array().unwrap();
     assert!(
-        third.iter().any(|m| {
+        fourth.iter().any(|m| {
             m["role"] == json!("system")
                 && m["content"]
                     .as_str()
                     .is_some_and(|c| c.contains("ROLLING SUMMARY"))
         }),
-        "{third:#?}"
+        "{fourth:#?}"
     );
     assert!(
-        third
+        fourth
             .iter()
-            .any(|m| m["content"] == json!("third question"))
+            .any(|m| m["content"] == json!("fourth question"))
     );
 }
 

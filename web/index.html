@@ -103,6 +103,10 @@
   .msg.error { align-self: center; background: #fff1f0; border-color: #ffccc7; color: #a8071a;
                font-size: 13px; max-width: 90%; }
   .stop { display: block; margin-top: 6px; font-size: 11px; color: var(--muted); }
+  .usage {
+    display: block; margin-top: 5px; padding-top: 4px;
+    border-top: 1px dashed var(--border); font-size: 11px; color: var(--muted);
+  }
 
   /* Markdown rendered inside assistant messages --------------------------- */
   .msg.assistant { white-space: normal; }
@@ -1167,7 +1171,7 @@ async function send() {
       runningSessionId = activeSessionId;
       res = await promptOnce(text, activeSessionId);
     }
-    finishAssistant(res && res.stopReason, sessions.get(runningSessionId || sid));
+    finishAssistant(res, sessions.get(runningSessionId || sid));
   } catch (e) {
     addMsg("error", "请求失败：" + formatError(e), s);
     finishThoughts(s);
@@ -1180,8 +1184,9 @@ async function send() {
   }
 }
 
-function finishAssistant(stopReason, s) {
+function finishAssistant(res, s) {
   if (!s) return;
+  const stopReason = res && res.stopReason;
   const follow = isNearBottom();
   flushTranscript(s);
   for (const seg of s.assistantEls.values()) {
@@ -1192,6 +1197,14 @@ function finishAssistant(stopReason, s) {
   if (stopReason && stopReason !== "end_turn") {
     if (s.lastAssistantEl) s.lastAssistantEl.appendChild(el("span", "stop", `— ${stopReason}`));
     else addMsg("system", `— ${stopReason}`, s);
+  }
+  // ACP standard `Usage` (inputTokens/outputTokens/totalTokens) plus the
+  // provider-reported model in the standard `_meta` extension point.
+  const usage = res && res.usage;
+  if (usage && s.lastAssistantEl) {
+    const model = res._meta && res._meta.model;
+    const text = `${model ? model + " · " : ""}↑ ${usage.inputTokens ?? 0} · ↓ ${usage.outputTokens ?? 0} · 共 ${usage.totalTokens ?? 0} tokens`;
+    s.lastAssistantEl.appendChild(el("span", "usage", text));
   }
   if (follow) scrollToBottom();
 }

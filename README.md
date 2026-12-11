@@ -29,6 +29,7 @@ Python 服务 `web/serve.py` 对外暴露同源的 `/api/config`（返回 wsUrl�
 - 内置 `bash` 工具，同一消息里的多个工具调用并行执行
 - 前端多会话分 pane 渲染；会话标题由一次补全生成并只存本地，空会话显示「新会话」
 - 页面自动使用 Python 返回的 wsUrl 连接，失败每 5 秒重连
+- 最新回复下方显示 provider 报告的 model 与 token 用量（标准 ACP `usage` 字段；provider 未返回则不显示）
 
 ## 配置与运行
 

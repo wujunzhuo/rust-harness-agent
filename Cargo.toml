@@ -9,7 +9,7 @@ license = "MIT"
 # Async trait objects for the Tool trait (object-safe async fn).
 async-trait = "0.1"
 # ACP core protocol types + v1 connection API.
-agent-client-protocol = "5.7"
+agent-client-protocol = { version = "5.7", features = ["unstable_end_turn_token_usage"] }
 # HTTP/SSE + WebSocket transport. `server` exposes AcpHttpServer (axum router);
 # `client` (HttpClient) is used by the integration tests in tests/ws_flow.rs.
 agent-client-protocol-http = { version = "5.7", features = ["server", "client"] }

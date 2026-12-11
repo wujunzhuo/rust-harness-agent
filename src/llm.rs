@@ -54,6 +54,13 @@ pub enum LlmDelta {
     ToolCallArguments { index: usize, fragment: String },
     /// The provider reported why the completion ended (`finish_reason`).
     FinishReason(FinishReason),
+    /// Billed token counts from the provider's final `usage` chunk. Absent
+    /// when the provider does not report usage.
+    Usage {
+        prompt_tokens: u64,
+        completion_tokens: u64,
+        total_tokens: u64,
+    },
 }
 
 /// Why a chat completion stream ended, as reported by the provider in the
@@ -285,7 +292,8 @@ impl LlmClient {
                 | LlmDelta::Reasoning(_)
                 | LlmDelta::ToolCallStart { .. }
                 | LlmDelta::ToolCallArguments { .. }
-                | LlmDelta::FinishReason(_) => {}
+                | LlmDelta::FinishReason(_)
+                | LlmDelta::Usage { .. } => {}
             }
         }
         Ok(text)
@@ -369,7 +377,10 @@ impl PromptBody {
     ) -> Self {
         let model = serde_json::to_string(model).unwrap_or_else(|_| "\"\"".to_string());
         let head = format!("{{\"model\":{model},\"messages\":[");
-        let mut tail = String::from("],\"stream\":true");
+        // Ask for the final usage chunk; providers that ignore or reject it
+        // simply leave the turn without billed counts.
+        let mut tail =
+            String::from("],\"stream\":true,\"stream_options\":{\"include_usage\":true}");
         if let Some(max_tokens) = max_tokens {
             tail.push_str(&format!(",\"max_tokens\":{max_tokens}"));
         }
@@ -482,6 +493,20 @@ fn deltas_from_chunk(chunk: &Value) -> Vec<LlmDelta> {
     // Providers report the serving model on the top level of each SSE chunk.
     if let Some(model) = chunk.get("model").and_then(Value::as_str) {
         deltas.push(LlmDelta::Model(model.to_string()));
+    }
+    if let Some(usage) = chunk.get("usage").and_then(Value::as_object) {
+        let number = |a: &str, b: &str| {
+            usage
+                .get(a)
+                .or_else(|| usage.get(b))
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+        };
+        deltas.push(LlmDelta::Usage {
+            prompt_tokens: number("prompt_tokens", "input_tokens"),
+            completion_tokens: number("completion_tokens", "output_tokens"),
+            total_tokens: number("total_tokens", "total_tokens"),
+        });
     }
     let Some(choices) = chunk.get("choices").and_then(Value::as_array) else {
         return deltas;

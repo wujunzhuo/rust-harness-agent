@@ -66,6 +66,12 @@ enum Scripted {
         calls: Vec<ScriptedCall>,
         fragment_size: usize,
     },
+    /// Text plus a final chunk with provider-reported token usage.
+    TextWithUsage {
+        chunks: Vec<String>,
+        input_tokens: u64,
+        output_tokens: u64,
+    },
     /// Reasoning deltas followed by final text in one response.
     ReasoningThenText {
         reasoning: Vec<String>,
@@ -127,6 +133,26 @@ async fn chat_completions(State(mock): State<MockLlm>, body: String) -> Response
         }) => {
             let events = chunks.iter().map(|c| text_chunk_event(c)).collect();
             sse_response(events, chunk_delay_ms)
+        }
+        Some(Scripted::TextWithUsage {
+            chunks,
+            input_tokens,
+            output_tokens,
+        }) => {
+            let mut events: Vec<String> = chunks.iter().map(|c| text_chunk_event(c)).collect();
+            events.push(format!(
+                "data: {}\n\n",
+                json!({
+                    "model": "mock-served-model",
+                    "choices": [],
+                    "usage": {
+                        "prompt_tokens": input_tokens,
+                        "completion_tokens": output_tokens,
+                        "total_tokens": input_tokens + output_tokens,
+                    }
+                })
+            ));
+            sse_response(events, 0)
         }
         Some(Scripted::ErrorChunk { message, code }) => {
             let events = vec![format!(
@@ -2273,4 +2299,32 @@ async fn chat_completion_endpoint_is_openai_compatible() {
         .await
         .unwrap();
     assert_eq!(missing.status(), reqwest::StatusCode::UNAUTHORIZED);
+}
+
+#[serial]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prompt_response_carries_standard_usage_and_model() {
+    let env = start_test_env(vec![Scripted::TextWithUsage {
+        chunks: vec!["ok".into()],
+        input_tokens: 11,
+        output_tokens: 3,
+    }])
+    .await;
+    connect_collecting(&env.ws_url, |cx, _| {
+        Box::pin(async move {
+            let id = authenticate_and_new_session(&cx, TEST_API_KEY).await;
+            let res = cx
+                .send_request(PromptRequest::new(id, vec![text_block("hi")]))
+                .block_task()
+                .await
+                .unwrap();
+            let value = serde_json::to_value(&res).unwrap();
+            assert_eq!(value["usage"]["inputTokens"], json!(11));
+            assert_eq!(value["usage"]["outputTokens"], json!(3));
+            assert_eq!(value["usage"]["totalTokens"], json!(14));
+            assert_eq!(value["_meta"]["model"], json!("mock-served-model"));
+            Ok(())
+        })
+    })
+    .await;
 }

@@ -775,7 +775,25 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
                     cancel_guard.disarm();
                     let result = match outcome {
                         Ok(outcome) => {
-                            responder.respond(PromptResponse::new(outcome.to_stop_reason()))
+                            let mut response =
+                                PromptResponse::new(outcome.outcome.to_stop_reason());
+                            if let Some(usage) = outcome.usage {
+                                // Standard ACP `Usage` (unstable capability).
+                                response =
+                                    response.usage(agent_client_protocol::v1::schema::Usage::new(
+                                        usage.total_tokens,
+                                        usage.input_tokens,
+                                        usage.output_tokens,
+                                    ));
+                                // Model is not part of `Usage`; `_meta` is the
+                                // protocol's reserved extension point for it.
+                                if let Some(model) = usage.model {
+                                    let mut meta = serde_json::Map::new();
+                                    meta.insert("model".to_string(), json!(model));
+                                    response = response.meta(meta);
+                                }
+                            }
+                            responder.respond(response)
                         }
                         Err(err) => responder.respond_with_error(err.into()),
                     };

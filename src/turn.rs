@@ -45,6 +45,49 @@ pub enum TurnOutcome {
     MaxTurnRequests,
 }
 
+/// Billed token counts reported by the provider for one user turn, summed
+/// across its LLM calls (a tool loop makes several).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnUsage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub total_tokens: u64,
+    /// Model reported by the provider, if any.
+    pub model: Option<String>,
+}
+
+/// A turn outcome plus the provider's usage, when it reported any.
+#[derive(Debug, Clone)]
+pub struct TurnResult {
+    pub outcome: TurnOutcome,
+    pub usage: Option<TurnUsage>,
+}
+
+impl From<TurnOutcome> for TurnResult {
+    fn from(outcome: TurnOutcome) -> Self {
+        Self {
+            outcome,
+            usage: None,
+        }
+    }
+}
+
+fn turn_result(
+    outcome: TurnOutcome,
+    totals: Option<(u64, u64, u64)>,
+    model: Option<String>,
+) -> TurnResult {
+    TurnResult {
+        outcome,
+        usage: totals.map(|(input_tokens, output_tokens, total_tokens)| TurnUsage {
+            input_tokens,
+            output_tokens,
+            total_tokens,
+            model,
+        }),
+    }
+}
+
 impl TurnOutcome {
     pub fn to_stop_reason(self) -> agent_client_protocol::v1::schema::StopReason {
         use agent_client_protocol::v1::schema::StopReason;
@@ -110,9 +153,12 @@ pub async fn run_turn(
     bound: &BoundApp,
     turn_id: u64,
     token: CancellationToken,
-) -> Result<TurnOutcome, AgentError> {
+) -> Result<TurnResult, AgentError> {
     let app_id = bound.app_id.as_str();
     let request_model = bound.state.llm.model().to_string();
+    // Provider-reported usage is per LLM call; a tool loop makes several.
+    let mut usage_totals: Option<(u64, u64, u64)> = None;
+    let mut reported_model: Option<String> = None;
     let context_cfg = &bound.state.config.context;
     let counter = LlmTokenCounter::new(context_cfg.tokenizer);
     // Count once at write time; the cache is stored with the message so later
@@ -140,7 +186,7 @@ pub async fn run_turn(
 
     for _iteration in 0..bound.state.config.max_tool_iterations {
         if token.is_cancelled() {
-            return Ok(TurnOutcome::Cancelled);
+            return Ok(TurnOutcome::Cancelled.into());
         }
 
         // Exact budget, tool-result elision, summary checkpoint, hard trim.
@@ -176,7 +222,7 @@ pub async fn run_turn(
                 }
                 messages
             }
-            Prepared::Cancelled => return Ok(TurnOutcome::Cancelled),
+            Prepared::Cancelled => return Ok(TurnOutcome::Cancelled.into()),
         };
 
         // One absolute deadline for this LLM call: it starts before `send()`
@@ -187,7 +233,7 @@ pub async fn run_turn(
         // cancellation as well.
         let mut stream = tokio::select! {
             opened = bound.state.llm.stream_chat(deadline, llm_messages, &tool_specs) => opened?,
-            _ = token.cancelled() => return Ok(TurnOutcome::Cancelled),
+            _ = token.cancelled() => return Ok(TurnOutcome::Cancelled.into()),
         };
 
         let mut content = String::new();
@@ -209,7 +255,18 @@ pub async fn run_turn(
                     Some(Err(err)) => break StreamEnd::Failed(err),
                     Some(Ok(delta)) => match delta {
                         LlmDelta::Model(model) => {
+                            reported_model = Some(model.clone());
                             response_model = Some(model);
+                        }
+                        LlmDelta::Usage {
+                            prompt_tokens,
+                            completion_tokens,
+                            total_tokens,
+                        } => {
+                            let totals = usage_totals.get_or_insert((0, 0, 0));
+                            totals.0 = totals.0.saturating_add(prompt_tokens);
+                            totals.1 = totals.1.saturating_add(completion_tokens);
+                            totals.2 = totals.2.saturating_add(total_tokens);
                         }
                         LlmDelta::Reasoning(text) => {
                             send_thought_chunk(cx, &session_id, &thought_id, &text);
@@ -253,11 +310,11 @@ pub async fn run_turn(
         };
 
         match stream_end {
-            StreamEnd::Cancelled => return Ok(TurnOutcome::Cancelled),
+            StreamEnd::Cancelled => return Ok(TurnOutcome::Cancelled.into()),
             StreamEnd::Failed(err) => {
                 // A cancellation racing the error wins: report `cancelled`.
                 if token.is_cancelled() {
-                    return Ok(TurnOutcome::Cancelled);
+                    return Ok(TurnOutcome::Cancelled.into());
                 }
                 return Err(err);
             }
@@ -295,7 +352,11 @@ pub async fn run_turn(
                     response_model,
                 )
                 .await?;
-            return Ok(TurnOutcome::EndTurn);
+            return Ok(turn_result(
+                TurnOutcome::EndTurn,
+                usage_totals,
+                reported_model,
+            ));
         }
 
         // Record the assistant message that requested the tools, then run
@@ -338,7 +399,7 @@ pub async fn run_turn(
         )
         .await;
         if token.is_cancelled() {
-            return Ok(TurnOutcome::Cancelled);
+            return Ok(TurnOutcome::Cancelled.into());
         }
         for (call, outcome) in calls.iter().zip(outcomes) {
             let message = match outcome {
@@ -361,7 +422,11 @@ pub async fn run_turn(
     }
 
     // Iteration budget exhausted while the model still wanted tools.
-    Ok(TurnOutcome::MaxTurnRequests)
+    Ok(turn_result(
+        TurnOutcome::MaxTurnRequests,
+        usage_totals,
+        reported_model,
+    ))
 }
 
 /// Longest tool-call title before truncation.

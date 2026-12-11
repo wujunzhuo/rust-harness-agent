@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::task::{Context as TaskContext, Poll};
 use std::time::Duration;
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use futures::Stream;
 use futures::stream::{StreamExt, unfold};
 use reqwest::Client;
@@ -71,7 +71,7 @@ pub enum FinishReason {
     /// The model produced a complete reply (`stop`, or an unknown value the
     /// provider invented — treated as a normal end).
     Stop,
-    /// The reply was cut off by `max_tokens` / the provider's length limit.
+    /// The reply was cut off by an output token cap or the provider's length limit.
     Length,
     /// The model stopped to request tool calls.
     ToolCalls,
@@ -134,7 +134,8 @@ impl LlmClient {
         }
     }
 
-    /// Stream one chat completion for `messages` under `deadline`.
+    /// Stream one chat completion under `deadline` with the app's configured
+    /// output budget sent as `max_completion_tokens`.
     ///
     /// `tools` are pre-serialized OpenAI-format tool definitions (see
     /// [`crate::tool::ToolRegistry::openai_specs`]); an empty slice omits the
@@ -151,10 +152,14 @@ impl LlmClient {
         messages: Vec<ChatMessage>,
         tools: &[Value],
     ) -> Result<Pin<Box<dyn Stream<Item = Result<LlmDelta, AgentError>> + Send>>, AgentError> {
-        self.stream_chat_with(deadline, messages, tools, None).await
+        let limit = i32::try_from(self.config.context.max_output_tokens).map_err(|_| {
+            AgentError::Internal("max output tokens exceeds the supported integer range".into())
+        })?;
+        self.stream_chat_with(deadline, messages, tools, Some(limit as u32))
+            .await
     }
 
-    /// Like [`Self::stream_chat`], optionally bounding the reply length.
+    /// Stream a chat completion with the requested output limit.
     ///
     /// The request body is produced as a stream (one JSON-encoded message per
     /// chunk) instead of one giant `Value`, so 128k+ prompts do not require a
@@ -165,7 +170,7 @@ impl LlmClient {
         deadline: Deadline,
         messages: Vec<ChatMessage>,
         tools: &[Value],
-        max_tokens: Option<u32>,
+        max_completion_tokens: Option<u32>,
     ) -> Result<Pin<Box<dyn Stream<Item = Result<LlmDelta, AgentError>> + Send>>, AgentError> {
         let messages = Arc::new(messages);
         // Only failures before the body starts streaming are safe to retry:
@@ -173,7 +178,7 @@ impl LlmClient {
         let mut retried = false;
         loop {
             match self
-                .send_chat(deadline, messages.clone(), tools, max_tokens)
+                .send_chat(deadline, messages.clone(), tools, max_completion_tokens)
                 .await
             {
                 Ok(response) => {
@@ -208,9 +213,14 @@ impl LlmClient {
         deadline: Deadline,
         messages: Arc<Vec<ChatMessage>>,
         tools: &[Value],
-        max_tokens: Option<u32>,
+        max_completion_tokens: Option<u32>,
     ) -> Result<reqwest::Response, (AgentError, Option<Duration>)> {
-        let body = PromptBody::new(&self.config.llm_model, messages, tools, max_tokens);
+        let body = PromptBody::new(
+            &self.config.llm_model,
+            messages,
+            tools,
+            max_completion_tokens,
+        );
         let mut request = self
             .http
             .post(self.config.chat_completions_url())
@@ -279,10 +289,10 @@ impl LlmClient {
         &self,
         deadline: Deadline,
         messages: Vec<ChatMessage>,
-        max_tokens: u32,
+        max_completion_tokens: u32,
     ) -> Result<String, AgentError> {
         let mut stream = self
-            .stream_chat_with(deadline, messages, &[], Some(max_tokens))
+            .stream_chat_with(deadline, messages, &[], Some(max_completion_tokens))
             .await?;
         let mut text = String::new();
         while let Some(item) = stream.next().await {
@@ -373,7 +383,7 @@ impl PromptBody {
         model: &str,
         messages: Arc<Vec<ChatMessage>>,
         tools: &[Value],
-        max_tokens: Option<u32>,
+        max_completion_tokens: Option<u32>,
     ) -> Self {
         let model = serde_json::to_string(model).unwrap_or_else(|_| "\"\"".to_string());
         let head = format!("{{\"model\":{model},\"messages\":[");
@@ -381,8 +391,8 @@ impl PromptBody {
         // simply leave the turn without billed counts.
         let mut tail =
             String::from("],\"stream\":true,\"stream_options\":{\"include_usage\":true}");
-        if let Some(max_tokens) = max_tokens {
-            tail.push_str(&format!(",\"max_tokens\":{max_tokens}"));
+        if let Some(limit) = max_completion_tokens {
+            tail.push_str(&format!(",\"max_completion_tokens\":{limit}"));
         }
         if !tools.is_empty() {
             tail.push_str(",\"tools\":");
@@ -578,7 +588,8 @@ fn deltas_from_chunk(chunk: &Value) -> Vec<LlmDelta> {
 /// cancellation interrupts the stream.
 struct SseState {
     bytes: Pin<Box<dyn Stream<Item = reqwest::Result<bytes::Bytes>> + Send>>,
-    buffer: String,
+    // HTTP chunks can split UTF-8 characters; decode only after framing a line.
+    buffer: BytesMut,
     pending: std::vec::IntoIter<LlmDelta>,
     finished: bool,
     deadline: Deadline,
@@ -594,7 +605,7 @@ impl SseState {
     ) -> Self {
         Self {
             bytes: Box::pin(bytes),
-            buffer: String::new(),
+            buffer: BytesMut::new(),
             pending: Vec::new().into_iter(),
             finished: false,
             deadline,
@@ -615,9 +626,9 @@ impl SseState {
         }
         loop {
             // 1. Serve complete lines already in the buffer.
-            if let Some(pos) = self.buffer.find('\n') {
-                let line: String = self.buffer.drain(..=pos).collect();
-                match process_line(&line) {
+            if let Some(pos) = self.buffer.iter().position(|&byte| byte == b'\n') {
+                let line = self.buffer.split_to(pos + 1);
+                match process_line(&String::from_utf8_lossy(&line)) {
                     Ok(LineAction::Ignore) => continue,
                     Ok(LineAction::Deltas(deltas)) => {
                         let mut iter = deltas.into_iter();
@@ -650,7 +661,7 @@ impl SseState {
             };
             match next {
                 Some(Ok(chunk)) => {
-                    self.buffer.push_str(&String::from_utf8_lossy(&chunk));
+                    self.buffer.extend_from_slice(&chunk);
                 }
                 Some(Err(err)) => return Some(Err(classify_transport(err))),
                 None => {
@@ -658,7 +669,7 @@ impl SseState {
                     // (blank/whitespace-only buffers parse as Ignore).
                     self.finished = true;
                     let rest = std::mem::take(&mut self.buffer);
-                    match process_line(&rest) {
+                    match process_line(&String::from_utf8_lossy(&rest)) {
                         Ok(LineAction::Deltas(deltas)) => {
                             let mut iter = deltas.into_iter();
                             if let Some(first) = iter.next() {
@@ -848,6 +859,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn multibyte_text_survives_split_network_chunks() {
+        let line = r#"data: {"choices":[{"delta":{"content":"中文🙂"},"finish_reason":"stop"}]}"#;
+        for suffix in ["\n\ndata: [DONE]", ""] {
+            let response = format!("{line}{suffix}");
+            // One byte per chunk splits every multibyte character, including
+            // when the provider closes without a final newline.
+            let chunks = response
+                .as_bytes()
+                .chunks(1)
+                .map(|chunk| Ok(Bytes::copy_from_slice(chunk)))
+                .collect::<Vec<_>>();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut state = SseState::new(futures::stream::iter(chunks), deadline);
+
+            assert_eq!(
+                state.next_item().await,
+                Some(Ok(LlmDelta::FinishReason(FinishReason::Stop)))
+            );
+            assert_eq!(
+                state.next_item().await,
+                Some(Ok(LlmDelta::Text("中文🙂".into())))
+            );
+            assert_eq!(state.next_item().await, None);
+        }
+    }
+
+    #[tokio::test]
     async fn done_without_trailing_newline_ends_the_stream_cleanly() {
         // Some providers close the connection right after `[DONE]` without a
         // final newline. It is still an explicit end, not a truncated stream.
@@ -874,7 +912,7 @@ mod tests {
         let value: Value = serde_json::from_slice(&bytes).expect("valid JSON body");
         assert_eq!(value["model"], json!("mock-model"));
         assert_eq!(value["stream"], json!(true));
-        assert_eq!(value["max_tokens"], json!(64));
+        assert_eq!(value["max_completion_tokens"], json!(64));
         assert_eq!(value["messages"].as_array().unwrap().len(), 3);
         assert_eq!(value["messages"][1]["content"], json!("hello"));
         assert_eq!(value["tools"][0]["function"]["name"], json!("bash"));

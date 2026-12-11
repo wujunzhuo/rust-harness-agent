@@ -760,12 +760,11 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
 
                 // This connection-scoped waiter can be aborted on disconnect.
                 // Its guard cancels the detached turn but never frees its slot.
-                let wait_token = token.clone();
-                let spawned = cx.spawn(async move {
-                    let mut cancel_guard = CancelOnDrop {
-                        token: wait_token,
-                        active: true,
-                    };
+                let mut cancel_guard = CancelOnDrop {
+                    token,
+                    active: true,
+                };
+                let _ = cx.spawn(async move {
                     let outcome = match outcome_rx.await {
                         Ok(outcome) => outcome,
                         Err(_) => Err(AgentError::Internal(
@@ -802,9 +801,6 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
                     }
                     Ok(())
                 });
-                if spawned.is_err() {
-                    // Dropping the waiter future fires its cancellation guard.
-                }
                 Ok(())
             },
             on_receive_request!(),

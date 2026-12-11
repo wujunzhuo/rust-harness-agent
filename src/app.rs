@@ -95,13 +95,18 @@ impl AppRegistry {
                     app: app.clone(),
                     message: "context_model_window must be positive".into(),
                 })?;
-            let max_output_tokens =
-                usize::try_from(row.context_max_output_tokens).map_err(|_| AppError::Invalid {
+            let max_output_tokens = i32::try_from(row.context_max_output_tokens)
+                .ok()
+                .filter(|&tokens| tokens > 0)
+                .ok_or_else(|| AppError::Invalid {
                     app: app.clone(),
-                    message: "context_max_output_tokens must be positive".into(),
-                })?;
+                    message: format!(
+                        "context_max_output_tokens must be between 1 and {}",
+                        i32::MAX
+                    ),
+                })? as usize;
             let reserved = max_output_tokens.saturating_add(limits.safety_margin_tokens);
-            if model_window == 0 || max_output_tokens == 0 || reserved >= model_window {
+            if reserved >= model_window {
                 return Err(AppError::Invalid {
                     app,
                     message: format!(

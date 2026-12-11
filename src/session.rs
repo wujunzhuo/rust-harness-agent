@@ -191,23 +191,36 @@ impl SessionRegistry {
             .allocate_seq(app_id, subject_id, session_id)
             .await
             .map_err(|err| SessionError::Storage(err.to_string()))?;
-        let stored = StoredMessage {
-            turn_id,
-            seq: seq as i64,
-            tokens: msg.tokens.map(|count| count as i64),
-            tokenizer: msg.tokenizer.map(|kind| kind.as_u8() as i64),
-            role: msg.role,
-            content: msg.content,
-            tool_calls: msg.tool_calls,
-            tool_call_id: msg.tool_call_id,
-            tool_name: msg.tool_name,
-            created_at: crate::store::utc_now(),
-            model,
-        };
+        let mut stored = stored_message(turn_id, msg, model);
+        stored.seq = seq as i64;
         self.store
             .append(app_id, subject_id, session_id, &stored)
             .await
             .map_err(|err| SessionError::Storage(err.to_string()))
+    }
+
+    /// Commit a tool request and every matching result together.
+    pub(crate) async fn append_tool_batch(
+        &self,
+        app_id: &str,
+        subject_id: &str,
+        session_id: &str,
+        turn_id: u64,
+        messages: Vec<(ChatMessage, Option<String>)>,
+    ) -> Result<(), SessionError> {
+        let stored = messages
+            .into_iter()
+            .map(|(msg, model)| stored_message(turn_id, msg, model))
+            .collect();
+        let committed = self
+            .store
+            .append_batch(app_id, subject_id, session_id, stored)
+            .await
+            .map_err(|err| SessionError::Storage(err.to_string()))?;
+        if !committed {
+            return Err(SessionError::NotFound(session_id.to_string()));
+        }
+        Ok(())
     }
 
     /// Clone of a session's full history, or `None` if it is unknown.
@@ -481,6 +494,22 @@ fn key(app_id: &str, subject_id: &str, session_id: &str) -> Key {
         subject_id.to_string(),
         session_id.to_string(),
     )
+}
+
+fn stored_message(turn_id: u64, msg: ChatMessage, model: Option<String>) -> StoredMessage {
+    StoredMessage {
+        turn_id,
+        seq: 0,
+        tokens: msg.tokens.map(|count| count as i64),
+        tokenizer: msg.tokenizer.map(|kind| kind.as_u8() as i64),
+        role: msg.role,
+        content: msg.content,
+        tool_calls: msg.tool_calls,
+        tool_call_id: msg.tool_call_id,
+        tool_name: msg.tool_name,
+        created_at: crate::store::utc_now(),
+        model,
+    }
 }
 
 fn decode_messages(messages: Vec<StoredMessage>) -> Option<Vec<ChatMessage>> {

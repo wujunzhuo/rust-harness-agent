@@ -38,7 +38,7 @@ use harness_agent::agent::{ServerCtx, build_agent};
 use harness_agent::api;
 use harness_agent::auth::{DEV_JWT_SECRET, issue_access_token, verify_access_token};
 use harness_agent::config::ServerLimits;
-use harness_agent::store::{AppRow, SqliteStore, Store};
+use harness_agent::store::{AppRow, MessageStore, SqliteStore, Store};
 
 // ---------------------------------------------------------------------------
 // Mock OpenAI-compatible LLM server
@@ -980,6 +980,101 @@ async fn cancel_interrupts_stream_and_reports_cancelled() {
 
 #[serial]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelling_parallel_tools_preserves_a_complete_batch_for_the_next_prompt() {
+    let (llm_base_url, mock) = start_mock_llm(vec![
+        Scripted::ToolCall {
+            calls: [
+                ("call_done", "echo finished-tool"),
+                ("call_interrupted", "sleep 30"),
+            ]
+            .map(|(id, command)| ScriptedCall {
+                id: id.into(),
+                name: "bash".into(),
+                arguments: json!({ "command": command }).to_string(),
+            })
+            .into(),
+            fragment_size: 8,
+        },
+        Scripted::Text {
+            chunks: vec!["continued".into()],
+            chunk_delay_ms: 0,
+        },
+    ])
+    .await;
+    let store = SqliteStore::memory();
+    seed_apps(
+        store.as_ref(),
+        vec![app_spec("test", TEST_API_KEY, &llm_base_url)],
+    )
+    .await;
+    let ws_url = start_acp_server(store.clone()).await;
+
+    connect_collecting(&ws_url, |cx, updates| {
+        Box::pin(async move {
+            let session_id = authenticate_and_new_session(&cx, TEST_API_KEY).await;
+            let prompt = cx.send_request(PromptRequest::new(
+                session_id.clone(),
+                vec![text_block("run both tools")],
+            ));
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while tool_call_updates(&updates, "call_done").is_empty() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("first tool should finish before cancellation");
+
+            let records = store
+                .list_by_session("test", "test-subject", &session_id.0)
+                .await
+                .unwrap();
+            assert_eq!(records.len(), 1, "no partial tool batch should be visible");
+            cx.send_notification(CancelNotification::new(session_id.clone()))?;
+            let response = tokio::time::timeout(Duration::from_secs(5), prompt.block_task())
+                .await
+                .expect("cancelled prompt should finish promptly")?;
+            assert_eq!(response.stop_reason, StopReason::Cancelled);
+
+            let continued = cx
+                .send_request(PromptRequest::new(session_id, vec![text_block("continue")]))
+                .block_task()
+                .await?;
+            assert_eq!(continued.stop_reason, StopReason::EndTurn);
+            Ok(())
+        })
+    })
+    .await;
+
+    let requests = mock.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    let messages = requests[1]["messages"].as_array().unwrap();
+    let batch_start = messages
+        .iter()
+        .position(|msg| msg["tool_calls"].is_array())
+        .unwrap();
+    let batch = &messages[batch_start..batch_start + 4];
+    for (index, id) in ["call_done", "call_interrupted"].into_iter().enumerate() {
+        assert_eq!(batch[0]["tool_calls"][index]["id"], id);
+        assert_eq!(batch[index + 1]["role"], "tool");
+        assert_eq!(batch[index + 1]["tool_call_id"], id);
+    }
+    assert!(
+        batch[1]["content"]
+            .as_str()
+            .unwrap()
+            .contains("finished-tool")
+    );
+    assert!(
+        batch[2]["content"]
+            .as_str()
+            .unwrap()
+            .contains("result unknown")
+    );
+    assert_eq!(batch[3]["role"], "user");
+}
+
+#[serial]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn in_band_error_chunk_is_reported_as_provider_error() {
     // Some providers fail *inside* a 200-OK SSE stream with {"error": ...}.
     // Ignoring it would surface as an empty "successful" reply.
@@ -1323,6 +1418,10 @@ async fn tool_calls_are_executed_and_fed_back() {
         2,
         "tool call must trigger a second LLM call"
     );
+    for request in requests.iter() {
+        assert_eq!(request["max_completion_tokens"], json!(4_096));
+        assert!(request.get("max_tokens").is_none());
+    }
 
     // First request advertised the built-in tools (sorted by name).
     let tools = requests[0]["tools"].as_array().unwrap();
@@ -1489,7 +1588,7 @@ async fn context_compression_summarizes_old_turns_into_a_checkpoint() {
     .await;
     let mut spec = app_spec("test", TEST_API_KEY, &llm_base_url);
     spec.context_model_window = 4_096;
-    spec.context_max_output_tokens = 256;
+    spec.context_max_output_tokens = 768;
     let store = SqliteStore::memory();
     seed_apps(store.as_ref(), vec![spec]).await;
     let limits = ServerLimits {
@@ -1544,10 +1643,14 @@ async fn context_compression_summarizes_old_turns_into_a_checkpoint() {
 
     let requests = env.mock.requests.lock().unwrap();
     assert_eq!(requests.len(), 4, "chat, summary, chat, chat");
+    for request in [&requests[0], &requests[2], &requests[3]] {
+        assert_eq!(request["max_completion_tokens"], json!(768));
+    }
 
     // The middle request is the summarization call: no tools, bounded output.
     let summary = &requests[1];
-    assert_eq!(summary["max_tokens"], json!(100));
+    assert_eq!(summary["max_completion_tokens"], json!(100));
+    assert!(summary.get("max_tokens").is_none());
     assert!(summary["tools"].is_null());
     let summary_messages = summary["messages"].as_array().unwrap();
     assert_eq!(summary_messages[0]["role"], json!("system"));
@@ -2279,7 +2382,7 @@ async fn chat_completion_endpoint_is_openai_compatible() {
         .json(&json!({
             "model": "any-model",
             "messages": [{ "role": "user", "content": "say hello" }],
-            "max_tokens": 32,
+            "max_completion_tokens": 32,
         }))
         .send()
         .await
@@ -2291,6 +2394,12 @@ async fn chat_completion_endpoint_is_openai_compatible() {
     assert_eq!(body["choices"][0]["message"]["content"], json!("Hello"));
     assert_eq!(body["choices"][0]["finish_reason"], json!("stop"));
     assert!(body["usage"]["total_tokens"].as_u64().unwrap() > 0);
+    {
+        let requests = env.mock.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0]["max_completion_tokens"], json!(32));
+        assert!(requests[0].get("max_tokens").is_none());
+    }
 
     let missing = client
         .post(&url)

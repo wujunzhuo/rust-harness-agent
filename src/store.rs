@@ -11,7 +11,7 @@
 //! (carried by the JWT and transparent to Rust), and `session_id` is the
 //! conversation. `SqliteStore` is the current implementation of both traits:
 //! one dedicated thread owns the `rusqlite::Connection` and consumes commands
-//! from a bounded channel. Writes are fire-and-forget but FIFO-ordered; reads
+//! from a bounded FIFO channel. Reads and writes that require confirmation
 //! carry oneshot replies. `close()` queues a shutdown command and joins the
 //! thread, draining everything sent before it. Turn and sequence numbers live
 //! in `session`, not in the message log, so recording messages never requires
@@ -200,6 +200,16 @@ pub trait MessageStore: Send + Sync {
 /// Composite handle used by the rest of the server.
 #[async_trait]
 pub trait Store: SessionStore + MessageStore {
+    /// Allocate consecutive sequence numbers and commit the whole batch, or
+    /// return `false` if the session no longer exists.
+    async fn append_batch(
+        &self,
+        app: &str,
+        subject: &str,
+        session: &str,
+        messages: Vec<StoredMessage>,
+    ) -> Result<bool>;
+
     /// Drain both stores. Messages close first so no session metadata is left
     /// committed without its records.
     async fn close(&self) -> Result<()>;
@@ -245,6 +255,13 @@ enum Command {
         subject: String,
         session: String,
         message: StoredMessage,
+    },
+    AppendBatch {
+        app: String,
+        subject: String,
+        session: String,
+        messages: Vec<StoredMessage>,
+        reply: oneshot::Sender<Result<bool>>,
     },
     AllocateTurn {
         app: String,
@@ -496,6 +513,23 @@ impl MessageStore for SqliteStore {
 
 #[async_trait]
 impl Store for SqliteStore {
+    async fn append_batch(
+        &self,
+        app: &str,
+        subject: &str,
+        session: &str,
+        messages: Vec<StoredMessage>,
+    ) -> Result<bool> {
+        self.read(|reply| Command::AppendBatch {
+            app: app.into(),
+            subject: subject.into(),
+            session: session.into(),
+            messages,
+            reply,
+        })
+        .await
+    }
+
     async fn close(&self) -> Result<()> {
         let handle = self.handle.lock().unwrap().take();
         if let Some(handle) = handle {
@@ -691,30 +725,38 @@ fn run(mut conn: Connection, mut rx: mpsc::Receiver<Command>) -> Result<()> {
                 session,
                 message,
             } => {
-                // Pure record write: no session metadata update and no
-                // aggregate over the message log.
-                conn.execute(
-                    "INSERT INTO message(app_id, subject_id, session_id, turn_id, seq, role,
-                                          content, tool_calls, tool_call_id, tool_name, created_at,
-                                          model, tokens, tokenizer)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
-                    params![
-                        app,
-                        subject,
-                        session,
-                        message.turn_id as i64,
-                        message.seq,
-                        message.role.as_str(),
-                        message.content,
-                        serde_json::to_string(&message.tool_calls)?,
-                        message.tool_call_id,
-                        message.tool_name,
-                        message.created_at,
-                        message.model,
-                        message.tokens,
-                        message.tokenizer,
-                    ],
-                )?;
+                insert_message(&conn, &app, &subject, &session, &message)?;
+            }
+            Command::AppendBatch {
+                app,
+                subject,
+                session,
+                mut messages,
+                reply,
+            } => {
+                let result = (|| -> Result<bool> {
+                    let tx = conn.transaction()?;
+                    let first_seq: Option<i64> = tx
+                        .query_row(
+                            "UPDATE session SET next_seq = next_seq + ?4
+                             WHERE app_id = ?1 AND subject_id = ?2 AND session_id = ?3
+                               AND deleted_at IS NULL
+                             RETURNING next_seq - ?4",
+                            params![app, subject, session, messages.len() as i64],
+                            |row| row.get(0),
+                        )
+                        .optional()?;
+                    let Some(first_seq) = first_seq else {
+                        return Ok(false);
+                    };
+                    for (offset, message) in messages.iter_mut().enumerate() {
+                        message.seq = first_seq + offset as i64;
+                        insert_message(&tx, &app, &subject, &session, message)?;
+                    }
+                    tx.commit()?;
+                    Ok(true)
+                })();
+                let _ = reply.send(result);
             }
             Command::AllocateTurn {
                 app,
@@ -855,6 +897,38 @@ fn run(mut conn: Connection, mut rx: mpsc::Receiver<Command>) -> Result<()> {
     Ok(())
 }
 
+fn insert_message(
+    conn: &Connection,
+    app: &str,
+    subject: &str,
+    session: &str,
+    message: &StoredMessage,
+) -> Result<()> {
+    conn.execute(
+        "INSERT INTO message(app_id, subject_id, session_id, turn_id, seq, role,
+                             content, tool_calls, tool_call_id, tool_name, created_at,
+                             model, tokens, tokenizer)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+        params![
+            app,
+            subject,
+            session,
+            message.turn_id as i64,
+            message.seq,
+            message.role.as_str(),
+            message.content,
+            serde_json::to_string(&message.tool_calls)?,
+            message.tool_call_id,
+            message.tool_name,
+            message.created_at,
+            message.model,
+            message.tokens,
+            message.tokenizer,
+        ],
+    )?;
+    Ok(())
+}
+
 /// Read message records in `seq` order. No session metadata is read here.
 fn list_messages(
     conn: &Connection,
@@ -943,6 +1017,37 @@ mod tests {
         assert_eq!(stamp.as_bytes()[10], b'T');
         assert_eq!(civil_from_days(0), (1970, 1, 1));
         assert_eq!(civil_from_days(20_454), (2026, 1, 1));
+    }
+
+    #[tokio::test]
+    async fn failed_batch_rolls_back_messages_and_sequence_allocation() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER fail_tool_result BEFORE INSERT ON message
+             WHEN NEW.role = 'tool'
+             BEGIN SELECT RAISE(ABORT, 'injected write failure'); END;",
+        )
+        .unwrap();
+        let store = SqliteStore::from_connection(conn).unwrap();
+        store.create(APP, SUBJECT, "s1").await.unwrap();
+        let batch = vec![
+            message(1, Role::Assistant, "calling a tool"),
+            message(1, Role::Tool, "result"),
+        ];
+        let error = store
+            .append_batch(APP, SUBJECT, "s1", batch)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("injected write failure"));
+        assert!(
+            store
+                .list_by_session(APP, SUBJECT, "s1")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(store.allocate_seq(APP, SUBJECT, "s1").await.unwrap(), 1);
     }
 
     #[tokio::test]

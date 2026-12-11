@@ -85,10 +85,13 @@ async fn create_app(config: ServerConfig, args: CreateAppArgs) -> Result<(), Box
     if args.model.trim().is_empty() || args.base_url.trim().is_empty() {
         return Err("model and base URL must not be empty".into());
     }
+    if args.max_output_tokens == 0 || i32::try_from(args.max_output_tokens).is_err() {
+        return Err(format!("max output tokens must be between 1 and {}", i32::MAX).into());
+    }
     let reserved = args
         .max_output_tokens
         .saturating_add(harness_agent::context::DEFAULT_SAFETY_MARGIN_TOKENS);
-    if args.model_window == 0 || args.max_output_tokens == 0 || reserved >= args.model_window {
+    if reserved >= args.model_window {
         return Err(format!(
             "model window ({}) must exceed max output tokens + safety margin ({reserved})",
             args.model_window

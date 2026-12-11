@@ -11,7 +11,7 @@
 //! `tool_call` / `tool_call_update` session updates, so client SDKs can
 //! render tool activity without any agent-specific protocol.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
 
 use futures::StreamExt;
@@ -101,6 +101,8 @@ impl TurnOutcome {
 
 /// Maximum tool calls accepted from one assistant response.
 const MAX_TOOL_CALLS_PER_RESPONSE: usize = 64;
+const INTERRUPTED_TOOL_RESULT: &str =
+    "turn cancelled; tool execution interrupted or skipped, result unknown";
 
 /// Attach an exact token count so the store can persist it and later prompt
 /// assembly can reuse it instead of re-encoding the message.
@@ -135,9 +137,8 @@ enum StreamEnd {
 /// (cancellation-induced exceptions are swallowed and reported as
 /// `stopReason: "cancelled"`).
 ///
-/// Partial assistant output from a cancelled or failed turn is *not*
-/// appended to the session history; the user message stays as the last
-/// entry, so the next prompt continues cleanly.
+/// Partial model streams are not appended. A tool batch is persisted only
+/// with a matching result for every call, including interrupted calls.
 ///
 /// All per-app state (LLM client, config, tool registry) travels in `bound`,
 /// resolved from the config file when the connection authenticated; sessions
@@ -359,34 +360,22 @@ pub async fn run_turn(
             ));
         }
 
-        // Record the assistant message that requested the tools, then run
-        // each call and feed the results back for another iteration.
+        // Run the calls, then commit the request and all results together.
+        let mut call_ids = HashSet::new();
         let calls: Vec<ToolCallRequest> = tool_calls
             .into_values()
             .map(|call| ToolCallRequest {
-                id: if call.id.is_empty() {
-                    format!("call_{}", Uuid::now_v7().simple())
-                } else {
+                id: if !call.id.is_empty() && call_ids.insert(call.id.clone()) {
                     call.id
+                } else {
+                    let id = format!("call_{}", Uuid::now_v7().simple());
+                    call_ids.insert(id.clone());
+                    id
                 },
                 name: call.name,
                 arguments: call.arguments,
             })
             .collect();
-        sessions
-            .append_with_model(
-                app_id,
-                subject_id,
-                &session_id.0,
-                turn_id,
-                counted(
-                    ChatMessage::assistant_with_tool_calls(content, calls.clone()),
-                    &counter,
-                ),
-                response_model,
-            )
-            .await?;
-
         // Calls run in parallel up to the app-wide semaphore limit. Each is
         // bounded by its timeout and cooperatively stopped on turn cancellation.
         let outcomes = run_tool_calls(
@@ -398,9 +387,14 @@ pub async fn run_turn(
             bound.state.config.tool_timeout,
         )
         .await;
-        if token.is_cancelled() {
-            return Ok(TurnOutcome::Cancelled.into());
-        }
+        let mut batch = Vec::with_capacity(calls.len() + 1);
+        batch.push((
+            counted(
+                ChatMessage::assistant_with_tool_calls(content, calls.clone()),
+                &counter,
+            ),
+            response_model,
+        ));
         for (call, outcome) in calls.iter().zip(outcomes) {
             let message = match outcome {
                 Ok(result) => ChatMessage::tool(&call.id, &call.name, result.text),
@@ -408,16 +402,13 @@ pub async fn run_turn(
                     ChatMessage::tool(&call.id, &call.name, format!("error: {message}"))
                 }
             };
-            sessions
-                .append_with_model(
-                    app_id,
-                    subject_id,
-                    &session_id.0,
-                    turn_id,
-                    counted(message, &counter),
-                    Some(request_model.clone()),
-                )
-                .await?;
+            batch.push((counted(message, &counter), Some(request_model.clone())));
+        }
+        sessions
+            .append_tool_batch(app_id, subject_id, &session_id.0, turn_id, batch)
+            .await?;
+        if token.is_cancelled() {
+            return Ok(TurnOutcome::Cancelled.into());
         }
     }
 
@@ -439,8 +430,8 @@ const TITLE_MAX_CHARS: usize = 80;
 /// update (status `in_progress`) and reported as it finishes with a
 /// `tool_call_update` (completed/failed, text or diff content).
 ///
-/// A cancelled turn emits no completion updates — the `stopReason` answer is
-/// the cancellation signal — and its results are discarded by the caller.
+/// After cancellation, `stopReason` is the client signal; results are still
+/// returned for persistence, with an error for each interrupted call.
 async fn run_tool_calls(
     cx: &ConnectionTo<Client>,
     app: &AppContext,
@@ -497,8 +488,7 @@ where
 
 /// Execute a single tool call under the per-tool timeout.
 ///
-/// Timeout expiry (and turn cancellation) drops the `execute` future; for
-/// `bash` that kills the child process via `kill_on_drop`.
+/// Timeout and cancellation signal the backend and wait for its cleanup.
 async fn execute_one(
     app: &AppContext,
     call: &ToolCallRequest,
@@ -512,7 +502,7 @@ async fn execute_one(
     let child_token = cancellation.child_token();
     let permit = tokio::select! {
         biased;
-        _ = cancellation.cancelled() => return Err("turn cancelled".into()),
+        _ = cancellation.cancelled() => return Err(INTERRUPTED_TOOL_RESULT.into()),
         permit = app.tool_semaphore.clone().acquire_owned() => {
             permit.map_err(|_| "tool execution limit is closed".to_string())?
         }
@@ -526,7 +516,7 @@ async fn execute_one(
         _ = cancellation.cancelled() => {
             child_token.cancel();
             let _ = execution.await;
-            Err("turn cancelled".to_string())
+            Err(INTERRUPTED_TOOL_RESULT.into())
         }
         result = &mut execution => result,
         _ = &mut deadline => {

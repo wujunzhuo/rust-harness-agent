@@ -8,6 +8,7 @@
 //! on cancel and timeout.
 
 use std::process::Stdio;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use tokio::io::AsyncReadExt;
@@ -40,6 +41,26 @@ pub trait ExecutionBackend: Send + Sync {
 #[derive(Debug, Default)]
 pub struct SubprocessBackend;
 
+#[cfg(unix)]
+struct ProcessGroup(Option<u32>);
+
+#[cfg(unix)]
+impl ProcessGroup {
+    fn kill(&mut self) {
+        if let Some(pid) = self.0.take() {
+            // SAFETY: bash was started as leader of its own process group.
+            unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGKILL) };
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ProcessGroup {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
 #[async_trait]
 impl ExecutionBackend for SubprocessBackend {
     async fn execute(
@@ -47,6 +68,9 @@ impl ExecutionBackend for SubprocessBackend {
         command: &str,
         cancellation: &CancellationToken,
     ) -> Result<ExecutionOutput, String> {
+        if cancellation.is_cancelled() {
+            return Err("execution cancelled".into());
+        }
         // One fresh workspace per call, removed on return (including cancel).
         let workdir =
             tempfile::tempdir().map_err(|err| format!("failed to create workdir: {err}"))?;
@@ -64,50 +88,59 @@ impl ExecutionBackend for SubprocessBackend {
         let mut child = command_builder
             .spawn()
             .map_err(|e| format!("failed to start bash: {e}"))?;
-        let process_id = child.id();
-        #[cfg(not(unix))]
-        let _process_id = process_id;
+        #[cfg(unix)]
+        let mut group = ProcessGroup(child.id());
         let mut stdout = child.stdout.take().ok_or("bash stdout was not piped")?;
         let mut stderr = child.stderr.take().ok_or("bash stderr was not piped")?;
-        let stdout_task = tokio::spawn(async move {
-            let mut bytes = Vec::new();
-            stdout.read_to_end(&mut bytes).await.map(|_| bytes)
-        });
-        let stderr_task = tokio::spawn(async move {
-            let mut bytes = Vec::new();
-            stderr.read_to_end(&mut bytes).await.map(|_| bytes)
-        });
+        let mut stdout_bytes = Vec::new();
+        let mut stderr_bytes = Vec::new();
 
-        let status = tokio::select! {
-            result = child.wait() => result.map_err(|e| format!("failed to wait for bash: {e}"))?,
-            _ = cancellation.cancelled() => {
+        let outcome = tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => None,
+            result = async {
+                tokio::try_join!(
+                    async {
+                        let status = child.wait().await
+                            .map_err(|e| format!("failed to wait for bash: {e}"))?;
+                        // Background work in this group must not outlive bash,
+                        // even if it has already closed its output pipes.
+                        #[cfg(unix)]
+                        group.kill();
+                        Ok(status)
+                    },
+                    async {
+                        stdout.read_to_end(&mut stdout_bytes).await
+                            .map_err(|e| format!("failed to read bash stdout: {e}"))
+                    },
+                    async {
+                        stderr.read_to_end(&mut stderr_bytes).await
+                            .map_err(|e| format!("failed to read bash stderr: {e}"))
+                    },
+                )
+            } => Some(result),
+        };
+        let status = match outcome {
+            Some(Ok((status, _, _))) => status,
+            failed => {
                 #[cfg(unix)]
-                if let Some(pid) = process_id {
-                    // SAFETY: signal the process group created for this command.
-                    unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
-                }
-                #[cfg(not(unix))]
+                group.kill();
                 let _ = child.start_kill();
-                // Do not release the session turn until the shell has exited.
-                let _ = child.wait().await;
-                stdout_task.abort();
-                stderr_task.abort();
-                return Err("execution cancelled".into());
+                drop((stdout, stderr));
+                // Reap the shell when possible without stalling the turn if
+                // the OS cannot finish terminating it promptly.
+                let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+                return Err(match failed {
+                    Some(Err(err)) => err,
+                    _ => "execution cancelled".into(),
+                });
             }
         };
-        let stdout = stdout_task
-            .await
-            .map_err(|e| format!("failed to collect bash stdout: {e}"))?
-            .map_err(|e| format!("failed to read bash stdout: {e}"))?;
-        let stderr = stderr_task
-            .await
-            .map_err(|e| format!("failed to collect bash stderr: {e}"))?
-            .map_err(|e| format!("failed to read bash stderr: {e}"))?;
 
         Ok(ExecutionOutput {
             exit_code: status.code(),
-            stdout: String::from_utf8_lossy(&stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&stderr).into_owned(),
+            stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
+            stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
         })
     }
 }
@@ -115,7 +148,6 @@ impl ExecutionBackend for SubprocessBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
     #[tokio::test]
     async fn subprocess_backend_creates_a_workspace_per_call() {
@@ -146,5 +178,23 @@ mod tests {
             .expect("cancelled subprocess should stop promptly")
             .unwrap();
         assert!(result.unwrap_err().contains("cancelled"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn subprocess_backend_stops_background_work_when_bash_exits() {
+        let output = tokio::time::timeout(
+            Duration::from_secs(2),
+            SubprocessBackend.execute(
+                "sleep 30 & echo foreground; echo diagnostic >&2; exit 7",
+                &CancellationToken::new(),
+            ),
+        )
+        .await
+        .expect("background process must not keep the output pipes open")
+        .unwrap();
+        assert_eq!(output.exit_code, Some(7));
+        assert_eq!(output.stdout, "foreground\n");
+        assert_eq!(output.stderr, "diagnostic\n");
     }
 }

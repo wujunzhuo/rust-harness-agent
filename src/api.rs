@@ -123,8 +123,8 @@ struct ChatCompletionRequest {
     #[serde(rename = "model", default)]
     _model: Option<String>,
     messages: Vec<CompletionMessage>,
-    #[serde(default, rename = "max_tokens")]
-    max_tokens: Option<u32>,
+    #[serde(default, alias = "max_tokens")]
+    max_completion_tokens: Option<u32>,
 }
 
 #[derive(Debug, Serialize)]
@@ -220,8 +220,8 @@ async fn chat_completion(
     let Some(app) = registry.find_by_id(&claims.app_id) else {
         return error(StatusCode::UNAUTHORIZED, "unknown_app");
     };
-    let max_tokens = body
-        .max_tokens
+    let max_completion_tokens = body
+        .max_completion_tokens
         .unwrap_or(LLM_MAX_OUTPUT_TOKENS)
         .min(LLM_MAX_OUTPUT_TOKENS);
     let llm = LlmClient::new(&app.config);
@@ -229,7 +229,7 @@ async fn chat_completion(
         .complete(
             tokio::time::Instant::now() + LLM_DEADLINE,
             messages,
-            max_tokens,
+            max_completion_tokens,
         )
         .await
     {

@@ -795,7 +795,7 @@ async function ensureTitle(sid, firstMessage) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         messages: [{ role: "user", content: prompt }],
-        max_tokens: 64,
+        max_completion_tokens: 64,
       }),
     });
     if (!res.ok) return;

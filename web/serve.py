@@ -9,7 +9,7 @@ The ACP WebSocket URL is given to the page by GET /api/config, so the browser
 never needs an address field.
 
 The app's API key is a tenant secret: it is supplied to THIS PROCESS only
-(--app-key or APP_API_KEY) and is never sent to the browser. The browser calls
+(--app-key) and is never sent to the browser. The browser calls
 GET /api/access_token on this server; this server exchanges the app key plus the
 browser's opaque ``subject`` (a persistent cookie) for a JWT by calling the
 Rust service's POST /api/access_token, then returns only that JWT to the page.
@@ -21,7 +21,6 @@ the body to the Rust service, so the browser needs no credentials or CORS.
 
 import argparse
 import json
-import os
 import threading
 import time
 import urllib.error
@@ -202,29 +201,29 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--host",
-        default=os.environ.get("HOST", "127.0.0.1"),
-        help="listen address (or HOST env var; default 127.0.0.1)",
+        default="127.0.0.1",
+        help="listen address (default 127.0.0.1)",
     )
     parser.add_argument(
         "--port",
         type=int,
-        default=int(os.environ.get("PORT", "8000")),
-        help="listen port (or PORT env var; default 8000)",
+        default=8000,
+        help="listen port (default 8000)",
     )
     parser.add_argument(
         "--app-key",
-        default=os.environ.get("APP_API_KEY", ""),
-        help="tenant app API key (or APP_API_KEY env var); never sent to browsers",
+        default="",
+        help="tenant app API key; never sent to browsers",
     )
     parser.add_argument(
         "--api-url",
-        default=os.environ.get("API_URL", "http://127.0.0.1:8080"),
-        help="base URL of the agent API service (or API_URL env var)",
+        default="http://127.0.0.1:8080",
+        help="base URL of the agent API service",
     )
     parser.add_argument(
         "--ws-url",
-        default=os.environ.get("WS_URL", "ws://127.0.0.1:8080/acp"),
-        help="ACP WebSocket URL handed to the browser (or WS_URL env var)",
+        default="ws://127.0.0.1:8080/acp",
+        help="ACP WebSocket URL handed to the browser",
     )
     args = parser.parse_args()
     global app_key, api_url, ws_url
@@ -232,7 +231,7 @@ def main():
     api_url = args.api_url.rstrip("/")
     ws_url = args.ws_url
     if not app_key:
-        parser.error("an app API key is required: pass --app-key or set APP_API_KEY")
+        parser.error("an app API key is required: pass --app-key")
 
     server = ThreadingHTTPServer((args.host, args.port), DemoHandler)
     print(

@@ -119,6 +119,7 @@ fn from_row(row: AppRow, limits: &ServerLimits) -> Result<LoadedApp, AppError> {
         llm_model: row.llm_model,
         llm_timeout: limits.llm_timeout,
         tool_timeout: limits.tool_timeout,
+        turn_timeout: limits.turn_timeout,
         context: ContextConfig {
             model_window,
             max_output_tokens,

@@ -30,6 +30,9 @@ pub const DEFAULT_JWT_TTL_SECS: u64 = 604_800;
 pub const LLM_TIMEOUT_SECS: u64 = 120;
 /// Server-enforced deadline for one tool call.
 pub const TOOL_TIMEOUT_SECS: u64 = 120;
+/// Server-enforced deadline for an entire user turn, including prompt
+/// assembly, queued tools and every LLM round-trip.
+pub const TURN_TIMEOUT_SECS: u64 = 600;
 /// Upper bound on LLM round-trips inside one user turn.
 pub const DEFAULT_MAX_TOOL_ITERATIONS: usize = 32;
 /// Maximum concurrent tool executions per app.
@@ -41,6 +44,7 @@ pub const DEFAULT_MAX_CONCURRENT_TOOL_CALLS: usize = 4;
 pub struct ServerLimits {
     pub llm_timeout: Duration,
     pub tool_timeout: Duration,
+    pub turn_timeout: Duration,
     pub max_tool_iterations: usize,
     pub max_concurrent_tool_calls: usize,
     pub safety_margin_tokens: usize,
@@ -58,6 +62,7 @@ impl Default for ServerLimits {
         Self {
             llm_timeout: Duration::from_secs(LLM_TIMEOUT_SECS),
             tool_timeout: Duration::from_secs(TOOL_TIMEOUT_SECS),
+            turn_timeout: Duration::from_secs(TURN_TIMEOUT_SECS),
             max_tool_iterations: DEFAULT_MAX_TOOL_ITERATIONS,
             max_concurrent_tool_calls: DEFAULT_MAX_CONCURRENT_TOOL_CALLS,
             safety_margin_tokens: crate::context::DEFAULT_SAFETY_MARGIN_TOKENS,
@@ -190,9 +195,12 @@ pub struct AppConfig {
     pub llm_model: String,
     /// Overall deadline for one streaming LLM request.
     pub llm_timeout: Duration,
-    /// Per-tool-call deadline: a call exceeding it is killed (bash children
-    /// included) and its error fed back to the model.
+    /// Per-tool-call deadline: a call exceeding it (including time spent
+    /// waiting for a concurrency slot) is killed and its error fed back.
     pub tool_timeout: Duration,
+    /// Absolute deadline for the whole turn, from prompt assembly to the final
+    /// answer. Every phase is capped by it.
+    pub turn_timeout: Duration,
     /// Context window policy: exact token budget, compression thresholds
     /// and summary checkpointing.
     pub context: ContextConfig,
@@ -292,6 +300,7 @@ jwtTtlSecs: 3600
             llm_model: "test-model".into(),
             llm_timeout: Duration::from_secs(120),
             tool_timeout: Duration::from_secs(120),
+            turn_timeout: Duration::from_secs(600),
             context: ContextConfig::default(),
             system_prompt: DEFAULT_SYSTEM_PROMPT.to_string(),
             max_tool_iterations: DEFAULT_MAX_TOOL_ITERATIONS,

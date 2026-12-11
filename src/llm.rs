@@ -1019,6 +1019,7 @@ mod tests {
             llm_model: "test-model".into(),
             llm_timeout: Duration::from_secs(60),
             tool_timeout: Duration::from_secs(60),
+            turn_timeout: Duration::from_secs(300),
             context: crate::context::ContextConfig::default(),
             system_prompt: String::new(),
             max_tool_iterations: 1,

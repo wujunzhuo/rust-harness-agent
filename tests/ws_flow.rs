@@ -1421,6 +1421,43 @@ async fn llm_timeout_covers_response_headers() {
 
 #[serial]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn turn_deadline_caps_a_slow_streaming_reply() {
+    // Each LLM call would fit its own 120s timeout; the whole turn only has
+    // 700ms, so the slow stream must be cut off at that absolute deadline.
+    let (llm_base_url, _mock) = start_mock_llm(vec![Scripted::Text {
+        chunks: vec!["slow ".into(); 100],
+        chunk_delay_ms: 200,
+    }])
+    .await;
+    let store = SqliteStore::memory();
+    seed_apps(
+        store.as_ref(),
+        vec![app_spec("test", TEST_API_KEY, &llm_base_url)],
+    )
+    .await;
+    let limits = ServerLimits {
+        turn_timeout: Duration::from_millis(700),
+        ..ServerLimits::default()
+    };
+    let ws_url = start_acp_server_with_limits(store, limits).await;
+
+    connect_collecting(&ws_url, |cx, _updates| {
+        Box::pin(async move {
+            let session_id = authenticate_and_new_session(&cx, TEST_API_KEY).await;
+            let error = cx
+                .send_request(PromptRequest::new(session_id, vec![text_block("hi")]))
+                .block_task()
+                .await
+                .unwrap_err();
+            assert_eq!(error.data.unwrap()["reason"], "timeout");
+            Ok(())
+        })
+    })
+    .await;
+}
+
+#[serial]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tool_calls_are_executed_and_fed_back() {
     // The built-in `bash` tool runs server-side in the session's temporary
     // working directory; its stdout is fed back to the model.

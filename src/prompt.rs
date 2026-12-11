@@ -548,6 +548,7 @@ mod tests {
             llm_model: "test-model".into(),
             llm_timeout: Duration::from_secs(5),
             tool_timeout: Duration::from_secs(5),
+            turn_timeout: Duration::from_secs(30),
             context: ContextConfig::default(),
             system_prompt: String::new(),
             max_tool_iterations: 1,

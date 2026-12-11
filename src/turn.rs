@@ -12,10 +12,10 @@
 //! render tool activity without any agent-specific protocol.
 
 use std::collections::{BTreeMap, HashSet};
-use std::time::Duration;
 
 use futures::StreamExt;
 use futures::future::join_all;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 use uuid::Uuid;
@@ -156,6 +156,9 @@ pub async fn run_turn(
     token: CancellationToken,
 ) -> Result<TurnResult, AgentError> {
     let app_id = bound.app_id.as_str();
+    // One absolute budget for the whole turn. Each phase (prompt assembly,
+    // LLM calls, semaphore queue and tool execution) is capped by it.
+    let turn_deadline = Instant::now() + bound.state.config.turn_timeout;
     let request_model = bound.state.llm.model().to_string();
     // Provider-reported usage is per LLM call; a tool loop makes several.
     let mut usage_totals: Option<(u64, u64, u64)> = None;
@@ -189,21 +192,32 @@ pub async fn run_turn(
         if token.is_cancelled() {
             return Ok(TurnOutcome::Cancelled.into());
         }
+        if Instant::now() >= turn_deadline {
+            return Err(AgentError::Timeout);
+        }
 
         // Exact budget, tool-result elision, summary checkpoint, hard trim.
-        let prepared = build_prompt(
-            context_cfg,
-            &bound.state.config.system_prompt,
-            tool_tokens,
-            &bound.state.llm,
-            bound.state.config.llm_timeout,
-            sessions,
-            app_id,
-            subject_id,
-            &session_id.0,
-            &token,
+        let prepared = tokio::time::timeout_at(
+            turn_deadline,
+            build_prompt(
+                context_cfg,
+                &bound.state.config.system_prompt,
+                tool_tokens,
+                &bound.state.llm,
+                bound
+                    .state
+                    .config
+                    .llm_timeout
+                    .min(turn_deadline.saturating_duration_since(Instant::now())),
+                sessions,
+                app_id,
+                subject_id,
+                &session_id.0,
+                &token,
+            ),
         )
-        .await?;
+        .await
+        .map_err(|_| AgentError::Timeout)??;
         let llm_messages = match prepared {
             Prepared::Prompt {
                 messages,
@@ -229,7 +243,7 @@ pub async fn run_turn(
         // One absolute deadline for this LLM call: it starts before `send()`
         // and is carried through headers and the whole stream, so a slow
         // provider cannot spend the budget before the first byte arrives.
-        let deadline = tokio::time::Instant::now() + bound.state.config.llm_timeout;
+        let deadline = turn_deadline.min(Instant::now() + bound.state.config.llm_timeout);
         // Opening the HTTP stream (including waiting for headers) races
         // cancellation as well.
         let mut stream = tokio::select! {
@@ -360,17 +374,11 @@ pub async fn run_turn(
                 arguments: call.arguments,
             })
             .collect();
-        // Calls run in parallel up to the app-wide semaphore limit. Each is
-        // bounded by its timeout and cooperatively stopped on turn cancellation.
-        let outcomes = run_tool_calls(
-            cx,
-            &ctx,
-            &session_id,
-            &calls,
-            &token,
-            bound.state.config.tool_timeout,
-        )
-        .await;
+        // Calls run in parallel up to the app-wide semaphore limit. The same
+        // absolute deadline covers queueing and execution, and cancellation
+        // stops them cooperatively.
+        let tool_deadline = turn_deadline.min(Instant::now() + bound.state.config.tool_timeout);
+        let outcomes = run_tool_calls(cx, &ctx, &session_id, &calls, &token, tool_deadline).await;
         let mut batch = Vec::with_capacity(calls.len() + 1);
         batch.push((
             counted(
@@ -422,7 +430,7 @@ async fn run_tool_calls(
     session_id: &SessionId,
     calls: &[ToolCallRequest],
     token: &CancellationToken,
-    timeout: Duration,
+    deadline: Instant,
 ) -> Vec<Result<ToolResult, String>> {
     for call in calls {
         send_tool_call_started(cx, session_id, call);
@@ -435,12 +443,13 @@ async fn run_tool_calls(
     let on_result = move |call: &ToolCallRequest, result: &Result<ToolResult, String>| {
         send_tool_call_finished(&notify_cx, &notify_session, call, result);
     };
-    execute_tool_calls(app, calls, token, timeout, on_result).await
+    execute_tool_calls(app, calls, token, deadline, on_result).await
 }
 
 /// Fan out independent tool calls, bounded by the app semaphore and racing cancellation.
 ///
-/// Each call is executed under `timeout` (see [`execute_one`]). `on_result`
+/// Each call is bounded by one absolute `deadline`, including queue time
+/// (see [`execute_one`]). `on_result`
 /// is invoked per call as it finishes — unless the turn was cancelled, in
 /// which case no callbacks fire — and is cloned into every task, so it must
 /// be `Clone + Send`.
@@ -448,7 +457,7 @@ async fn execute_tool_calls<F>(
     app: &AppContext,
     calls: &[ToolCallRequest],
     token: &CancellationToken,
-    timeout: Duration,
+    deadline: Instant,
     on_result: F,
 ) -> Vec<Result<ToolResult, String>>
 where
@@ -460,7 +469,7 @@ where
         let token = token.clone();
         let on_result = on_result.clone();
         async move {
-            let result = execute_one(&app, &call, timeout, &token).await;
+            let result = execute_one(&app, &call, deadline, &token).await;
             if !token.is_cancelled() {
                 on_result(&call, &result);
             }
@@ -470,13 +479,13 @@ where
     join_all(futures).await
 }
 
-/// Execute a single tool call under the per-tool timeout.
-///
+/// Execute a single tool call under one absolute deadline. The deadline
+/// covers both waiting for a concurrency slot and running the tool itself.
 /// Timeout and cancellation signal the backend and wait for its cleanup.
 async fn execute_one(
     app: &AppContext,
     call: &ToolCallRequest,
-    timeout: Duration,
+    deadline: Instant,
     cancellation: &CancellationToken,
 ) -> Result<ToolResult, String> {
     let arguments = parse_arguments(&call.arguments)?;
@@ -484,17 +493,18 @@ async fn execute_one(
         return Err(format!("unknown tool '{}'", call.name));
     };
     let child_token = cancellation.child_token();
+    let timer = tokio::time::sleep_until(deadline);
+    tokio::pin!(timer);
     let permit = tokio::select! {
         biased;
         _ = cancellation.cancelled() => return Err(INTERRUPTED_TOOL_RESULT.into()),
+        _ = &mut timer => return Err(tool_timeout_message(call)),
         permit = app.tool_semaphore.clone().acquire_owned() => {
             permit.map_err(|_| "tool execution limit is closed".to_string())?
         }
     };
     let execution = tool.execute(arguments, app, &child_token);
     tokio::pin!(execution);
-    let deadline = tokio::time::sleep(timeout);
-    tokio::pin!(deadline);
     let result = tokio::select! {
         biased;
         _ = cancellation.cancelled() => {
@@ -503,14 +513,18 @@ async fn execute_one(
             Err(INTERRUPTED_TOOL_RESULT.into())
         }
         result = &mut execution => result,
-        _ = &mut deadline => {
+        _ = &mut timer => {
             child_token.cancel();
             let _ = execution.await;
-            Err(format!("tool '{}' timed out after {}s", call.name, timeout.as_secs()))
+            Err(tool_timeout_message(call))
         }
     };
     drop(permit);
     result
+}
+
+fn tool_timeout_message(call: &ToolCallRequest) -> String {
+    format!("tool '{}' timed out (including queue wait)", call.name)
 }
 
 /// Parse accumulated argument fragments. Empty arguments mean "no arguments"
@@ -662,6 +676,7 @@ mod tests {
     use crate::tool::ToolRegistry;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
 
     fn call(id: &str, name: &str, arguments: &str) -> ToolCallRequest {
         ToolCallRequest {
@@ -739,7 +754,7 @@ mod tests {
         let result = execute_one(
             &app,
             &call("c1", "echo", r#"{"message":"hi"}"#),
-            Duration::from_secs(5),
+            Instant::now() + Duration::from_secs(5),
             &CancellationToken::new(),
         )
         .await
@@ -753,7 +768,7 @@ mod tests {
         let err = execute_one(
             &app,
             &call("c1", "missing", "{}"),
-            Duration::from_secs(5),
+            Instant::now() + Duration::from_secs(5),
             &CancellationToken::new(),
         )
         .await
@@ -768,7 +783,7 @@ mod tests {
         let err = execute_one(
             &app,
             &call("c1", "echo", "{broken"),
-            Duration::from_secs(5),
+            Instant::now() + Duration::from_secs(5),
             &CancellationToken::new(),
         )
         .await
@@ -779,7 +794,7 @@ mod tests {
         let err = execute_one(
             &app,
             &call("c1", "echo", "  "),
-            Duration::from_secs(5),
+            Instant::now() + Duration::from_secs(5),
             &CancellationToken::new(),
         )
         .await
@@ -794,7 +809,7 @@ mod tests {
         let err = execute_one(
             &app,
             &call("c1", "sleep", "{}"),
-            Duration::from_millis(100),
+            Instant::now() + Duration::from_millis(100),
             &CancellationToken::new(),
         )
         .await
@@ -852,12 +867,34 @@ mod tests {
             &app,
             &calls,
             &CancellationToken::new(),
-            Duration::from_secs(3),
+            Instant::now() + Duration::from_secs(3),
             |_, _| {},
         )
         .await;
         assert!(outcomes.iter().all(Result::is_ok));
         assert_eq!(peak.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn queue_wait_counts_toward_the_tool_deadline() {
+        let base = app_with(SleepTool);
+        // No permits are ever released, so the call can only leave by timeout.
+        let app = AppContext::with_execution(
+            base.tools.clone(),
+            base.execution.clone(),
+            Arc::new(tokio::sync::Semaphore::new(0)),
+        );
+        let start = Instant::now();
+        let err = execute_one(
+            &app,
+            &call("c1", "sleep", "{}"),
+            Instant::now() + Duration::from_millis(100),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("timed out"), "{err}");
+        assert!(start.elapsed() < Duration::from_secs(2));
     }
 
     #[tokio::test]
@@ -901,7 +938,7 @@ mod tests {
             execute_one(
                 &task_app,
                 &call("c1", "cleanup", "{}"),
-                Duration::from_secs(3),
+                Instant::now() + Duration::from_secs(3),
                 &task_token,
             )
             .await
@@ -927,8 +964,14 @@ mod tests {
         let app = app_with(BarrierTool(barrier));
         let calls = vec![call("c1", "barrier", "{}"), call("c2", "barrier", "{}")];
         let token = CancellationToken::new();
-        let outcomes =
-            execute_tool_calls(&app, &calls, &token, Duration::from_secs(10), |_, _| {}).await;
+        let outcomes = execute_tool_calls(
+            &app,
+            &calls,
+            &token,
+            Instant::now() + Duration::from_secs(10),
+            |_, _| {},
+        )
+        .await;
         assert!(
             outcomes.iter().all(|outcome| outcome.is_ok()),
             "{outcomes:?}"
@@ -944,11 +987,16 @@ mod tests {
 
         let fired = Arc::new(AtomicUsize::new(0));
         let counter = fired.clone();
-        let outcomes =
-            execute_tool_calls(&app, &calls, &token, Duration::from_secs(5), move |_, _| {
+        let outcomes = execute_tool_calls(
+            &app,
+            &calls,
+            &token,
+            Instant::now() + Duration::from_secs(5),
+            move |_, _| {
                 counter.fetch_add(1, Ordering::SeqCst);
-            })
-            .await;
+            },
+        )
+        .await;
 
         assert!(outcomes.iter().all(|outcome| outcome.is_err()));
         assert_eq!(

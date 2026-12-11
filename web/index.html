@@ -891,7 +891,12 @@ async function attachToRecentOrCreate() {
       saveTab();
       return;
     } catch (_) {
-      sessions.delete(info.sessionId);   // taken or gone: try the next one
+      // Replay may have created this pane before failing: remove it too, and
+      // stop offering the dead session on the next reload.
+      if (s.pane) s.pane.remove();
+      sessions.delete(info.sessionId);
+      sessionInfos = sessionInfos.filter((item) => item.sessionId !== info.sessionId);
+      saveTab();
     }
   }
   const created = await request("session/new", { cwd: "/", mcpServers: [] });
@@ -945,9 +950,12 @@ async function switchSession(id) {
       await request("session/load", { sessionId: id, cwd: "/", mcpServers: [] });
       maybeTitleFromHistory(s);
     } catch (e) {
+      if (s.pane) s.pane.remove();
       sessions.delete(id);
+      sessionInfos = sessionInfos.filter((item) => item.sessionId !== id);
       addMsg("error", "切换会话失败：" + formatError(e));
       renderSessionList();
+      saveTab();
       return;
     }
   }
@@ -1050,6 +1058,9 @@ async function openConnection(reuse) {
         // server rebuilds each transcript; sessions held elsewhere are dropped.
         const failed = [];
         for (const old of [...sessions.values()]) {
+          // The replay rebuilds this transcript below: drop the old node first,
+          // or both panes stay in the DOM (and the stale one keeps `active`).
+          if (old.pane) old.pane.remove();
           const s = newSessionState(old.id, []);
           sessions.set(old.id, s);
           try {
@@ -1134,25 +1145,6 @@ function promptOnce(text, sid) {
     prompt: [{ type: "text", text }],
   });
 }
-async function recoverSession(text, reason) {
-  const previous = activeSessionId;
-  try {
-    await attachToRecentOrCreate();
-  } catch (_) {
-    addMsg("error", `原会话不可用（${reason}），且无法接入其他会话；请点击「＋」新建会话后重试。`);
-    return false;
-  }
-  if (!activeSessionId || activeSessionId === previous) {
-    addMsg("error", `原会话不可用（${reason}）；请点击「＋」新建会话后重试。`);
-    return false;
-  }
-  showActivePane();
-  renderSessionList();
-  addMsg("system", "原会话不可用，已接入另一个会话");
-  addMsg("user", text);
-  return true;
-}
-
 async function send() {
   const text = $("input").value.trim();
   if (!text || !activeSessionId || promptRunning || !ws || ws.readyState !== 1) return;
@@ -1182,10 +1174,22 @@ async function send() {
       res = await promptOnce(text, sid);
     } catch (e) {
       const reason = e && e.data && e.data.reason;
-      if (reason !== "session_not_found" && reason !== "session_in_use") throw e;
-      if (!(await recoverSession(text, reason))) return;
-      runningSessionId = activeSessionId;
-      res = await promptOnce(text, activeSessionId);
+      if (reason === "session_not_found" || reason === "session_in_use") {
+        // Never move the user's text to another session behind their back:
+        // report the failure in the original pane and let them choose one.
+        flushTranscript(s);
+        finishThoughts(s);
+        addMsg(
+          "error",
+          reason === "session_in_use"
+            ? "该会话正在被其他连接使用；请接入其他会话或新建会话后重试。"
+            : "该会话已不可用；请接入其他会话或新建会话后重试。",
+          s
+        );
+        fetchSessionInfos().catch(() => {});
+        return;
+      }
+      throw e;
     }
     finishAssistant(res, sessions.get(runningSessionId || sid));
   } catch (e) {

@@ -15,6 +15,11 @@ use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
+/// Max bytes retained from each captured stream. Producers that write more
+/// are stopped early so one command cannot exhaust the shared process's memory;
+/// the builtin tool still trims the text to 32k chars for the model.
+const MAX_CAPTURE_BYTES: u64 = 256 * 1024;
+
 /// Normalized result of a command execution.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExecutionOutput {
@@ -94,34 +99,75 @@ impl ExecutionBackend for SubprocessBackend {
         let mut stderr = child.stderr.take().ok_or("bash stderr was not piped")?;
         let mut stdout_bytes = Vec::new();
         let mut stderr_bytes = Vec::new();
+        // Take at most the cap: a huge producer must not grow these buffers
+        // without bound before the tool's character truncation ever runs.
+        let mut stdout_take = (&mut stdout).take(MAX_CAPTURE_BYTES);
+        let mut stderr_take = (&mut stderr).take(MAX_CAPTURE_BYTES);
+        let mut stdout_read = Box::pin(stdout_take.read_to_end(&mut stdout_bytes));
+        let mut stderr_read = Box::pin(stderr_take.read_to_end(&mut stderr_bytes));
 
         let outcome = tokio::select! {
             biased;
             _ = cancellation.cancelled() => None,
             result = async {
-                tokio::try_join!(
-                    async {
-                        let status = child.wait().await
-                            .map_err(|e| format!("failed to wait for bash: {e}"))?;
-                        // Background work in this group must not outlive bash,
-                        // even if it has already closed its output pipes.
+                let mut stdout_done = false;
+                let mut stderr_done = false;
+                let mut capped = false;
+                let mut killed_for_cap = false;
+                let status = loop {
+                    tokio::select! {
+                        result = &mut stdout_read, if !stdout_done => {
+                            stdout_done = true;
+                            match result {
+                                Ok(bytes) => capped |= bytes as u64 >= MAX_CAPTURE_BYTES,
+                                Err(err) => {
+                                    return Some(Err(format!("failed to read bash stdout: {err}")));
+                                }
+                            }
+                        }
+                        result = &mut stderr_read, if !stderr_done => {
+                            stderr_done = true;
+                            match result {
+                                Ok(bytes) => capped |= bytes as u64 >= MAX_CAPTURE_BYTES,
+                                Err(err) => {
+                                    return Some(Err(format!("failed to read bash stderr: {err}")));
+                                }
+                            }
+                        }
+                        status = child.wait() => {
+                            match status {
+                                Ok(status) => break status,
+                                Err(err) => {
+                                    return Some(Err(format!("failed to wait for bash: {err}")));
+                                }
+                            }
+                        }
+                    }
+                    if capped && !killed_for_cap {
+                        // A pipe left full would block the writer forever, so
+                        // stop the group once either stream reaches its cap.
+                        killed_for_cap = true;
                         #[cfg(unix)]
                         group.kill();
-                        Ok(status)
-                    },
-                    async {
-                        stdout.read_to_end(&mut stdout_bytes).await
-                            .map_err(|e| format!("failed to read bash stdout: {e}"))
-                    },
-                    async {
-                        stderr.read_to_end(&mut stderr_bytes).await
-                            .map_err(|e| format!("failed to read bash stderr: {e}"))
-                    },
-                )
-            } => Some(result),
+                        let _ = child.start_kill();
+                    }
+                };
+                // Background work in this group must not outlive bash, even if
+                // it has already closed its output pipes. Killing the group
+                // also unblocks the reads below.
+                #[cfg(unix)]
+                group.kill();
+                if !stdout_done && let Err(err) = (&mut stdout_read).await {
+                    return Some(Err(format!("failed to read bash stdout: {err}")));
+                }
+                if !stderr_done && let Err(err) = (&mut stderr_read).await {
+                    return Some(Err(format!("failed to read bash stderr: {err}")));
+                }
+                Some(Ok::<_, String>(status))
+            } => result,
         };
         let status = match outcome {
-            Some(Ok((status, _, _))) => status,
+            Some(Ok(status)) => status,
             failed => {
                 #[cfg(unix)]
                 group.kill();
@@ -178,6 +224,19 @@ mod tests {
             .expect("cancelled subprocess should stop promptly")
             .unwrap();
         assert!(result.unwrap_err().contains("cancelled"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn capture_is_bounded_for_a_verbose_command() {
+        let output = tokio::time::timeout(
+            Duration::from_secs(5),
+            SubprocessBackend.execute("head -c 400000 /dev/zero", &CancellationToken::new()),
+        )
+        .await
+        .expect("capped output must not stall the writer")
+        .unwrap();
+        assert_eq!(output.stdout.len(), MAX_CAPTURE_BYTES as usize);
     }
 
     #[cfg(unix)]

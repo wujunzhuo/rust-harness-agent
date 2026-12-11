@@ -180,6 +180,7 @@ async fn serve(config: ServerConfig) -> Result<(), Box<dyn Error>> {
         store: server.store.clone(),
         jwt_secret: server.jwt_secret.clone(),
         jwt_ttl: server.jwt_ttl,
+        http: reqwest::Client::new(),
     }));
 
     let listener = tokio::net::TcpListener::bind(&config.bind_addr).await?;

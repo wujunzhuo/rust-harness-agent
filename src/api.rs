@@ -6,43 +6,43 @@
 //! exchanges it for a signed JWT access token and returns only that token to
 //! the frontend.
 //!
-//! `POST /api/v1/chat/completions` is an OpenAI-compatible, stateless chat
-//! completion. The tenant server forwards it from the browser so no CORS or
-//! credentials reach the page; the app's provider is selected by the token.
+//! `POST /api/v1/chat/completions` is a transparent, stateless proxy to the
+//! app's OpenAI-compatible provider. The JWT selects the app; the request body
+//! is forwarded verbatim except for a missing `model`, which is filled in
+//! from the app configuration. Responses — including SSE streams and error
+//! bodies — are relayed unchanged.
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Json;
 use axum::Router;
+use axum::body::{Body, Bytes};
 use axum::extract::State;
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
-use uuid::Uuid;
+use serde_json::{Value, json};
 
 use crate::app::AppRegistry;
 use crate::auth::{issue_access_token, verify_access_token};
 use crate::config::ServerLimits;
-use crate::context::{ChatMessage, Role};
-use crate::llm::LlmClient;
-use crate::llm_token::LlmTokenCounter;
 use crate::store::Store;
 
 /// Maximum length of the opaque subject supplied by the tenant server.
 const MAX_SUBJECT_LEN: usize = 256;
-/// Bounds one stateless LLM completion (title picking in the demo).
+/// Bounds the wait for the provider's response headers. The response body is
+/// streamed back without buffering or parsing.
 const LLM_DEADLINE: Duration = Duration::from_secs(15);
-const LLM_MAX_OUTPUT_TOKENS: u32 = 64;
-const MAX_PROMPT_LEN: usize = 4_000;
 
 #[derive(Clone)]
 pub struct ApiState {
     pub store: Arc<dyn Store>,
     pub jwt_secret: String,
     pub jwt_ttl: Duration,
+    /// HTTP client used to reach the app's provider.
+    pub http: reqwest::Client,
 }
 
 /// Build the `/api/*` router. Merge it with the ACP router in `main.rs`.
@@ -111,52 +111,6 @@ async fn access_token(State(state): State<ApiState>, Json(body): Json<IssueReque
         .into_response()
 }
 
-#[derive(Debug, Deserialize)]
-struct CompletionMessage {
-    role: String,
-    content: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct ChatCompletionRequest {
-    /// Accepted for compatibility; the app token selects the real model.
-    #[serde(rename = "model", default)]
-    _model: Option<String>,
-    messages: Vec<CompletionMessage>,
-    #[serde(default, alias = "max_tokens")]
-    max_completion_tokens: Option<u32>,
-}
-
-#[derive(Debug, Serialize)]
-struct ResponseMessage {
-    role: &'static str,
-    content: String,
-}
-
-#[derive(Debug, Serialize)]
-struct Choice {
-    index: u32,
-    message: ResponseMessage,
-    finish_reason: &'static str,
-}
-
-#[derive(Debug, Serialize)]
-struct Usage {
-    prompt_tokens: usize,
-    completion_tokens: usize,
-    total_tokens: usize,
-}
-
-#[derive(Debug, Serialize)]
-struct ChatCompletionResponse {
-    id: String,
-    object: &'static str,
-    created: i64,
-    model: String,
-    choices: Vec<Choice>,
-    usage: Usage,
-}
-
 fn bearer_token(headers: &HeaderMap) -> Option<&str> {
     let value = headers
         .get(axum::http::header::AUTHORIZATION)?
@@ -167,14 +121,15 @@ fn bearer_token(headers: &HeaderMap) -> Option<&str> {
         .filter(|token| !token.is_empty())
 }
 
-/// OpenAI-compatible chat completion against the app's provider.
+/// Proxy an OpenAI-compatible chat completion to the app's provider.
 ///
-/// Nothing is persisted: the caller decides what to do with the reply (the
-/// demo uses it as a local session title).
+/// The caller's JWT is used only to resolve the app and its provider config;
+/// the provider receives the app's API key, never the caller's token. Nothing
+/// is persisted: the demo uses the reply as a local session title.
 async fn chat_completion(
     State(state): State<ApiState>,
     headers: HeaderMap,
-    Json(body): Json<ChatCompletionRequest>,
+    body: Bytes,
 ) -> Response {
     let access_token = match bearer_token(&headers) {
         Some(token) => token,
@@ -184,29 +139,6 @@ async fn chat_completion(
         Ok(claims) => claims,
         Err(_) => return error(StatusCode::UNAUTHORIZED, "invalid_access_token"),
     };
-    let total_len: usize = body.messages.iter().map(|m| m.content.len()).sum();
-    if body.messages.is_empty() || total_len > MAX_PROMPT_LEN {
-        return error(StatusCode::BAD_REQUEST, "invalid_request");
-    }
-    let mut prompt_tokens = 0usize;
-    let mut messages = Vec::with_capacity(body.messages.len());
-    for item in &body.messages {
-        let Ok(role) = item.role.parse::<Role>() else {
-            return error(StatusCode::BAD_REQUEST, "invalid_request");
-        };
-        prompt_tokens += item.content.len(); // rough; only used for `usage`
-        messages.push(ChatMessage {
-            turn_id: 0,
-            seq: 0,
-            tokens: None,
-            tokenizer: None,
-            role,
-            content: item.content.clone(),
-            tool_calls: Vec::new(),
-            tool_call_id: None,
-            tool_name: None,
-        });
-    }
     let registry =
         match AppRegistry::load_store_with_limits(state.store.as_ref(), &ServerLimits::default())
             .await
@@ -220,51 +152,51 @@ async fn chat_completion(
     let Some(app) = registry.find_by_id(&claims.app_id) else {
         return error(StatusCode::UNAUTHORIZED, "unknown_app");
     };
-    let max_completion_tokens = body
-        .max_completion_tokens
-        .unwrap_or(LLM_MAX_OUTPUT_TOKENS)
-        .min(LLM_MAX_OUTPUT_TOKENS);
-    let llm = LlmClient::new(&app.config);
-    let text = match llm
-        .complete(
-            tokio::time::Instant::now() + LLM_DEADLINE,
-            messages,
-            max_completion_tokens,
-        )
-        .await
-    {
-        Ok(text) => text,
-        Err(err) => {
-            tracing::warn!(err = %err, "stateless chat completion failed");
+
+    // The only intervention in the request body: supply the configured model
+    // when the caller did not name one. Messages, tools, streaming options and
+    // unknown provider extensions are passed through untouched.
+    let body = match serde_json::from_slice::<Value>(&body) {
+        Ok(mut value) => {
+            if let Some(object) = value.as_object_mut()
+                && object
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .is_none_or(str::is_empty)
+            {
+                object.insert("model".to_string(), json!(app.config.llm_model));
+            }
+            Bytes::from(serde_json::to_vec(&value).unwrap_or_else(|_| body.to_vec()))
+        }
+        Err(_) => body,
+    };
+
+    let mut request = state
+        .http
+        .post(app.config.chat_completions_url())
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(body);
+    if !app.config.llm_api_key.is_empty() {
+        request = request.bearer_auth(&app.config.llm_api_key);
+    }
+
+    let provider = match tokio::time::timeout(LLM_DEADLINE, request.send()).await {
+        Ok(Ok(response)) => response,
+        Ok(Err(err)) => {
+            tracing::warn!(err = %err, "chat completion proxy request failed");
             return error(StatusCode::BAD_GATEWAY, "llm_error");
         }
+        Err(_) => return error(StatusCode::GATEWAY_TIMEOUT, "llm_timeout"),
     };
-    let counter = LlmTokenCounter::new(app.config.context.tokenizer);
-    let completion_tokens = counter.count(&text);
-    (
-        StatusCode::OK,
-        Json(ChatCompletionResponse {
-            id: format!("chatcmpl-{}", Uuid::now_v7().simple()),
-            object: "chat.completion",
-            created: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs() as i64,
-            model: app.config.llm_model.clone(),
-            choices: vec![Choice {
-                index: 0,
-                message: ResponseMessage {
-                    role: "assistant",
-                    content: text,
-                },
-                finish_reason: "stop",
-            }],
-            usage: Usage {
-                prompt_tokens,
-                completion_tokens,
-                total_tokens: prompt_tokens + completion_tokens,
-            },
-        }),
-    )
-        .into_response()
+
+    // Relay status, content type and body as-is. In particular an SSE stream
+    // is never parsed or reassembled here, so stream:true works unchanged.
+    let status = provider.status();
+    let content_type = provider.headers().get(header::CONTENT_TYPE).cloned();
+    let mut response = Response::new(Body::from_stream(provider.bytes_stream()));
+    *response.status_mut() = status;
+    if let Some(value) = content_type {
+        response.headers_mut().insert(header::CONTENT_TYPE, value);
+    }
+    response
 }

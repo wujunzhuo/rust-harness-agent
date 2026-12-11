@@ -94,19 +94,37 @@ enum Scripted {
     },
     /// Accept the request but delay response headers past the LLM deadline.
     DelayHeaders { delay_ms: u64 },
+    /// Return a raw status/body verbatim (JSON or an SSE stream).
+    Raw {
+        status: u16,
+        content_type: &'static str,
+        body: String,
+    },
 }
 
 #[derive(Clone)]
 struct MockLlm {
     /// Every request body received, in order.
     requests: Arc<Mutex<Vec<Value>>>,
+    /// Authorization header of every request, in order.
+    auth_headers: Arc<Mutex<Vec<Option<String>>>>,
     /// Scripted responses, consumed one per request.
     script: Arc<Mutex<VecDeque<Scripted>>>,
 }
 
-async fn chat_completions(State(mock): State<MockLlm>, body: String) -> Response {
+async fn chat_completions(
+    State(mock): State<MockLlm>,
+    headers: axum::http::HeaderMap,
+    body: String,
+) -> Response {
     let request: Value = serde_json::from_str(&body).expect("mock received invalid JSON");
     mock.requests.lock().unwrap().push(request);
+    mock.auth_headers.lock().unwrap().push(
+        headers
+            .get("authorization")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string),
+    );
 
     // Drop the guard before matching: one scripted branch awaits a delay.
     let scripted = mock.script.lock().unwrap().pop_front();
@@ -127,6 +145,15 @@ async fn chat_completions(State(mock): State<MockLlm>, body: String) -> Response
             tokio::time::sleep(Duration::from_millis(delay_ms)).await;
             sse_response(vec![text_chunk_event("too late")], 0)
         }
+        Some(Scripted::Raw {
+            status,
+            content_type,
+            body,
+        }) => Response::builder()
+            .status(status)
+            .header("content-type", content_type)
+            .body(Body::from(body))
+            .expect("build raw response"),
         Some(Scripted::Text {
             chunks,
             chunk_delay_ms,
@@ -387,6 +414,7 @@ async fn start_test_env_with_timeout(script: Vec<Scripted>, timeout_secs: u64) -
 async fn start_mock_llm(script: Vec<Scripted>) -> (String, MockLlm) {
     let mock = MockLlm {
         requests: Arc::new(Mutex::new(Vec::new())),
+        auth_headers: Arc::new(Mutex::new(Vec::new())),
         script: Arc::new(Mutex::new(script.into())),
     };
     let app = Router::new()
@@ -427,6 +455,7 @@ async fn spawn_acp_server(server: ServerCtx) -> String {
         store: server.store.clone(),
         jwt_secret: server.jwt_secret.clone(),
         jwt_ttl: server.jwt_ttl,
+        http: reqwest::Client::new(),
     });
     let app = AcpHttpServer::new(move || build_agent(server.clone()))
         .into_router()
@@ -2413,24 +2442,57 @@ async fn access_token_endpoint_exchanges_the_app_key_for_a_jwt() {
 
 #[serial]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn chat_completion_endpoint_is_openai_compatible() {
-    let env = start_test_env(vec![Scripted::Text {
-        chunks: vec!["Hello".into()],
-        chunk_delay_ms: 0,
-    }])
+async fn chat_completion_endpoint_proxies_provider_responses_verbatim() {
+    let completion = json!({
+        "id": "chatcmpl-mock",
+        "object": "chat.completion",
+        "model": "mock-model",
+        "choices": [{
+            "index": 0,
+            "message": { "role": "assistant", "content": "Hello" },
+            "finish_reason": "stop",
+        }],
+        "usage": { "prompt_tokens": 5, "completion_tokens": 1, "total_tokens": 6 },
+    })
+    .to_string();
+    let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}\n\ndata: [DONE]\n\n";
+    let rate_limit =
+        json!({"error": {"message": "slow down", "type": "rate_limit_error"}}).to_string();
+    let env = start_test_env(vec![
+        Scripted::Raw {
+            status: 200,
+            content_type: "application/json",
+            body: completion.clone(),
+        },
+        Scripted::Raw {
+            status: 200,
+            content_type: "application/json",
+            body: completion.clone(),
+        },
+        Scripted::Raw {
+            status: 200,
+            content_type: "text/event-stream",
+            body: sse.to_string(),
+        },
+        Scripted::Raw {
+            status: 429,
+            content_type: "application/json",
+            body: rate_limit.clone(),
+        },
+    ])
     .await;
     let http_base = env.ws_url.replacen("ws://", "http://", 1);
     let url = format!("{http_base}/api/v1/chat/completions");
     let client = reqwest::Client::new();
+    let jwt = format!("Bearer {}", access_token_for(TEST_API_KEY));
 
+    // 1. A complete request is forwarded unchanged, with the provider's key
+    //    instead of the caller's JWT.
     let response = client
         .post(&url)
-        .header(
-            "Authorization",
-            format!("Bearer {}", access_token_for(TEST_API_KEY)),
-        )
+        .header("Authorization", &jwt)
         .json(&json!({
-            "model": "any-model",
+            "model": "client-model",
             "messages": [{ "role": "user", "content": "say hello" }],
             "max_completion_tokens": 32,
         }))
@@ -2438,17 +2500,60 @@ async fn chat_completion_endpoint_is_openai_compatible() {
         .await
         .unwrap();
     assert_eq!(response.status(), reqwest::StatusCode::OK);
-    let body: Value = response.json().await.unwrap();
-    assert_eq!(body["object"], json!("chat.completion"));
-    assert_eq!(body["choices"][0]["message"]["role"], json!("assistant"));
-    assert_eq!(body["choices"][0]["message"]["content"], json!("Hello"));
-    assert_eq!(body["choices"][0]["finish_reason"], json!("stop"));
-    assert!(body["usage"]["total_tokens"].as_u64().unwrap() > 0);
+    assert_eq!(response.text().await.unwrap(), completion);
+
+    // 2. A missing model is filled in from the app configuration.
+    let response = client
+        .post(&url)
+        .header("Authorization", &jwt)
+        .json(&json!({ "messages": [{ "role": "user", "content": "hi" }] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    assert_eq!(response.text().await.unwrap(), completion);
+
+    // 3. SSE streams are relayed byte-for-byte, never parsed or reassembled.
+    let response = client
+        .post(&url)
+        .header("Authorization", &jwt)
+        .json(&json!({
+            "model": "mock-model",
+            "messages": [{ "role": "user", "content": "title" }],
+            "stream": true,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    assert_eq!(response.headers()["content-type"], "text/event-stream");
+    assert_eq!(response.text().await.unwrap(), sse);
+
+    // 4. Provider errors keep their status and body.
+    let response = client
+        .post(&url)
+        .header("Authorization", &jwt)
+        .json(&json!({ "messages": [{ "role": "user", "content": "hi" }] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(response.text().await.unwrap(), rate_limit);
+
     {
         let requests = env.mock.requests.lock().unwrap();
-        assert_eq!(requests.len(), 1);
+        assert_eq!(requests.len(), 4);
+        assert_eq!(requests[0]["model"], json!("client-model"));
         assert_eq!(requests[0]["max_completion_tokens"], json!(32));
-        assert!(requests[0].get("max_tokens").is_none());
+        assert_eq!(requests[1]["model"], json!("mock-model"));
+        assert_eq!(requests[2]["stream"], json!(true));
+    }
+    {
+        let auth = env.mock.auth_headers.lock().unwrap();
+        assert_eq!(auth.len(), 4);
+        for value in auth.iter() {
+            assert_eq!(value.as_deref(), Some("Bearer test-key"));
+        }
     }
 
     let missing = client

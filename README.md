@@ -15,7 +15,7 @@
 - `/acp`：ACP v1 WebSocket（也支持 HTTP/SSE 与 `DELETE`）
 - `/health`：健康检查
 - `POST /api/access_token`：租户服务端用 app API key + subject 换 JWT
-- `POST /api/v1/chat/completions`：OpenAI 兼容的无状态补全，Bearer JWT，不写库
+- `POST /api/v1/chat/completions`：OpenAI 兼容的无状态透传代理，Bearer JWT 选择 app；请求体原样转发（仅在缺少 `model` 时补上服务端记录的值），响应含 SSE 原样回传，不写库
 
 Python 服务 `web/serve.py` 对外暴露同源的 `/api/config`（返回 wsUrl）、
 `/api/access_token` 与 `/api/v1/chat/completions`；后两者转发到 agent API 服务，浏览器不需要任何凭证。

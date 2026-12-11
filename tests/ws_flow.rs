@@ -1987,15 +1987,8 @@ async fn session_list_returns_the_apps_sessions() {
                 .iter()
                 .map(|info| &info.session_id)
                 .collect();
+            // Newest-created first; the list never reorders on activity.
             assert_eq!(ids, vec![&second, &first]);
-            assert!(listed.next_cursor.is_none());
-
-            let bad = cx
-                .send_request(ListSessionsRequest::new().cursor("not-a-cursor"))
-                .block_task()
-                .await
-                .unwrap_err();
-            assert_eq!(bad.code.value(), -32602);
             Ok(())
         })
     })

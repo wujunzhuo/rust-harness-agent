@@ -140,7 +140,7 @@ impl SessionRegistry {
         // UUID v7 is time-ordered and `.simple()` omits the hyphens.
         let id = Uuid::now_v7().simple().to_string();
         self.store
-            .create(app_id, subject_id, &id, now_millis())
+            .create(app_id, subject_id, &id)
             .await
             .map_err(|err| SessionError::Storage(err.to_string()))?;
         self.inner
@@ -222,10 +222,6 @@ impl SessionRegistry {
             .snapshot(app_id, subject_id, session_id)
             .await
             .ok()??;
-        self.store
-            .touch(app_id, subject_id, session_id, now_millis())
-            .await
-            .ok()?;
         decode_messages(snapshot.messages)
     }
 
@@ -236,23 +232,6 @@ impl SessionRegistry {
     /// interrupted mid-flight is aligned in memory with an assistant failure
     /// message; nothing is written back to the database.
     pub async fn snapshot(
-        &self,
-        app_id: &str,
-        subject_id: &str,
-        session_id: &str,
-    ) -> Option<(Vec<ChatMessage>, Option<SummaryCheckpoint>)> {
-        let result = self.snapshot_inner(app_id, subject_id, session_id).await?;
-        self.store
-            .touch(app_id, subject_id, session_id, now_millis())
-            .await
-            .ok()?;
-        Some(result)
-    }
-
-    /// Read the same view without updating `last_seen_ms`. Used by
-    /// `session/load`: viewing a session is not new chat activity and must not
-    /// reorder `session/list`.
-    pub async fn snapshot_without_touch(
         &self,
         app_id: &str,
         subject_id: &str,
@@ -448,7 +427,7 @@ impl SessionRegistry {
         // from the message log; no FIFO ordering assumption is needed.
         let turn_id = self
             .store
-            .allocate_turn(app_id, subject_id, session_id, now_millis())
+            .allocate_turn(app_id, subject_id, session_id)
             .await
             .map_err(|err| SessionError::Storage(err.to_string()))?;
         let turn = TurnHandle {
@@ -456,10 +435,6 @@ impl SessionRegistry {
             token: CancellationToken::new(),
         };
         inner.turns.insert(key, turn.clone());
-        self.store
-            .touch(app_id, subject_id, session_id, now_millis())
-            .await
-            .map_err(|err| SessionError::Storage(err.to_string()))?;
         Ok(turn)
     }
 
@@ -480,10 +455,6 @@ impl SessionRegistry {
         {
             inner.turns.remove(&key);
         }
-        self.store
-            .touch(app_id, subject_id, session_id, now_millis())
-            .await
-            .ok();
     }
 
     /// Fire the in-flight turn's cancellation token. The slot stays occupied
@@ -549,29 +520,9 @@ fn interrupted_turn(messages: &[ChatMessage]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::SessionStore;
 
     const APP: &str = "app";
     const SUBJECT: &str = "subject";
-
-    #[tokio::test]
-    async fn loading_a_session_does_not_change_list_order() {
-        let store = SqliteStore::memory();
-        let registry = SessionRegistry::with_store(store.clone());
-        store.create(APP, SUBJECT, "s1", 1_000).await.unwrap();
-        store.create(APP, SUBJECT, "s2", 2_000).await.unwrap();
-
-        assert!(
-            registry
-                .snapshot_without_touch(APP, SUBJECT, "s1")
-                .await
-                .is_some()
-        );
-        let rows = store.list_sessions(APP, SUBJECT, None, 10).await.unwrap();
-        assert_eq!(rows[0].session_id, "s2");
-        assert_eq!(rows[1].session_id, "s1");
-        assert_eq!(rows[1].last_seen_ms, 1_000);
-    }
 
     #[tokio::test]
     async fn create_returns_unique_ids() {

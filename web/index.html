@@ -260,7 +260,6 @@
     <div class="aside-head">
       <span>会话</span>
       <span class="actions">
-        <button id="refreshSessions" class="ghost small" title="刷新会话列表">↻</button>
         <button id="newSession" class="ghost small" title="新建会话">＋</button>
       </span>
     </div>
@@ -296,7 +295,6 @@ const pending = new Map();         // request id -> {resolve, reject}
 // Python server; only it can exchange the app key for an access token.
 const TAB_KEY = "harnessAgent.tab";
 let restoring = false;
-let sessionListGeneration = 0;
 let reconnectTimer = null;
 let reconnectAttempt = 0;
 let intentionalClose = false;
@@ -762,22 +760,27 @@ function handleUpdate(params) {
 }
 
 // ---- session list / switching --------------------------------------------
-function renderSessionList(infos) {
+// The server returns sessions in creation order and exposes no refresh API.
+// The page owns its list and sorts it locally by the UUIDv7 id (time-ordered),
+// so switching sessions or running a prompt never reshuffles the sidebar.
+let sessionInfos = [];
+
+function sortSessionInfos() {
+  sessionInfos.sort((a, b) => String(b.sessionId).localeCompare(String(a.sessionId)));
+}
+function renderSessionList() {
   const list = $("sessionList");
   list.innerHTML = "";
-  if (!infos.length) {
+  if (!sessionInfos.length) {
     list.appendChild(el("div", "when", "（暂无会话）"));
     return;
   }
-  for (const info of infos) {
+  for (const info of sessionInfos) {
     const id = info.sessionId;
     const row = el("div", "session-row" + (id === activeSessionId ? " active" : ""));
     const btn = el("button", "session-item");
     btn.type = "button";
     btn.appendChild(el("div", "sid", id.slice(0, 8) + "…"));
-    if (info.updatedAt) {
-      btn.appendChild(el("div", "when", String(info.updatedAt).slice(0, 16).replace("T", " ")));
-    }
     btn.addEventListener("click", () => switchSession(id).catch(() => {}));
     const del = el("button", "session-del", "×");
     del.type = "button";
@@ -789,27 +792,11 @@ function renderSessionList(infos) {
   }
 }
 async function fetchSessionInfos() {
-  const infos = [];
-  let cursor;
-  do {
-    const res = await request("session/list", cursor ? { cursor } : {});
-    infos.push(...(res.sessions || []));
-    cursor = res.nextCursor || null;
-  } while (cursor && infos.length < 500);
-  return infos;
-}
-async function loadSessions() {
-  if (!ws || ws.readyState !== 1) return;
-  const generation = ++sessionListGeneration;
-  let infos;
-  try {
-    infos = await fetchSessionInfos();
-  } catch (e) {
-    setStatus("会话列表加载失败：" + formatError(e), "err");
-    return;
-  }
-  if (generation !== sessionListGeneration) return;
-  renderSessionList(infos);
+  const res = await request("session/list", {});
+  sessionInfos = Array.isArray(res.sessions) ? res.sessions.slice() : [];
+  sortSessionInfos();
+  renderSessionList();
+  return sessionInfos;
 }
 
 /** Attach to the most recent reachable session; create one only as a last resort. */
@@ -834,6 +821,8 @@ async function attachToRecentOrCreate() {
   const created = await request("session/new", { cwd: "/", mcpServers: [] });
   const s = newSessionState(created.sessionId, []);
   sessions.set(created.sessionId, s);
+  sessionInfos.push({ sessionId: created.sessionId });
+  sortSessionInfos();
   activeSessionId = created.sessionId;
   showActivePane();
   addMsg("system", `会话已创建：${created.sessionId.slice(0, 8)}…`, s);
@@ -852,13 +841,14 @@ async function deleteSession(id) {
   const s = sessions.get(id);
   if (s && s.pane) s.pane.remove();
   sessions.delete(id);
+  sessionInfos = sessionInfos.filter((info) => info.sessionId !== id);
   if (activeSessionId === id) {
     activeSessionId = sessions.keys().next().value || null;
     showActivePane();
     if (!activeSessionId) await attachToRecentOrCreate();
   }
   saveTab();
-  await loadSessions().catch(() => {});
+  renderSessionList();
 }
 
 /**
@@ -876,7 +866,7 @@ async function switchSession(id) {
     } catch (e) {
       sessions.delete(id);
       addMsg("error", "切换会话失败：" + formatError(e));
-      await loadSessions().catch(() => {});
+      renderSessionList();
       return;
     }
   }
@@ -892,7 +882,7 @@ async function switchSession(id) {
       (promptRunning ? ` · 正在回复 ${String(runningSessionId).slice(0, 8)}…` : ""),
     "ok",
   );
-  await loadSessions();
+  renderSessionList();
 }
 
 async function createSession() {
@@ -906,11 +896,13 @@ async function createSession() {
   }
   const s = newSessionState(created.sessionId, []);
   sessions.set(created.sessionId, s);
+  sessionInfos.push({ sessionId: created.sessionId });
+  sortSessionInfos();
   activeSessionId = created.sessionId;
   showActivePane();
   addMsg("system", `会话已创建：${created.sessionId.slice(0, 8)}…`, s);
   saveTab();
-  await loadSessions();
+  renderSessionList();
 }
 
 // ---- connection lifecycle ------------------------------------------------
@@ -1021,7 +1013,7 @@ async function openConnection(reuse) {
       $("sendBtn").disabled = promptRunning;
       $("connectBtn").disabled = false;
       connecting = false;
-      loadSessions().catch(() => {});
+      fetchSessionInfos().catch(() => {});
     } catch (e) {
       // Auth/init failures are not transient: stop retrying.
       intentionalClose = true;
@@ -1103,7 +1095,7 @@ async function recoverSession(text, reason) {
     return false;
   }
   showActivePane();
-  loadSessions().catch(() => {});
+  renderSessionList();
   addMsg("system", `原会话不可用，已接入：${activeSessionId.slice(0, 8)}…`);
   addMsg("user", text);
   return true;
@@ -1156,7 +1148,6 @@ async function send() {
     $("sendBtn").disabled = !(ws && ws.readyState === 1);
     $("cancelBtn").disabled = true;
     $("input").focus();
-    await loadSessions().catch(() => {});
   }
 }
 
@@ -1187,7 +1178,6 @@ function cancel() {
 $("connectBtn").addEventListener("click", () => connect().catch(() => {}));
 $("sendBtn").addEventListener("click", () => send().catch(() => {}));
 $("cancelBtn").addEventListener("click", cancel);
-$("refreshSessions").addEventListener("click", () => loadSessions().catch(() => {}));
 $("newSession").addEventListener("click", () => createSession().catch(() => {}));
 
 const input = $("input");

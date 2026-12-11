@@ -34,7 +34,7 @@ use agent_client_protocol::v1::schema::{
     ToolKind,
 };
 use agent_client_protocol::{
-    Agent, Client, ConnectTo, Error as RpcError, on_receive_notification, on_receive_request,
+    Agent, Client, ConnectTo, on_receive_notification, on_receive_request,
 };
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
@@ -48,7 +48,7 @@ use crate::error::AgentError;
 use crate::execution::{ExecutionBackend, SubprocessBackend};
 use crate::llm::LlmClient;
 use crate::session::{SessionError, SessionRegistry};
-use crate::store::{SqliteStore, Store, utc_from_millis};
+use crate::store::{SqliteStore, Store};
 use crate::tool::ToolRegistry;
 use crate::turn;
 
@@ -56,18 +56,8 @@ use crate::turn;
 /// `authenticate`. The JWT access token travels in `_meta.accessToken`.
 pub const AUTH_METHOD_ID: &str = "access-token";
 
-/// Page size for `session/list`.
-const SESSION_LIST_LIMIT: usize = 50;
-
 /// All sessions share this sentinel cwd: the agent has no workdir.
 const SESSION_CWD: &str = "/";
-
-/// Parse the opaque `session/list` cursor: `<last_seen_ms>:<session_id>`.
-fn parse_session_cursor(cursor: &str) -> Option<(i64, &str)> {
-    let (ms, id) = cursor.split_once(':')?;
-    let ms = ms.parse::<i64>().ok()?;
-    (!id.is_empty()).then_some((ms, id))
-}
 
 /// Per-app shared tool concurrency limiter.
 type AppSemaphoreRegistry = Arc<Mutex<HashMap<String, (usize, Arc<tokio::sync::Semaphore>)>>>;
@@ -566,7 +556,7 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
         // session/list: metadata only, scoped to the bound (app, subject)
         // ------------------------------------------------------------------
         .on_receive_request(
-            async move |req: ListSessionsRequest, responder, _cx| {
+            async move |_req: ListSessionsRequest, responder, _cx| {
                 let Some(bound) = list_binding.lock().unwrap().clone() else {
                     let _ = responder.respond_with_error(
                         AgentError::Unauthenticated {
@@ -576,26 +566,9 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
                     );
                     return Ok(());
                 };
-                let cursor = match req.cursor.as_deref() {
-                    Some(raw) => match parse_session_cursor(raw) {
-                        Some(parsed) => Some(parsed),
-                        None => {
-                            let _ = responder.respond_with_error(
-                                RpcError::invalid_params().data("invalid session/list cursor"),
-                            );
-                            return Ok(());
-                        }
-                    },
-                    None => None,
-                };
-                let mut rows = match list_server
+                let rows = match list_server
                     .store
-                    .list_sessions(
-                        &bound.app_id,
-                        &bound.subject_id,
-                        cursor,
-                        SESSION_LIST_LIMIT + 1,
-                    )
+                    .list_sessions(&bound.app_id, &bound.subject_id)
                     .await
                 {
                     Ok(rows) => rows,
@@ -605,14 +578,6 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
                         return Ok(());
                     }
                 };
-                let has_more = rows.len() > SESSION_LIST_LIMIT;
-                if has_more {
-                    rows.truncate(SESSION_LIST_LIMIT);
-                }
-                let next_cursor = has_more.then(|| {
-                    let last = rows.last().expect("page is non-empty");
-                    format!("{}:{}", last.last_seen_ms, last.session_id)
-                });
                 let infos = rows
                     .into_iter()
                     .map(|row| {
@@ -620,10 +585,9 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
                             SessionId::from(row.session_id),
                             PathBuf::from(SESSION_CWD),
                         )
-                        .updated_at(utc_from_millis(row.last_seen_ms))
                     })
                     .collect();
-                responder.respond(ListSessionsResponse::new(infos).next_cursor(next_cursor))
+                responder.respond(ListSessionsResponse::new(infos))
             },
             on_receive_request!(),
         )
@@ -652,7 +616,7 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
                 }
                 let Some((history, _checkpoint)) = load_server
                     .sessions
-                    .snapshot_without_touch(&bound.app_id, &bound.subject_id, &session_id)
+                    .snapshot(&bound.app_id, &bound.subject_id, &session_id)
                     .await
                 else {
                     let _ = responder

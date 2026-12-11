@@ -64,8 +64,10 @@ LLM 请求在**开始流式输出之前**遇到 429、连接错误或 5xx 时会
 会得到 `session_in_use`，`session/prompt` 命名自己没拥有的会话得到 `session_not_found`。
 连接断开会释放它占用的全部 session，之后别的连接才能接管。占用表是进程内的，服务重启后自然释放。
 
-`session/list` 列出当前 `(app, subject)` 的会话（按最近对话活动倒序，游标分页），只返回元数据；
-`session/load` 只读取历史，不更新排序用的活动时间，所以查看/切换会话不会让列表跳动。
+`session/list` 列出当前 `(app, subject)` 的会话，按**创建顺序**（session id 为 UUIDv7，
+自带时间序）返回，只返回元数据。没有游标分页，也没有"最近活动"排序字段：服务端不在
+prompt 期间改写任何时间戳，所以切换会话或有 prompt 在进行中都不会让列表跳动。客户端
+如果要按自己的规则排序，在本地排即可；本演示页按 session id 倒序展示。
 `session/load` 在响应前用一串标准 `session/update` 回放已存的历史 transcript；
 ACP 没有"直接返回历史数据"的方法，transcript 只能通过 `session/load` 的回放取得。
 
@@ -155,12 +157,11 @@ python3 web/serve.py --app-key <上面保存的 API key>   # http://localhost:80
 延迟低），`MessageStore` 只做"按 session 追加消息 + 按 session 顺序读消息"，不含
 任何聚合查询，以后可以换成日志服务；`Store` 把两者组合起来供服务使用。
 `SqliteStore` 同时实现这两个 trait（单写入线程、FIFO、退出时 drain）。会话的
-**生存期不在这里管理**：没有 TTL 配置、没有 GC 任务；`last_seen_ms` 只用于
-`session/list` 的"最近活动"排序，不参与任何过期判断。换成 Redis 等后端后，空闲会话
-由存储层的 key TTL / 外部清理服务负责。
+**生存期不在这里管理**：没有 TTL 配置、没有 GC 任务，也没有"最近活动"时间戳。
+换成 Redis 等后端后，空闲会话由存储层的 key TTL / 外部清理服务负责。
 
-三张表均为单数：`app`（app 配置）、`session`（checkpoint、`last_seen_ms`、
-`max_turn_id`、`next_seq`、`deleted_at`）、`message`（消息记录）。`session` 和
+三张表均为单数：`app`（app 配置）、`session`（checkpoint、`max_turn_id`、
+`next_seq`、`deleted_at`）、`message`（消息记录）。`session` 和
 `message` 的主键都带 `subject_id`：`(app_id, subject_id, session_id[, seq])`。
 `turn_id` 和 `seq` 都由 `session` 行上的计数器原子分配，不再从消息表做 `MAX()`；
 失败的轮次/写入会留下号码空洞，只要求单调。`message` 每行是一条消息，列有
@@ -195,7 +196,8 @@ prompt 时只把「发送」按钮置灰（取消按钮仍针对正在回复的�
 本地 `sessionStorage` 保存多个会话各自的 transcript；有 transcript 就本地回放，
 没有则通过 `session/load` 从服务端补回；重连时用新的 `accessToken` 重新认证，并对
 每个会话重新 claim。只有点左侧「＋」才调用 `session/new`；每项右侧的「×」用
-`session/delete` 软删除会话。
+`session/delete` 软删除会话。侧栏**没有刷新按钮**，也不在每次切换/发消息后重新拉列表：
+页面自己维护会话列表，按 session id（UUIDv7 创建顺序）在本地排序，新建/删除只更新本地状态。
 
 直接打开，或：
 

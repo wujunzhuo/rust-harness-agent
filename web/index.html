@@ -855,8 +855,20 @@ function renderSessionList() {
   }
 }
 async function fetchSessionInfos() {
-  const res = await request("session/list", {});
-  sessionInfos = Array.isArray(res.sessions) ? res.sessions.slice() : [];
+  const all = [];
+  const seen = new Set();
+  let cursor = null;
+  // The server pages session/list at 100 per page using an opaque session-id
+  // cursor. Follow it so older sessions are not silently dropped, with a
+  // guard against a malformed server echoing a cursor forever.
+  do {
+    const res = await request("session/list", cursor ? { cursor } : {});
+    if (Array.isArray(res.sessions)) all.push(...res.sessions);
+    const next = res.nextCursor || res.next_cursor;
+    cursor = next && !seen.has(next) ? next : null;
+    if (cursor) seen.add(cursor);
+  } while (cursor);
+  sessionInfos = all;
   sortSessionInfos();
   renderSessionList();
   return sessionInfos;

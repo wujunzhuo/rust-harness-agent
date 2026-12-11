@@ -2231,3 +2231,39 @@ async fn access_token_endpoint_exchanges_the_app_key_for_a_jwt() {
     assert_eq!(body["error"], json!("invalid_app_key"));
     assert!(body.get("accessToken").is_none());
 }
+
+#[serial]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn llm_endpoint_is_a_plain_authenticated_completion() {
+    let env = start_test_env(vec![Scripted::Text {
+        chunks: vec!["Hello".into()],
+        chunk_delay_ms: 0,
+    }])
+    .await;
+    let http_base = env.ws_url.replacen("ws://", "http://", 1);
+    let url = format!("{http_base}/api/llm");
+    let client = reqwest::Client::new();
+
+    let response = client
+        .post(&url)
+        .header(
+            "Authorization",
+            format!("Bearer {}", access_token_for(TEST_API_KEY)),
+        )
+        .json(&json!({ "prompt": "say hello" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["text"], json!("Hello"));
+    assert!(body.get("sessionId").is_none());
+
+    let missing = client
+        .post(&url)
+        .json(&json!({ "prompt": "say hello" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), reqwest::StatusCode::UNAUTHORIZED);
+}

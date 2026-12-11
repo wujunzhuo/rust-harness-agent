@@ -5,7 +5,7 @@
 
 - 官方 Rust SDK：`agent-client-protocol` + `agent-client-protocol-http`
 - 传输：`/acp`（WebSocket；同一端点也支持 HTTP/SSE 和 `DELETE` 关闭），`/health` 健康检查
-- 业务 REST：`POST /api/access_token`（租户服务端调用，用 app API key 换 JWT）
+- 业务 REST：`POST /api/access_token`（租户服务端用 app API key 换 JWT）、`POST /api/llm`（无状态 LLM 补全）
 - 三层隔离：`app`（服务端租户）→ `subject`（租户的终端用户，对 Rust 透明）→ `session`（会话）
 - app 和 session 都存在同一个 SQLite 文件里：app 表在每次认证时重读（热加载），
   session 按 `(app_id, subject_id, session_id)` 隔离，ID 为无连字符的 UUID v7；历史、
@@ -134,6 +134,10 @@ python3 web/serve.py --app-key <上面保存的 API key>   # http://localhost:80
 客户端连接 `ws://127.0.0.1:8080/acp`，依次 `initialize`、`authenticate`（用
 `accessToken`），然后 `session/new` / `session/prompt`。`GET /health` 返回 `ok`。
 `POST /api/access_token` 由租户服务端调用，不面向浏览器。
+`POST /api/llm` 是一次普通的、带 `Bearer <accessToken>` 的无状态补全：服务端用 token 选中
+app 的 LLM 配置，按调用方给的 `prompt` 返回 `{ "text": ... }`，不写任何库。浏览器不直接调它，
+而是请求同源的 Python `POST /api/llm`，由 Python 补上 Authorization 再转发到 Rust —— 这样没有
+CORS 预检，浏览器侧也不需要任何凭证。演示页用它给会话起标题，标题只存在浏览器本地。
 
 ## 工具
 
@@ -188,6 +192,7 @@ user / tool 等请求侧消息记请求的模型名，assistant 消息记 provid
 `web/index.html` 是独立的纯前端页（无构建步骤），支持流式 Markdown、可折叠的
 推理过程、可展开/收起的工具调用卡片和取消。界面上**没有 app API key 输入框**：
 app key 在 `web/serve.py` 启动时指定，浏览器只调用 `/api/access_token` 拿到 JWT。
+右上角只是一个连接指示灯（WebSocket 打开即绿灯），不显示会话数、当前会话、Python 交互等文字。
 
 左侧会话栏用 `session/list` 列出当前 subject 的会话；**一条 WebSocket 上可以同时
 拥有多个会话**，每个会话在自己的 pane 里独立渲染。点击某项用 `session/load` 把它
@@ -198,6 +203,8 @@ prompt 时只把「发送」按钮置灰（取消按钮仍针对正在回复的�
 每个会话重新 claim。只有点左侧「＋」才调用 `session/new`；每项右侧的「×」用
 `session/delete` 软删除会话。侧栏**没有刷新按钮**，也不在每次切换/发消息后重新拉列表：
 页面自己维护会话列表，按 session id（UUIDv7 创建顺序）在本地排序，新建/删除只更新本地状态。
+会话标题由前端在首条消息后经 Python 调用一次 `POST /api/llm` 生成，**只写入 sessionStorage**，不发给 agent 服务保存；
+列表优先显示标题，并附 id 末 4 位便于区分（UUIDv7 前缀相同）。
 
 直接打开，或：
 

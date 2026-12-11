@@ -43,9 +43,11 @@
   }
   button:disabled { background: var(--panel2); color: var(--muted); cursor: not-allowed; }
   button.ghost { background: #fff; color: var(--text); border: 1px solid var(--border); }
-  .status { font-size: 12px; color: var(--muted); margin-left: 4px; }
-  .status.ok { color: var(--ok); } .status.err { color: var(--err); }
-  .status.pending { color: var(--warn); }
+  .status {
+    width: 9px; height: 9px; flex: 0 0 auto; margin-left: 6px;
+    border-radius: 50%; background: #c6ccd6; box-shadow: 0 0 0 2px rgba(198, 204, 214, .2);
+  }
+  .status.ok { background: var(--ok); box-shadow: 0 0 0 3px rgba(26, 127, 55, .18); }
   #workspace {
     min-height: 0; display: grid; grid-template-columns: 230px minmax(0, 1fr); gap: 12px;
   }
@@ -253,7 +255,7 @@
   <h1>harness-agent</h1>
   <input id="wsUrl" spellcheck="false" placeholder="ws://127.0.0.1:8080/acp">
   <button id="connectBtn">连接</button>
-  <span id="status" class="status">未连接</span>
+  <span id="status" class="status" title="WebSocket 连接状态"></span>
 </header>
 <div id="workspace">
   <aside>
@@ -287,6 +289,7 @@ let promptRunning = false;
 let runningSessionId = null;       // the session whose turn is in flight
 let activeSessionId = null;
 const sessions = new Map();        // sessionId -> per-session state
+const sessionTitles = new Map();    // sessionId -> locally chosen title (never sent to the agent)
 const pending = new Map();         // request id -> {resolve, reject}
 
 // ---- per-tab state -------------------------------------------------------
@@ -324,6 +327,7 @@ function saveTab() {
   try {
     sessionStorage.setItem(TAB_KEY, JSON.stringify({
       sessions: [...sessions.values()].map((s) => ({ id: s.id, transcript: s.transcript })),
+      titles: Object.fromEntries(sessionTitles),
       activeSessionId,
       wsUrl: $("wsUrl").value,
     }));
@@ -336,14 +340,16 @@ for (const item of (Array.isArray(saved.sessions) ? saved.sessions : [])) {
     sessions.set(item.id, newSessionState(item.id, item.transcript));
   }
 }
+for (const [id, title] of Object.entries(saved.titles || {})) {
+  if (typeof title === "string") sessionTitles.set(id, title);
+}
 activeSessionId = sessions.has(saved.activeSessionId)
   ? saved.activeSessionId
   : (sessions.keys().next().value || null);
 
-function setStatus(text, cls) {
-  const el = $("status");
-  el.textContent = text;
-  el.className = "status" + (cls ? " " + cls : "");
+// The status light means exactly one thing: the ACP WebSocket is open.
+function setConnected(on) {
+  $("status").classList.toggle("ok", !!on);
 }
 
 // ---- access token --------------------------------------------------------
@@ -356,7 +362,7 @@ async function fetchAccessToken(force) {
   try {
     res = await fetch("/api/access_token", { credentials: "same-origin", cache: "no-store" });
   } catch (e) {
-    throw new Error("无法连接 Python 服务获取 access_token：" + e.message);
+    throw new Error("无法获取访问凭证：" + e.message);
   }
   if (!res.ok) {
     let reason = "";
@@ -759,6 +765,37 @@ function handleUpdate(params) {
   }
 }
 
+// ---- local session titles -------------------------------------------------
+// Titles are chosen through a plain completion proxied by the same-origin
+// Python tenant server, and kept ONLY in this browser's sessionStorage.
+async function ensureTitle(sid, firstMessage) {
+  if (sessionTitles.has(sid)) return;
+  const fallback = firstMessage.replace(/\s+/g, " ").slice(0, 24) || "新会话";
+  sessionTitles.set(sid, fallback);
+  saveTab();
+  renderSessionList();
+  try {
+    const prompt =
+      "请用不超过 20 个汉字给下面的用户请求起一个简短会话标题，只输出标题本身，" +
+      "不要引号、标点或解释：\n" + firstMessage.slice(0, 500);
+    // Same origin as the page: no CORS, no credentials in the browser.
+    const res = await fetch("/api/llm", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ prompt }),
+    });
+    if (!res.ok) return;
+    const data = await res.json();
+    const title = String(data.text || "")
+      .trim().replace(/^["'“”]+|["'“”]+$/g, "").replace(/\s+/g, " ").slice(0, 24);
+    if (title) {
+      sessionTitles.set(sid, title);
+      saveTab();
+      renderSessionList();
+    }
+  } catch (_) { /* keep the local fallback */ }
+}
+
 // ---- session list / switching --------------------------------------------
 // The server returns sessions in creation order and exposes no refresh API.
 // The page owns its list and sorts it locally by the UUIDv7 id (time-ordered),
@@ -780,7 +817,8 @@ function renderSessionList() {
     const row = el("div", "session-row" + (id === activeSessionId ? " active" : ""));
     const btn = el("button", "session-item");
     btn.type = "button";
-    btn.appendChild(el("div", "sid", id.slice(0, 8) + "…"));
+    btn.appendChild(el("div", "sid", sessionTitles.get(id) || id.slice(0, 8) + "…"));
+    btn.appendChild(el("div", "when", "#" + id.slice(-4)));
     btn.addEventListener("click", () => switchSession(id).catch(() => {}));
     const del = el("button", "session-del", "×");
     del.type = "button";
@@ -877,11 +915,6 @@ async function switchSession(id) {
     s.needsRender = false;
   }
   saveTab();
-  setStatus(
-    `已连接 · ${sessions.size} 个会话 · 当前 ${id.slice(0, 8)}…` +
-      (promptRunning ? ` · 正在回复 ${String(runningSessionId).slice(0, 8)}…` : ""),
-    "ok",
-  );
   renderSessionList();
 }
 
@@ -914,7 +947,6 @@ function scheduleReconnect() {
   if (reconnectTimer != null || intentionalClose) return;
   reconnectAttempt += 1;
   const wait = Math.min(500 * 2 ** Math.min(reconnectAttempt - 1, 4), 8000);
-  setStatus(`已断开 · ${(wait / 1000).toFixed(1)}s 后重连（第 ${reconnectAttempt} 次）`, "err");
   reconnectTimer = setTimeout(() => {
     reconnectTimer = null;
     openConnection(true);
@@ -925,11 +957,11 @@ function scheduleReconnect() {
 async function openConnection(reuse) {
   if (connecting) return;
   const url = $("wsUrl").value.trim();
-  if (!url) { setStatus("请填写 WebSocket 地址", "err"); return; }
+  if (!url) return;
 
   connecting = true;
   intentionalClose = false;
-  setStatus(reuse ? "重新连接中…" : "连接中…", "pending");
+  setConnected(false);
   $("connectBtn").disabled = true;
 
   // Fresh exchange on every connection: the token may have expired or the
@@ -941,7 +973,6 @@ async function openConnection(reuse) {
     connecting = false;
     intentionalClose = true;
     $("connectBtn").disabled = false;
-    setStatus("认证失败：" + e.message, "err");
     return;
   }
 
@@ -953,7 +984,6 @@ async function openConnection(reuse) {
     connecting = false;
     intentionalClose = true;
     $("connectBtn").disabled = false;
-    setStatus("无法创建连接：" + e.message, "err");
     return;
   }
 
@@ -961,11 +991,10 @@ async function openConnection(reuse) {
     if (ws !== socket) return;
     try {
       await request("initialize", { protocolVersion: 1 });
-      const auth = await request("authenticate", {
+      await request("authenticate", {
         methodId: "access-token",
         _meta: { accessToken: token },
       });
-      const appId = auth && auth._meta ? auth._meta.appId : "?";
 
       if (reuse && sessions.size) {
         // Re-claim every saved session on this new connection. Replay from the
@@ -1005,11 +1034,7 @@ async function openConnection(reuse) {
       }
       saveTab();
       reconnectAttempt = 0;
-      setStatus(
-        `已连接 · app: ${appId} · ${sessions.size} 个会话` +
-          (activeSessionId ? ` · 当前 ${activeSessionId.slice(0, 8)}…` : ""),
-        "ok",
-      );
+      setConnected(true);
       $("sendBtn").disabled = promptRunning;
       $("connectBtn").disabled = false;
       connecting = false;
@@ -1017,8 +1042,7 @@ async function openConnection(reuse) {
     } catch (e) {
       // Auth/init failures are not transient: stop retrying.
       intentionalClose = true;
-      setStatus("初始化/认证失败：" + formatError(e), "err");
-      addMsg("error", "认证失败：" + formatError(e));
+      addMsg("error", "连接失败，请检查服务后重试");
       connecting = false;
       $("connectBtn").disabled = false;
       try { socket.close(); } catch (_) { /* ignore */ }
@@ -1047,7 +1071,7 @@ async function openConnection(reuse) {
       flushTranscript(s);
       finishThoughts(s);
     }
-    if (!intentionalClose) setStatus("已断开", "err");
+    setConnected(false);
     $("sendBtn").disabled = true;
     $("cancelBtn").disabled = true;
     $("connectBtn").disabled = false;
@@ -1108,6 +1132,7 @@ async function send() {
   const sid = activeSessionId;
   const s = sessions.get(sid);
   addMsg("user", text, s);
+  ensureTitle(sid, text).catch(() => {});
 
   // Segments and cards are created lazily as updates arrive, in stream order.
   s.assistantEls.clear();
@@ -1122,10 +1147,6 @@ async function send() {
   // fully usable while a prompt runs in another session.
   $("sendBtn").disabled = true;
   $("cancelBtn").disabled = false;
-  setStatus(
-    `已连接 · ${sessions.size} 个会话 · 正在回复 ${sid.slice(0, 8)}…（切换会话仍可用）`,
-    "pending",
-  );
 
   try {
     let res;

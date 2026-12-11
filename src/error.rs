@@ -46,8 +46,8 @@ pub enum AgentError {
     /// `authenticate` attempt failed). `detail` is the stable `data.reason`.
     #[error("authentication required ({detail})")]
     Unauthenticated { detail: &'static str },
-    /// The config file's apps section could not be loaded or failed validation.
-    #[error("config file error: {0}")]
+    /// The requested app row could not be loaded or failed validation.
+    #[error("app configuration error: {0}")]
     AppsFile(String),
     /// Unexpected internal failure (e.g. a detached task ended without a result).
     #[error("internal error: {0}")]

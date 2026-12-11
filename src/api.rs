@@ -25,7 +25,7 @@ use axum::routing::post;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::app::AppRegistry;
+use crate::app::{load_by_api_key, load_by_id};
 use crate::auth::{issue_access_token, verify_access_token};
 use crate::config::ServerLimits;
 use crate::store::Store;
@@ -80,18 +80,19 @@ async fn access_token(State(state): State<ApiState>, Json(body): Json<IssueReque
     if body.app_key.is_empty() || body.subject.is_empty() || body.subject.len() > MAX_SUBJECT_LEN {
         return error(StatusCode::BAD_REQUEST, "invalid_request");
     }
-    let registry =
-        match AppRegistry::load_store_with_limits(state.store.as_ref(), &ServerLimits::default())
-            .await
-        {
-            Ok(registry) => registry,
-            Err(err) => {
-                tracing::error!(err = %err, "app registry load failed during access_token issue");
-                return error(StatusCode::INTERNAL_SERVER_ERROR, "apps_file_error");
-            }
-        };
-    let Some(app) = registry.find_by_api_key(&body.app_key) else {
-        return error(StatusCode::UNAUTHORIZED, "invalid_app_key");
+    let app = match load_by_api_key(
+        state.store.as_ref(),
+        &ServerLimits::default(),
+        &body.app_key,
+    )
+    .await
+    {
+        Ok(Some(app)) => app,
+        Ok(None) => return error(StatusCode::UNAUTHORIZED, "invalid_app_key"),
+        Err(err) => {
+            tracing::error!(err = %err, "app lookup failed during access_token issue");
+            return error(StatusCode::INTERNAL_SERVER_ERROR, "apps_file_error");
+        }
     };
     let issued = match issue_access_token(&state.jwt_secret, state.jwt_ttl, &app.id, &body.subject)
     {
@@ -139,18 +140,19 @@ async fn chat_completion(
         Ok(claims) => claims,
         Err(_) => return error(StatusCode::UNAUTHORIZED, "invalid_access_token"),
     };
-    let registry =
-        match AppRegistry::load_store_with_limits(state.store.as_ref(), &ServerLimits::default())
-            .await
-        {
-            Ok(registry) => registry,
-            Err(err) => {
-                tracing::error!(err = %err, "app registry load failed during chat completion");
-                return error(StatusCode::INTERNAL_SERVER_ERROR, "apps_file_error");
-            }
-        };
-    let Some(app) = registry.find_by_id(&claims.app_id) else {
-        return error(StatusCode::UNAUTHORIZED, "unknown_app");
+    let app = match load_by_id(
+        state.store.as_ref(),
+        &ServerLimits::default(),
+        &claims.app_id,
+    )
+    .await
+    {
+        Ok(Some(app)) => app,
+        Ok(None) => return error(StatusCode::UNAUTHORIZED, "unknown_app"),
+        Err(err) => {
+            tracing::error!(err = %err, "app lookup failed during chat completion");
+            return error(StatusCode::INTERNAL_SERVER_ERROR, "apps_file_error");
+        }
     };
 
     // The only intervention in the request body: supply the configured model

@@ -122,8 +122,11 @@ pub struct Snapshot {
 /// are acknowledged on commit.
 #[async_trait]
 pub trait SessionStore: Send + Sync {
-    /// All configured apps, sorted by id.
-    async fn list_apps(&self) -> Result<Vec<AppRow>>;
+    /// The app whose API key matches exactly, if any.
+    async fn app_by_api_key(&self, api_key: &str) -> Result<Option<AppRow>>;
+
+    /// The app with the given stable id, if any.
+    async fn app_by_id(&self, id: &str) -> Result<Option<AppRow>>;
 
     /// Insert one app; fails if the id or API key already exists.
     async fn insert_app(&self, row: AppRow) -> Result<()>;
@@ -226,8 +229,13 @@ pub trait Store: SessionStore + MessageStore {
 }
 
 enum Command {
-    ListApps {
-        reply: oneshot::Sender<Result<Vec<AppRow>>>,
+    AppByApiKey {
+        api_key: String,
+        reply: oneshot::Sender<Result<Option<AppRow>>>,
+    },
+    AppById {
+        id: String,
+        reply: oneshot::Sender<Result<Option<AppRow>>>,
     },
     InsertApp {
         row: AppRow,
@@ -371,8 +379,20 @@ impl SqliteStore {
 
 #[async_trait]
 impl SessionStore for SqliteStore {
-    async fn list_apps(&self) -> Result<Vec<AppRow>> {
-        self.request(|reply| Command::ListApps { reply }).await
+    async fn app_by_api_key(&self, api_key: &str) -> Result<Option<AppRow>> {
+        self.request(|reply| Command::AppByApiKey {
+            api_key: api_key.into(),
+            reply,
+        })
+        .await
+    }
+
+    async fn app_by_id(&self, id: &str) -> Result<Option<AppRow>> {
+        self.request(|reply| Command::AppById {
+            id: id.into(),
+            reply,
+        })
+        .await
     }
 
     async fn insert_app(&self, row: AppRow) -> Result<()> {
@@ -677,29 +697,11 @@ fn init_schema(conn: &Connection) -> Result<()> {
 fn run(mut conn: Connection, mut rx: mpsc::Receiver<Command>) {
     while let Some(command) = rx.blocking_recv() {
         match command {
-            Command::ListApps { reply } => {
-                let result = (|| -> Result<Vec<AppRow>> {
-                    let mut stmt = conn.prepare(
-                        "SELECT id, api_key, llm_base_url, llm_model, llm_api_key,
-                                system_prompt, context_model_window, context_max_output_tokens
-                         FROM app ORDER BY id",
-                    )?;
-                    let rows = stmt.query_map([], |row| {
-                        Ok(AppRow {
-                            id: row.get(0)?,
-                            api_key: row.get(1)?,
-                            llm_base_url: row.get(2)?,
-                            llm_model: row.get(3)?,
-                            llm_api_key: row.get(4)?,
-                            system_prompt: row.get(5)?,
-                            context_model_window: row.get(6)?,
-                            context_max_output_tokens: row.get(7)?,
-                        })
-                    })?;
-                    rows.collect::<std::result::Result<Vec<_>, _>>()
-                        .map_err(Into::into)
-                })();
-                let _ = reply.send(result);
+            Command::AppByApiKey { api_key, reply } => {
+                let _ = reply.send(read_app_row(&conn, "api_key", &api_key));
+            }
+            Command::AppById { id, reply } => {
+                let _ = reply.send(read_app_row(&conn, "id", &id));
             }
             Command::InsertApp { row, reply } => {
                 let result = conn
@@ -970,6 +972,31 @@ fn run(mut conn: Connection, mut rx: mpsc::Receiver<Command>) {
             Command::Shutdown => break,
         }
     }
+}
+
+/// Read exactly one app row. `column` is one of two internal constants, never
+/// caller input, so interpolating it into the SQL cannot inject anything.
+fn read_app_row(conn: &Connection, column: &str, value: &str) -> Result<Option<AppRow>> {
+    let sql = format!(
+        "SELECT id, api_key, llm_base_url, llm_model, llm_api_key,
+                system_prompt, context_model_window, context_max_output_tokens
+         FROM app WHERE {column} = ?1"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    stmt.query_row([value], |row| {
+        Ok(AppRow {
+            id: row.get(0)?,
+            api_key: row.get(1)?,
+            llm_base_url: row.get(2)?,
+            llm_model: row.get(3)?,
+            llm_api_key: row.get(4)?,
+            system_prompt: row.get(5)?,
+            context_model_window: row.get(6)?,
+            context_max_output_tokens: row.get(7)?,
+        })
+    })
+    .optional()
+    .map_err(Into::into)
 }
 
 fn read_checkpoint(
@@ -1399,7 +1426,10 @@ mod tests {
             store.close().await.unwrap();
         }
         let store = SqliteStore::open(&path).unwrap();
-        assert_eq!(store.list_apps().await.unwrap(), vec![row]);
+        assert_eq!(store.app_by_id("local").await.unwrap(), Some(row.clone()));
+        assert_eq!(store.app_by_api_key("secret").await.unwrap(), Some(row));
+        assert!(store.app_by_id("missing").await.unwrap().is_none());
+        assert!(store.app_by_api_key("missing").await.unwrap().is_none());
         store.close().await.unwrap();
     }
 }

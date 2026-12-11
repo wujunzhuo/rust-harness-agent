@@ -2538,6 +2538,60 @@ async fn session_delete_rejects_a_running_turn_until_it_finishes() {
 
 #[serial]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_broken_app_row_does_not_block_other_tenants() {
+    // Write a malformed row straight into SQLite: `create-app` would reject it,
+    // but an operator or a bad migration can still produce one. Looking up an
+    // unrelated, valid app must not validate the whole table.
+    let (llm_base_url, _mock) = start_mock_llm(vec![]).await;
+    let store = SqliteStore::memory();
+    seed_apps(
+        store.as_ref(),
+        vec![app_spec("test", TEST_API_KEY, &llm_base_url)],
+    )
+    .await;
+    let mut broken = app_spec("broken", "broken-key", &llm_base_url);
+    broken.llm_base_url = String::new();
+    store.insert_app(broken).await.unwrap();
+    let ws_url = start_acp_server(store).await;
+    let http_base = ws_url.replacen("ws://", "http://", 1);
+    let client = reqwest::Client::new();
+
+    // The valid tenant still exchanges its key and authenticates over ACP.
+    let response = client
+        .post(format!("{http_base}/api/access_token"))
+        .json(&json!({ "appKey": TEST_API_KEY, "subject": "browser-1" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let body: Value = response.json().await.unwrap();
+    assert!(body["accessToken"].as_str().is_some());
+
+    connect_collecting(&ws_url, |cx, _updates| {
+        Box::pin(async move {
+            initialize_and_authenticate(&cx, TEST_API_KEY).await;
+            Ok(())
+        })
+    })
+    .await;
+
+    // Only the broken app's own lookup fails.
+    let response = client
+        .post(format!("{http_base}/api/access_token"))
+        .json(&json!({ "appKey": "broken-key", "subject": "browser-1" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        response.status(),
+        reqwest::StatusCode::INTERNAL_SERVER_ERROR
+    );
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["error"], json!("apps_file_error"));
+}
+
+#[serial]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn access_token_endpoint_exchanges_the_app_key_for_a_jwt() {
     let env = start_test_env(vec![]).await;
     let http_base = env.ws_url.replacen("ws://", "http://", 1);

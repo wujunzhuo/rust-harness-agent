@@ -40,7 +40,7 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::app::AppRegistry;
+use crate::app::load_by_id;
 use crate::auth::{DEV_JWT_SECRET, verify_access_token};
 use crate::config::{AppConfig, ServerLimits};
 use crate::context::{ChatMessage, Role};
@@ -67,8 +67,8 @@ type AppSemaphoreRegistry = Arc<Mutex<HashMap<String, (usize, Arc<tokio::sync::S
 /// Process-level state shared by every connection's agent component.
 #[derive(Clone)]
 pub struct ServerCtx {
-    /// SQLite store holding apps and sessions. The apps table is re-read on
-    /// every `authenticate`, so edits apply to the next connection.
+    /// SQLite store holding apps and sessions. The authenticating app is read
+    /// on every `authenticate`, so edits apply to the next connection.
     pub store: Arc<dyn Store>,
     /// Process-level session registry keyed by `(app, subject, session)`.
     pub sessions: SessionRegistry,
@@ -455,30 +455,31 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
                     }
                 };
 
-                // Re-read the app table now: hot reload — edits apply to the
-                // next connection without a restart.
-                let registry = match AppRegistry::load_store_with_limits(
+                // Read just this app, so a broken tenant cannot block others.
+                // No cache: edits apply to the next connection without a restart.
+                let loaded = match load_by_id(
                     auth_server.store.as_ref(),
                     &auth_server.limits,
+                    &claims.app_id,
                 )
                 .await
                 {
-                    Ok(registry) => registry,
+                    Ok(Some(loaded)) => loaded,
+                    Ok(None) => {
+                        let _ = responder.respond_with_error(
+                            AgentError::Unauthenticated {
+                                detail: "unknown_app",
+                            }
+                            .into(),
+                        );
+                        return Ok(());
+                    }
                     Err(err) => {
-                        tracing::error!(err = %err, "config load failed during authenticate");
+                        tracing::error!(err = %err, "app lookup failed during authenticate");
                         let _ = responder
                             .respond_with_error(AgentError::AppsFile(err.to_string()).into());
                         return Ok(());
                     }
-                };
-                let Some(loaded) = registry.find_by_id(&claims.app_id) else {
-                    let _ = responder.respond_with_error(
-                        AgentError::Unauthenticated {
-                            detail: "unknown_app",
-                        }
-                        .into(),
-                    );
-                    return Ok(());
                 };
 
                 // One binding per connection: a second `authenticate` is rejected.
@@ -495,10 +496,10 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
                     }
                 }
                 let bound = BoundApp::from_loaded(
-                    loaded,
+                    &loaded,
                     &claims.sub,
                     auth_server.execution.clone(),
-                    auth_server.semaphore_for(loaded),
+                    auth_server.semaphore_for(&loaded),
                 );
 
                 tracing::info!(

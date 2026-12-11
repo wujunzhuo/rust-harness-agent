@@ -15,7 +15,6 @@ use uuid::Uuid;
 
 use harness_agent::agent::{ServerCtx, build_agent};
 use harness_agent::api;
-use harness_agent::app::AppRegistry;
 use harness_agent::config::{DEFAULT_CONFIG_PATH, ServerConfig};
 use harness_agent::store::{AppRow, SessionStore, SqliteStore, Store};
 
@@ -144,13 +143,11 @@ async fn serve(config: ServerConfig) -> Result<(), Box<dyn Error>> {
     }
     let server = ServerCtx::open(&config.db_path, config.jwt_secret.clone(), config.jwt_ttl)?;
 
-    // Fail fast: with no valid apps no client could ever authenticate.
-    let registry = AppRegistry::load_store(server.store.as_ref()).await?;
-    let app_ids: Vec<&str> = registry.apps.iter().map(|app| app.id.as_str()).collect();
+    // Apps are looked up per request, so the server can start before any app
+    // exists and pick up new ones without a restart.
     tracing::info!(
         bind_addr = %config.bind_addr,
         db_path = %config.db_path.display(),
-        apps = ?app_ids,
         "harness-agent starting"
     );
 

@@ -1,10 +1,12 @@
 //! Configuration: process-level settings and per-app runtime settings.
 //!
-//! Architecture: [`ServerConfig`] (bind address, SQLite path, session TTL) is
-//! read once at startup from `config.yaml`. The `apps` table of that SQLite
-//! file holds only customer-chosen settings (provider endpoint, model, system
-//! prompt, context window); everything else is a server-enforced limit from
-//! [`ServerLimits`], re-assembled into [`AppConfig`] on every `authenticate`.
+//! Architecture: [`ServerConfig`] (bind address, SQLite path, persistent JWT
+//! secret and TTL) is read once at startup from `config.yaml`,
+//! which is mandatory. The `apps` table of that SQLite file holds only
+//! customer-chosen settings (provider endpoint, model, system prompt, context
+//! window); everything else is a server-enforced limit from [`ServerLimits`],
+//! re-assembled into [`AppConfig`] on every `authenticate` and access-token
+//! issue.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -12,13 +14,17 @@ use std::time::Duration;
 use serde::Deserialize;
 
 use crate::context::ContextConfig;
-use crate::token::TokenizerKind;
+use crate::llm_token::TokenizerKind;
 
 /// Built-in system prompt for apps that do not set one.
 pub const DEFAULT_SYSTEM_PROMPT: &str = "You are a general-purpose agent running on a server. Your only tool is `bash`, which runs a single shell command in a fresh temporary directory. There is no persistent workspace and no file-editing tool: use shell commands to inspect data, run programs and produce results, and verify your work as you go. Be concise.";
 
 /// Default path of the server config file (relative to the cwd).
 pub const DEFAULT_CONFIG_PATH: &str = "config.yaml";
+
+/// Default lifetime of an issued `access_token`: one week. The tenant server
+/// caches the token until shortly before expiry, so a long TTL is safe.
+pub const DEFAULT_JWT_TTL_SECS: u64 = 604_800;
 
 /// Server-enforced LLM deadline for one streaming request.
 pub const LLM_TIMEOUT_SECS: u64 = 120;
@@ -71,11 +77,13 @@ impl Default for ServerLimits {
 pub struct ServerConfig {
     /// Address the HTTP/WebSocket server binds to.
     pub bind_addr: String,
-    /// How long a session survives after its last activity before the GC
-    /// drops it (and its SQLite rows).
-    pub session_ttl: Duration,
     /// Path of the SQLite file holding sessions, checkpoints and tool results.
     pub db_path: PathBuf,
+    /// Persistent HMAC secret used to sign `access_token` JWTs. Must survive
+    /// restarts; loaded from the gitignored config file.
+    pub jwt_secret: String,
+    /// Lifetime of an issued `access_token`.
+    pub jwt_ttl: Duration,
 }
 
 impl ServerConfig {
@@ -83,13 +91,15 @@ impl ServerConfig {
     /// directory is validated separately at startup); a malformed file is a
     /// hard error (fail fast).
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
-        let file = match std::fs::read_to_string(path) {
+        let file: ServerConfigFile = match std::fs::read_to_string(path) {
             Ok(text) => serde_yaml_ng::from_str(&text).map_err(|source| ConfigError::Parse {
                 path: path.to_path_buf(),
                 source,
             })?,
             Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
-                ServerConfigFile::default()
+                return Err(ConfigError::Missing {
+                    path: path.to_path_buf(),
+                });
             }
             Err(source) => {
                 return Err(ConfigError::Io {
@@ -98,10 +108,13 @@ impl ServerConfig {
                 });
             }
         };
+        crate::auth::validate_secret(&file.jwt_secret)
+            .map_err(|err| ConfigError::WeakSecret(err.to_string()))?;
         Ok(Self {
             bind_addr: file.bind_addr,
-            session_ttl: Duration::from_secs(file.session_ttl_secs),
             db_path: file.db_path,
+            jwt_secret: file.jwt_secret,
+            jwt_ttl: Duration::from_secs(file.jwt_ttl_secs),
         })
     }
 }
@@ -112,29 +125,31 @@ impl ServerConfig {
 struct ServerConfigFile {
     #[serde(default = "default_bind_addr")]
     bind_addr: String,
-    #[serde(default = "default_session_ttl_secs")]
-    session_ttl_secs: u64,
     #[serde(default = "default_db_path")]
     db_path: PathBuf,
+    /// Persistent signing secret. No default: a deployment must supply one.
+    jwt_secret: String,
+    #[serde(default = "default_jwt_ttl_secs")]
+    jwt_ttl_secs: u64,
 }
 
 impl Default for ServerConfigFile {
     fn default() -> Self {
         Self {
             bind_addr: default_bind_addr(),
-            session_ttl_secs: default_session_ttl_secs(),
             db_path: default_db_path(),
+            jwt_secret: String::new(),
+            jwt_ttl_secs: default_jwt_ttl_secs(),
         }
     }
 }
 
-fn default_bind_addr() -> String {
-    "127.0.0.1:8080".to_string()
+fn default_jwt_ttl_secs() -> u64 {
+    DEFAULT_JWT_TTL_SECS
 }
 
-fn default_session_ttl_secs() -> u64 {
-    // Seven days: sessions now live in SQLite rather than only in memory.
-    604_800
+fn default_bind_addr() -> String {
+    "127.0.0.1:8080".to_string()
 }
 
 fn default_db_path() -> PathBuf {
@@ -144,6 +159,11 @@ fn default_db_path() -> PathBuf {
 /// What went wrong loading the config file.
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
+    /// `config.yaml` is mandatory now: it holds the persistent JWT secret.
+    #[error("missing config file {}: copy config.example.yaml and set jwtSecret", path.display())]
+    Missing { path: PathBuf },
+    #[error("invalid JWT signing secret: {0}")]
+    WeakSecret(String),
     #[error("cannot read config file {}: {source}", path.display())]
     Io {
         path: PathBuf,
@@ -202,15 +222,15 @@ mod tests {
     fn defaults_are_sane() {
         let file = ServerConfigFile::default();
         assert_eq!(file.bind_addr, "127.0.0.1:8080");
-        assert_eq!(file.session_ttl_secs, 604_800);
+        assert_eq!(file.jwt_ttl_secs, DEFAULT_JWT_TTL_SECS);
     }
 
     #[test]
-    fn missing_file_uses_defaults() {
-        let cfg = ServerConfig::load(Path::new("/nonexistent/config.yaml"))
-            .expect("missing config file should yield defaults");
-        assert_eq!(cfg.bind_addr, "127.0.0.1:8080");
-        assert!(cfg.session_ttl.as_secs() > 0);
+    fn missing_file_is_a_hard_error() {
+        assert!(matches!(
+            ServerConfig::load(Path::new("/nonexistent/config.yaml")),
+            Err(ConfigError::Missing { .. })
+        ));
     }
 
     #[test]
@@ -222,13 +242,15 @@ mod tests {
             r#"
 # server
 bindAddr: 0.0.0.0:9000
-sessionTtlSecs: 60
+jwtSecret: abcdef0123456789abcdef0123456789
+jwtTtlSecs: 3600
 "#,
         )
         .unwrap();
         let cfg = ServerConfig::load(&path).unwrap();
         assert_eq!(cfg.bind_addr, "0.0.0.0:9000");
-        assert_eq!(cfg.session_ttl, Duration::from_secs(60));
+        assert_eq!(cfg.jwt_secret, "abcdef0123456789abcdef0123456789");
+        assert_eq!(cfg.jwt_ttl, Duration::from_secs(3600));
     }
 
     #[test]
@@ -236,7 +258,19 @@ sessionTtlSecs: 60
         let text = include_str!("../config.example.yaml");
         let file: ServerConfigFile = serde_yaml_ng::from_str(text).expect("example config");
         assert_eq!(file.bind_addr, "127.0.0.1:8080");
-        assert_eq!(file.session_ttl_secs, 604_800);
+        assert_eq!(file.jwt_ttl_secs, DEFAULT_JWT_TTL_SECS);
+        assert!(!file.jwt_secret.is_empty());
+    }
+
+    #[test]
+    fn weak_jwt_secret_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        std::fs::write(&path, "jwtSecret: too-short\n").unwrap();
+        assert!(matches!(
+            ServerConfig::load(&path),
+            Err(ConfigError::WeakSecret(_))
+        ));
     }
 
     #[test]

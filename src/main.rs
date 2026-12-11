@@ -8,19 +8,16 @@
 
 use std::error::Error;
 use std::path::PathBuf;
-use std::time::Duration;
 
 use agent_client_protocol_http::{AcpHttpServer, CorsOptions, ServerOptions};
 use clap::{Parser, Subcommand};
 use uuid::Uuid;
 
 use harness_agent::agent::{ServerCtx, build_agent};
+use harness_agent::api;
 use harness_agent::app::AppRegistry;
 use harness_agent::config::{DEFAULT_CONFIG_PATH, ServerConfig};
 use harness_agent::store::{AppRow, SessionStore, SqliteStore, Store};
-
-/// How often the session GC sweeps for expired sessions.
-const GC_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Default provider endpoint for new apps.
 const DEFAULT_BASE_URL: &str = "https://api.vivgrid.com/v1";
@@ -142,7 +139,7 @@ async fn serve(config: ServerConfig) -> Result<(), Box<dyn Error>> {
     {
         std::fs::create_dir_all(parent)?;
     }
-    let server = ServerCtx::open(config.session_ttl, &config.db_path)?;
+    let server = ServerCtx::open(&config.db_path, config.jwt_secret.clone(), config.jwt_ttl)?;
 
     // Fail fast: with no valid apps no client could ever authenticate.
     let registry = AppRegistry::load_store(server.store.as_ref()).await?;
@@ -151,26 +148,11 @@ async fn serve(config: ServerConfig) -> Result<(), Box<dyn Error>> {
         bind_addr = %config.bind_addr,
         db_path = %config.db_path.display(),
         apps = ?app_ids,
-        session_ttl_secs = config.session_ttl.as_secs(),
         "harness-agent starting"
     );
 
-    // Session GC: drop sessions idle past the TTL and without a turn slot.
-    // Sessions survive disconnects so a reconnect within the TTL can reuse
-    // them by id.
-    let gc_sessions = server.sessions.clone();
-    let ttl = server.session_ttl;
-    tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(GC_INTERVAL);
-        ticker.tick().await; // the first tick completes immediately
-        loop {
-            ticker.tick().await;
-            let evicted = gc_sessions.evict_expired(ttl).await;
-            if evicted > 0 {
-                tracing::debug!(evicted, "expired sessions evicted");
-            }
-        }
-    });
+    // Session lifetime is not managed here: a real deployment can back the
+    // store with Redis and let its own expiry policy reclaim idle sessions.
 
     // One agent component per connection; all share `server`.
     //
@@ -181,13 +163,21 @@ async fn serve(config: ServerConfig) -> Result<(), Box<dyn Error>> {
     // endpoint survives option changes (the 404 in the demo came from the
     // Python static server, not from this router).
     let agent_server = server.clone();
-    let app = AcpHttpServer::new(move || build_agent(agent_server.clone()))
+    let acp_router = AcpHttpServer::new(move || build_agent(agent_server.clone()))
         .with_options(
             ServerOptions::default()
                 .with_cors(CorsOptions::allow_any_origin())
                 .with_health_endpoint(true),
         )
         .into_router();
+    // Business REST API lives under /api/. The access-token endpoint is called
+    // server-to-server by the tenant's Python process; it never exposes the
+    // app API key to browsers.
+    let app = acp_router.merge(api::router(api::ApiState {
+        store: server.store.clone(),
+        jwt_secret: server.jwt_secret.clone(),
+        jwt_ttl: server.jwt_ttl,
+    }));
 
     let listener = tokio::net::TcpListener::bind(&config.bind_addr).await?;
     axum::serve(listener, app)

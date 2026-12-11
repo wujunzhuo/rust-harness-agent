@@ -1,20 +1,22 @@
-//! ACP v1 agent wiring: multi-tenant, `authenticate`-gated.
+//! ACP v1 agent wiring: multi-tenant, `access_token`-gated.
 //!
 //! Architecture: one agent component per connection, all sharing a
 //! [`ServerCtx`]. A connection starts unbound; `initialize` is reachable
-//! without auth (it advertises the `app-api-key` method), and `authenticate`
-//! resolves the connection's app from the config file and fills a per-connection
-//! `Mutex<Option<BoundApp>>` slot. Every session method reads that slot and
-//! answers `auth_required` when it is empty. Sessions live in the process-level
-//! [`SessionRegistry`] (keyed by app), not in the binding, so they survive
-//! disconnects. The SDK's factory builds the component before any message
-//! arrives, which is why the binding is a mutable slot rather than a parameter.
+//! without auth (it advertises the `access-token` method), and `authenticate`
+//! verifies the JWT in `_meta.accessToken`, resolving its `app_id` and opaque
+//! `sub` (subject). Every session method reads that binding and answers
+//! `auth_required` when it is empty.
 //!
-//! Unregistered methods (`session/load`, MCP, permissions, ...) get the SDK's
-//! standard `Method not found`, matching the advertised capabilities. See the
-//! README for the method surface and wire format.
+//! A connection may own **several** sessions at once: `session/new` and
+//! `session/load` add to its `owned_sessions` set instead of replacing a single
+//! binding. `session/prompt` / `session/cancel` name the session they target,
+//! and the server still enforces that a session is claimed by at most one live
+//! connection. Sessions live in the process-level [`SessionRegistry`] keyed by
+//! `(app_id, subject_id, session_id)`, so they survive disconnects. The SDK's
+//! factory builds the component before any message arrives, which is why the
+//! binding is a mutable slot rather than a parameter.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -39,6 +41,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::app::AppRegistry;
+use crate::auth::{DEV_JWT_SECRET, verify_access_token};
 use crate::config::{AppConfig, ServerLimits};
 use crate::context::{ChatMessage, Role};
 use crate::error::AgentError;
@@ -50,8 +53,8 @@ use crate::tool::ToolRegistry;
 use crate::turn;
 
 /// The only auth method advertised in `initialize` and expected in
-/// `authenticate`. The app's shared secret travels in `_meta.apiKey`.
-pub const AUTH_METHOD_ID: &str = "app-api-key";
+/// `authenticate`. The JWT access token travels in `_meta.accessToken`.
+pub const AUTH_METHOD_ID: &str = "access-token";
 
 /// Page size for `session/list`.
 const SESSION_LIST_LIMIT: usize = 50;
@@ -75,48 +78,62 @@ pub struct ServerCtx {
     /// SQLite store holding apps and sessions. The apps table is re-read on
     /// every `authenticate`, so edits apply to the next connection.
     pub store: Arc<dyn Store>,
-    /// Process-level session registry (app-scoped keys, TTL expiry).
+    /// Process-level session registry keyed by `(app, subject, session)`.
     pub sessions: SessionRegistry,
-    /// How long an idle session survives before the GC drops it.
-    pub session_ttl: Duration,
     /// Server-enforced budgets and limits, applied to every app.
     pub limits: ServerLimits,
     /// Backend implementation for shell command tools.
     pub execution: Arc<dyn ExecutionBackend>,
     /// Shared semaphore registry keyed by app id.
     tool_semaphores: AppSemaphoreRegistry,
+    /// Persistent secret used to sign and verify `access_token` JWTs.
+    pub jwt_secret: String,
+    /// Lifetime of issued access tokens.
+    pub jwt_ttl: Duration,
+}
+
+impl Default for ServerCtx {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl ServerCtx {
-    pub fn new(session_ttl: Duration) -> Self {
-        Self::with_store(SqliteStore::memory(), session_ttl)
+    pub fn new() -> Self {
+        Self::with_store(SqliteStore::memory())
     }
 
-    /// Use a shared store backend (tests and direct wiring).
-    pub fn with_store(store: Arc<dyn Store>, session_ttl: Duration) -> Self {
-        Self::with_store_and_limits(store, session_ttl, ServerLimits::default())
+    /// Use a shared store backend (tests and direct wiring). Uses the dev
+    /// secret so tests can issue tokens without a config file.
+    pub fn with_store(store: Arc<dyn Store>) -> Self {
+        Self::with_store_and_limits(store, ServerLimits::default())
     }
 
     /// Use explicit server limits (tests and future server-side tiers).
-    pub fn with_store_and_limits(
-        store: Arc<dyn Store>,
-        session_ttl: Duration,
-        limits: ServerLimits,
-    ) -> Self {
+    pub fn with_store_and_limits(store: Arc<dyn Store>, limits: ServerLimits) -> Self {
         Self {
             sessions: SessionRegistry::with_store(store.clone()),
-            session_ttl,
             limits,
             store,
             execution: Arc::new(SubprocessBackend),
             tool_semaphores: Arc::new(Mutex::new(HashMap::new())),
+            jwt_secret: DEV_JWT_SECRET.to_string(),
+            jwt_ttl: Duration::from_secs(crate::config::DEFAULT_JWT_TTL_SECS),
         }
     }
 
-    /// Production wiring: one SQLite file shared by apps and sessions.
-    pub fn open(session_ttl: Duration, db_path: &Path) -> Result<Self, SessionError> {
+    /// Production wiring: one SQLite file shared by apps and sessions, with a
+    /// persistent JWT secret from the server config.
+    pub fn open(
+        db_path: &Path,
+        jwt_secret: String,
+        jwt_ttl: Duration,
+    ) -> Result<Self, SessionError> {
         let sessions = SessionRegistry::open(db_path)?;
-        Ok(Self::with_store(sessions.store(), session_ttl))
+        let mut ctx = Self::with_store(sessions.store());
+        ctx.jwt_secret = jwt_secret;
+        ctx.jwt_ttl = jwt_ttl;
+        Ok(ctx)
     }
 
     pub fn with_execution(mut self, execution: Arc<dyn ExecutionBackend>) -> Self {
@@ -144,8 +161,7 @@ impl ServerCtx {
     }
 }
 
-/// Per-app runtime state, built when a connection authenticates (from the
-/// config file contents at that moment).
+/// Per-app runtime state, built when a connection authenticates.
 #[derive(Clone)]
 pub struct AppState {
     /// LLM provider client for this app.
@@ -154,15 +170,16 @@ pub struct AppState {
     pub config: Arc<AppConfig>,
 }
 
-/// The app a connection is bound to, resolved at `authenticate`.
+/// The app and subject a connection is bound to, resolved at `authenticate`.
 #[derive(Clone)]
 pub struct BoundApp {
     /// Tenant id; namespaces this connection's sessions.
     pub app_id: String,
+    /// Opaque tenant-side identity from the access token's `sub` claim.
+    pub subject_id: String,
     /// Per-app LLM client + config.
     pub state: AppState,
-    /// This app's tool registry, shared across its sessions; the per-turn
-    /// working directory comes from the session, not from here.
+    /// This app's tool registry, shared across its sessions.
     pub tools: Arc<ToolRegistry>,
     /// Backend used by command-execution tools.
     pub execution: Arc<dyn ExecutionBackend>,
@@ -173,12 +190,14 @@ pub struct BoundApp {
 impl BoundApp {
     fn from_loaded(
         loaded: &crate::app::LoadedApp,
+        subject_id: &str,
         execution: Arc<dyn ExecutionBackend>,
         tool_semaphore: Arc<tokio::sync::Semaphore>,
     ) -> Self {
         let config = Arc::new(loaded.config.clone());
         Self {
             app_id: loaded.id.clone(),
+            subject_id: subject_id.to_string(),
             state: AppState {
                 llm: LlmClient::new(&config),
                 config: config.clone(),
@@ -198,6 +217,7 @@ struct TurnGuard {
     token: CancellationToken,
     sessions: SessionRegistry,
     app_id: String,
+    subject_id: String,
     session_id: String,
     turn: crate::session::TurnHandle,
     active: bool,
@@ -217,10 +237,13 @@ impl Drop for TurnGuard {
         self.token.cancel();
         let sessions = self.sessions.clone();
         let app_id = self.app_id.clone();
+        let subject_id = self.subject_id.clone();
         let session_id = self.session_id.clone();
         let turn = self.turn.clone();
         tokio::spawn(async move {
-            sessions.end_turn(&app_id, &session_id, &turn).await;
+            sessions
+                .end_turn(&app_id, &subject_id, &session_id, &turn)
+                .await;
         });
     }
 }
@@ -311,16 +334,14 @@ fn replay_history(cx: &ConnectionTo<Client>, session_id: &SessionId, history: &[
 ///
 /// [`agent_client_protocol_http::AcpHttpServer`] calls this once per
 /// connection. The component starts unbound: `initialize` works immediately,
-/// everything else requires a successful `authenticate`, which resolves the
-/// connection's app from the config file and fills the connection's binding
-/// slot. Each connection gets its **own** [`ToolRegistry`] (per-app isolation
-/// — registries are never shared).
+/// everything else requires a successful `authenticate`. A connection can own
+/// multiple sessions; each session is still claimed by at most one connection.
 pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
     // Per-connection binding slot: empty until `authenticate` succeeds.
     let binding: Arc<Mutex<Option<BoundApp>>> = Arc::new(Mutex::new(None));
-    // One session per connection: set by authenticate (_meta.sessionId) or by
-    // the first session/new. prompt/cancel must name this exact session.
-    let session_binding: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    // Sessions this connection currently owns. A new/load adds one; delete
+    // removes one; prompt/cancel must name a member.
+    let owned_sessions: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
     // Stable identity of this connection, used to claim sessions. Released
     // when the connection terminates so a later client can take them over.
     let owner_id = Uuid::now_v7().simple().to_string();
@@ -329,29 +350,27 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
     let init_owner = owner_id.clone();
     let auth_server = server.clone();
     let auth_binding = binding.clone();
-    let auth_session = session_binding.clone();
-    let auth_owner = owner_id.clone();
     let new_server = server.clone();
     let new_binding = binding.clone();
-    let new_session_binding = session_binding.clone();
+    let new_owned = owned_sessions.clone();
     let new_owner = owner_id.clone();
     let prompt_server = server.clone();
     let prompt_binding = binding.clone();
-    let prompt_session_binding = session_binding.clone();
+    let prompt_owned = owned_sessions.clone();
     let prompt_owner = owner_id.clone();
     let load_server = server.clone();
     let load_binding = binding.clone();
-    let load_session_binding = session_binding.clone();
+    let load_owned = owned_sessions.clone();
     let load_owner = owner_id.clone();
     let list_server = server.clone();
     let list_binding = binding.clone();
     let delete_server = server.clone();
     let delete_binding = binding.clone();
-    let delete_session_binding = session_binding.clone();
+    let delete_owned = owned_sessions.clone();
     let delete_owner = owner_id.clone();
     let cancel_server = server.clone();
     let cancel_binding = binding.clone();
-    let cancel_session_binding = session_binding;
+    let cancel_owned = owned_sessions;
     let cancel_owner = owner_id;
 
     Agent
@@ -372,8 +391,6 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
                     watcher_sessions.release_owner(&watcher_owner).await;
                 });
 
-                // Protocol version: the v1 builder already rejects anything
-                // else, so echoing the requested version is always v1.
                 let capabilities = AgentCapabilities::new()
                     .load_session(true)
                     .session_capabilities(
@@ -391,10 +408,10 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
                     InitializeResponse::new(req.protocol_version)
                         .agent_capabilities(capabilities)
                         .auth_methods(vec![AuthMethod::Agent(
-                            AuthMethodAgent::new(AuthMethodId::new(AUTH_METHOD_ID), "App API key")
+                            AuthMethodAgent::new(AuthMethodId::new(AUTH_METHOD_ID), "Access token")
                                 .description(
-                                    "Identifies the tenant app; the shared secret \
-                                 travels in authenticate's _meta.apiKey",
+                                    "JWT obtained from the tenant server's access_token API; \
+                                     travels in authenticate's _meta.accessToken",
                                 ),
                         )])
                         .agent_info(Implementation::new(
@@ -406,7 +423,7 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
             on_receive_request!(),
         )
         // ------------------------------------------------------------------
-        // authenticate: resolve this connection's app, fill the binding slot
+        // authenticate: verify the access token and bind app + subject
         // ------------------------------------------------------------------
         .on_receive_request(
             async move |req: AuthenticateRequest, responder, _cx| {
@@ -419,23 +436,33 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
                     );
                     return Ok(());
                 }
-                // The app's shared secret arrives in `_meta.apiKey` (ACP
-                // reserves `_meta` for exactly this kind of extension).
                 let presented = req
                     .meta
                     .as_ref()
-                    .and_then(|meta| meta.get("apiKey"))
+                    .and_then(|meta| meta.get("accessToken"))
                     .and_then(Value::as_str)
                     .unwrap_or("");
                 if presented.is_empty() {
                     let _ = responder.respond_with_error(
                         AgentError::Unauthenticated {
-                            detail: "missing_api_key",
+                            detail: "missing_access_token",
                         }
                         .into(),
                     );
                     return Ok(());
                 }
+                let claims = match verify_access_token(&auth_server.jwt_secret, presented) {
+                    Ok(claims) => claims,
+                    Err(_) => {
+                        let _ = responder.respond_with_error(
+                            AgentError::Unauthenticated {
+                                detail: "invalid_access_token",
+                            }
+                            .into(),
+                        );
+                        return Ok(());
+                    }
+                };
 
                 // Re-read the app table now: hot reload — edits apply to the
                 // next connection without a restart.
@@ -453,18 +480,17 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
                         return Ok(());
                     }
                 };
-                let Some(loaded) = registry.find_by_api_key(presented) else {
+                let Some(loaded) = registry.find_by_id(&claims.app_id) else {
                     let _ = responder.respond_with_error(
                         AgentError::Unauthenticated {
-                            detail: "invalid_api_key",
+                            detail: "unknown_app",
                         }
                         .into(),
                     );
                     return Ok(());
                 };
 
-                // One binding per connection: a second `authenticate` (even
-                // with a valid API key) is rejected.
+                // One binding per connection: a second `authenticate` is rejected.
                 {
                     let slot = auth_binding.lock().unwrap();
                     if slot.is_some() {
@@ -479,32 +505,16 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
                 }
                 let bound = BoundApp::from_loaded(
                     loaded,
+                    &claims.sub,
                     auth_server.execution.clone(),
                     auth_server.semaphore_for(loaded),
                 );
 
-                // `_meta.sessionId` asks to take over an existing session. If
-                // another connection still holds it, reject so the client can
-                // create a new session instead of blending two conversations.
-                if let Some(session_id) = req
-                    .meta
-                    .as_ref()
-                    .and_then(|meta| meta.get("sessionId"))
-                    .and_then(Value::as_str)
-                    .filter(|id| !id.is_empty())
-                {
-                    if let Err(err) = auth_server
-                        .sessions
-                        .claim_session(&bound.app_id, session_id, &auth_owner)
-                        .await
-                    {
-                        let _ = responder.respond_with_error(AgentError::from(err).into());
-                        return Ok(());
-                    }
-                    *auth_session.lock().unwrap() = Some(session_id.to_string());
-                }
-
-                tracing::info!(app = %bound.app_id, "connection authenticated");
+                tracing::info!(
+                    app = %bound.app_id,
+                    subject = %bound.subject_id,
+                    "connection authenticated"
+                );
                 *auth_binding.lock().unwrap() = Some(bound);
 
                 let mut meta = serde_json::Map::new();
@@ -514,12 +524,10 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
             on_receive_request!(),
         )
         // ------------------------------------------------------------------
-        // session/new
+        // session/new: add a new session to this connection's owned set
         // ------------------------------------------------------------------
         .on_receive_request(
             async move |req: NewSessionRequest, responder, _cx| {
-                // v1 ignores `cwd` and `mcpServers`: sessions are plain
-                // in-memory conversations under the bound app.
                 let _ = req;
                 let Some(bound) = new_binding.lock().unwrap().clone() else {
                     let _ = responder.respond_with_error(
@@ -530,7 +538,11 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
                     );
                     return Ok(());
                 };
-                let session_id = match new_server.sessions.create(&bound.app_id).await {
+                let session_id = match new_server
+                    .sessions
+                    .create(&bound.app_id, &bound.subject_id)
+                    .await
+                {
                     Ok(session_id) => session_id,
                     Err(err) => {
                         let _ = responder.respond_with_error(AgentError::from(err).into());
@@ -539,29 +551,19 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
                 };
                 if let Err(err) = new_server
                     .sessions
-                    .claim_session(&bound.app_id, &session_id, &new_owner)
+                    .claim_session(&bound.app_id, &bound.subject_id, &session_id, &new_owner)
                     .await
                 {
                     let _ = responder.respond_with_error(AgentError::from(err).into());
                     return Ok(());
                 }
-                // A new session explicitly replaces this connection's binding.
-                let previous = {
-                    let mut bound_session = new_session_binding.lock().unwrap();
-                    bound_session.replace(session_id.clone())
-                };
-                if let Some(old) = previous {
-                    new_server
-                        .sessions
-                        .release_session(&bound.app_id, &old, &new_owner)
-                        .await;
-                }
+                new_owned.lock().unwrap().insert(session_id.clone());
                 responder.respond(NewSessionResponse::new(session_id))
             },
             on_receive_request!(),
         )
         // ------------------------------------------------------------------
-        // session/list: metadata only, app-scoped, newest first
+        // session/list: metadata only, scoped to the bound (app, subject)
         // ------------------------------------------------------------------
         .on_receive_request(
             async move |req: ListSessionsRequest, responder, _cx| {
@@ -588,7 +590,12 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
                 };
                 let mut rows = match list_server
                     .store
-                    .list_sessions(&bound.app_id, cursor, SESSION_LIST_LIMIT + 1)
+                    .list_sessions(
+                        &bound.app_id,
+                        &bound.subject_id,
+                        cursor,
+                        SESSION_LIST_LIMIT + 1,
+                    )
                     .await
                 {
                     Ok(rows) => rows,
@@ -621,7 +628,7 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
             on_receive_request!(),
         )
         // ------------------------------------------------------------------
-        // session/load: claim the session, replay history, then bind it
+        // session/load: claim the session, replay history, add to owned set
         // ------------------------------------------------------------------
         .on_receive_request(
             async move |req: LoadSessionRequest, responder, cx| {
@@ -637,41 +644,29 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
                 let session_id = req.session_id.0.to_string();
                 if let Err(err) = load_server
                     .sessions
-                    .claim_session(&bound.app_id, &session_id, &load_owner)
+                    .claim_session(&bound.app_id, &bound.subject_id, &session_id, &load_owner)
                     .await
                 {
                     let _ = responder.respond_with_error(AgentError::from(err).into());
                     return Ok(());
                 }
-                // Loading a session replaces this connection's binding, just
-                // like session/new. The old claim is released after the new
-                // one succeeds.
-                let previous = {
-                    let mut slot = load_session_binding.lock().unwrap();
-                    slot.replace(session_id.clone())
-                };
-                if let Some(old) = previous.filter(|old| old != &session_id) {
-                    load_server
-                        .sessions
-                        .release_session(&bound.app_id, &old, &load_owner)
-                        .await;
-                }
                 let Some((history, _checkpoint)) = load_server
                     .sessions
-                    .snapshot_without_touch(&bound.app_id, &session_id)
+                    .snapshot_without_touch(&bound.app_id, &bound.subject_id, &session_id)
                     .await
                 else {
                     let _ = responder
                         .respond_with_error(AgentError::SessionNotFound(session_id).into());
                     return Ok(());
                 };
+                load_owned.lock().unwrap().insert(session_id);
                 replay_history(&cx, &req.session_id, &history);
                 responder.respond(LoadSessionResponse::new())
             },
             on_receive_request!(),
         )
         // ------------------------------------------------------------------
-        // session/delete: soft-delete any session of the bound app
+        // session/delete: soft-delete any session of the bound (app, subject)
         // ------------------------------------------------------------------
         .on_receive_request(
             async move |req: DeleteSessionRequest, responder, _cx| {
@@ -687,16 +682,11 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
                 let session_id = req.session_id.0.to_string();
                 match delete_server
                     .sessions
-                    .delete_session(&bound.app_id, &session_id, &delete_owner)
+                    .delete_session(&bound.app_id, &bound.subject_id, &session_id, &delete_owner)
                     .await
                 {
                     Ok(true) => {
-                        // Deleting the currently bound session leaves the
-                        // connection unbound; the client picks another one.
-                        let mut slot = delete_session_binding.lock().unwrap();
-                        if slot.as_deref() == Some(session_id.as_str()) {
-                            *slot = None;
-                        }
+                        delete_owned.lock().unwrap().remove(&session_id);
                         responder.respond(DeleteSessionResponse::new())
                     }
                     Ok(false) => {
@@ -713,7 +703,7 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
             on_receive_request!(),
         )
         // ------------------------------------------------------------------
-        // session/prompt
+        // session/prompt: any session owned by this connection
         // ------------------------------------------------------------------
         .on_receive_request(
             async move |req: PromptRequest, responder, cx| {
@@ -731,39 +721,28 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
                     let _ = responder.respond_with_error(AgentError::EmptyPrompt.into());
                     return Ok(());
                 }
-
-                // One connection, one session: a prompt may only name the
-                // session this connection claimed at authenticate/new.
-                match prompt_session_binding.lock().unwrap().clone() {
-                    None => {
-                        let _ = responder.respond_with_error(
-                            AgentError::SessionNotFound(req.session_id.0.to_string()).into(),
-                        );
+                let session_id = req.session_id.0.to_string();
+                // The connection must own the named session; no single-session
+                // binding, but sessions are still exclusive across connections.
+                {
+                    let owned = prompt_owned.lock().unwrap();
+                    if !owned.contains(&session_id) {
+                        let _ = responder
+                            .respond_with_error(AgentError::SessionNotFound(session_id).into());
                         return Ok(());
                     }
-                    Some(bound) if bound.as_str() != &*req.session_id.0 => {
-                        let _ =
-                            responder.respond_with_error(AgentError::SessionAlreadyBound.into());
-                        return Ok(());
-                    }
-                    Some(_) => {}
                 }
-
-                // Sessions are owned by one connection at a time, so a second
-                // client cannot append to a conversation it does not own.
                 if let Err(err) = prompt_server
                     .sessions
-                    .claim_session(&bound.app_id, &req.session_id.0, &prompt_owner)
+                    .claim_session(&bound.app_id, &bound.subject_id, &session_id, &prompt_owner)
                     .await
                 {
                     let _ = responder.respond_with_error(AgentError::from(err).into());
                     return Ok(());
                 }
-
-                // Claim the session's turn slot (rejects concurrent prompts).
                 let turn = match prompt_server
                     .sessions
-                    .begin_turn(&bound.app_id, &req.session_id.0)
+                    .begin_turn(&bound.app_id, &bound.subject_id, &session_id)
                     .await
                 {
                     Ok(turn) => turn,
@@ -773,12 +752,12 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
                     }
                 };
                 let token = turn.token().clone();
-                let session_id = req.session_id.0.to_string();
 
                 let task_cx = cx.clone();
                 let task_bound = bound.clone();
                 let task_sessions = prompt_server.sessions.clone();
                 let task_app_id = bound.app_id.clone();
+                let task_subject_id = bound.subject_id.clone();
                 let task_session_id = session_id.clone();
                 let task_turn = turn.clone();
                 let task_token = token.clone();
@@ -792,6 +771,7 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
                         token: task_token.clone(),
                         sessions: task_sessions.clone(),
                         app_id: task_app_id.clone(),
+                        subject_id: task_subject_id.clone(),
                         session_id: task_session_id.clone(),
                         turn: task_turn.clone(),
                         active: true,
@@ -799,6 +779,7 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
                     let outcome = turn::run_turn(
                         &task_cx,
                         &task_sessions,
+                        &task_subject_id,
                         &task_session_id,
                         &text,
                         &task_bound,
@@ -807,7 +788,7 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
                     )
                     .await;
                     task_sessions
-                        .end_turn(&task_app_id, &task_session_id, &task_turn)
+                        .end_turn(&task_app_id, &task_subject_id, &task_session_id, &task_turn)
                         .await;
                     guard.disarm();
                     let _ = outcome_tx.send(outcome);
@@ -851,23 +832,28 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
         // ------------------------------------------------------------------
         .on_receive_notification(
             async move |notif: CancelNotification, _cx| {
-                // Bind before the `if`: a MutexGuard created in an `if let`
-                // scrutinee would live across the `.await` below (not Send).
                 let bound = cancel_binding.lock().unwrap().clone();
                 if let Some(bound) = bound {
-                    let is_bound = cancel_session_binding.lock().unwrap().as_deref()
-                        == Some(&*notif.session_id.0);
-                    if !is_bound
+                    let owned = cancel_owned
+                        .lock()
+                        .unwrap()
+                        .contains(notif.session_id.0.as_ref());
+                    if !owned
                         || !cancel_server
                             .sessions
-                            .is_owner(&bound.app_id, &notif.session_id.0, &cancel_owner)
+                            .is_owner(
+                                &bound.app_id,
+                                &bound.subject_id,
+                                &notif.session_id.0,
+                                &cancel_owner,
+                            )
                             .await
                     {
                         return Ok(());
                     }
                     let cancelled = cancel_server
                         .sessions
-                        .cancel(&bound.app_id, &notif.session_id.0)
+                        .cancel(&bound.app_id, &bound.subject_id, &notif.session_id.0)
                         .await;
                     tracing::debug!(
                         app = %bound.app_id,
@@ -901,26 +887,25 @@ mod tests {
     use agent_client_protocol::v1::schema::TextContent;
 
     #[test]
-    fn initialize_response_carries_auth_method_on_the_wire() {
+    fn initialize_response_carries_access_token_auth_method_on_the_wire() {
         let resp = InitializeResponse::new(agent_client_protocol::schema::ProtocolVersion::V1)
             .auth_methods(vec![AuthMethod::Agent(AuthMethodAgent::new(
-                AuthMethodId::new("app-api-key"),
-                "App API key",
+                AuthMethodId::new("access-token"),
+                "Access token",
             ))]);
         let json = serde_json::to_value(&resp).unwrap();
         let methods = json["authMethods"]
             .as_array()
             .expect("authMethods should be an array");
         assert_eq!(methods.len(), 1, "{json}");
-        assert_eq!(methods[0]["id"], json!("app-api-key"));
-        assert_eq!(methods[0]["name"], json!("App API key"));
+        assert_eq!(methods[0]["id"], json!("access-token"));
+        assert_eq!(methods[0]["name"], json!("Access token"));
     }
 
     #[test]
     fn load_session_request_requires_mcp_servers_field() {
         // The SDK schema does not mark `mcpServers` as serde-default: clients
-        // must send it (an empty array is enough). The demo UI used to omit it
-        // and every session/load was rejected with -32602.
+        // must send it (an empty array is enough).
         assert!(
             serde_json::from_value::<LoadSessionRequest>(json!({
                 "sessionId": "s",

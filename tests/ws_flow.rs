@@ -1,10 +1,11 @@
 //! End-to-end tests: a real ACP client (WebSocket) drives the agent, which
 //! talks to a mock OpenAI-compatible LLM server.
 //!
-//! Covers: initialize capabilities, the `authenticate` gate, session/new,
+//! Covers: initialize capabilities, `access_token` authentication (including
+//! the `/api/access_token` exchange), multiple sessions on one connection,
 //! streaming `agent_message_chunk` updates, multi-turn history,
 //! `session/cancel` interruption, rate-limit error mapping, the tool-call
-//! loop, and multi-tenancy (per-app isolation, session reuse across
+//! loop, and multi-tenancy (per-app/subject isolation, session reuse across
 //! reconnects).
 
 use std::collections::VecDeque;
@@ -34,6 +35,8 @@ use agent_client_protocol_http::{AcpHttpServer, HttpClient};
 use serial_test::serial;
 
 use harness_agent::agent::{ServerCtx, build_agent};
+use harness_agent::api;
+use harness_agent::auth::{DEV_JWT_SECRET, issue_access_token, verify_access_token};
 use harness_agent::config::ServerLimits;
 use harness_agent::store::{AppRow, SqliteStore, Store};
 
@@ -373,28 +376,35 @@ async fn start_mock_llm(script: Vec<Scripted>) -> (String, MockLlm) {
 
 /// ACP server with a specific SQLite store, for restart-recovery tests.
 async fn start_acp_server_with_db(db_path: PathBuf, apps: Vec<AppRow>) -> String {
-    let server = ServerCtx::open(Duration::from_secs(900), &db_path).unwrap();
+    let server = ServerCtx::open(
+        &db_path,
+        DEV_JWT_SECRET.to_string(),
+        Duration::from_secs(3_600),
+    )
+    .unwrap();
     seed_apps(server.store.as_ref(), apps).await;
     spawn_acp_server(server).await
 }
 
 /// Start the ACP server with an in-memory store (like main.rs, minus the file).
 async fn start_acp_server(store: Arc<dyn Store>) -> String {
-    spawn_acp_server(ServerCtx::with_store(store, Duration::from_secs(900))).await
+    spawn_acp_server(ServerCtx::with_store(store)).await
 }
 
 /// Start with explicit server limits (deadline/policy tests).
 async fn start_acp_server_with_limits(store: Arc<dyn Store>, limits: ServerLimits) -> String {
-    spawn_acp_server(ServerCtx::with_store_and_limits(
-        store,
-        Duration::from_secs(900),
-        limits,
-    ))
-    .await
+    spawn_acp_server(ServerCtx::with_store_and_limits(store, limits)).await
 }
 
 async fn spawn_acp_server(server: ServerCtx) -> String {
-    let app = AcpHttpServer::new(move || build_agent(server.clone())).into_router();
+    let api_router = api::router(api::ApiState {
+        store: server.store.clone(),
+        jwt_secret: server.jwt_secret.clone(),
+        jwt_ttl: server.jwt_ttl,
+    });
+    let app = AcpHttpServer::new(move || build_agent(server.clone()))
+        .into_router()
+        .merge(api_router);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -446,11 +456,16 @@ async fn a_session_cannot_be_claimed_by_two_connections() {
                 .await
                 .unwrap();
 
-            // Taking over a held session is rejected at authenticate.
+            // A valid access token is not enough: the session is still held
+            // by the first connection, so loading it is rejected.
+            cx.send_request(authenticate_request(TEST_API_KEY))
+                .block_task()
+                .await
+                .unwrap();
             let error = cx
-                .send_request(authenticate_request_with_session(
-                    TEST_API_KEY,
-                    &session_id.0,
+                .send_request(LoadSessionRequest::new(
+                    session_id.clone(),
+                    std::env::temp_dir(),
                 ))
                 .block_task()
                 .await
@@ -460,12 +475,8 @@ async fn a_session_cannot_be_claimed_by_two_connections() {
                 json!("session_in_use")
             );
 
-            // The rejected connection can authenticate cleanly and create its
-            // own session instead of sharing the first one's history.
-            cx.send_request(authenticate_request(TEST_API_KEY))
-                .block_task()
-                .await
-                .unwrap();
+            // The rejected connection creates its own session instead of
+            // sharing the first one's history.
             let fresh = cx
                 .send_request(NewSessionRequest::new(std::env::temp_dir()))
                 .block_task()
@@ -474,8 +485,7 @@ async fn a_session_cannot_be_claimed_by_two_connections() {
                 .session_id;
             assert_ne!(fresh.0, session_id.0);
 
-            // This connection is bound to its own session, so prompting the
-            // other connection's id is rejected too.
+            // This connection does not own the other connection's session.
             let error = cx
                 .send_request(PromptRequest::new(session_id, vec![text_block("hi")]))
                 .block_task()
@@ -483,7 +493,7 @@ async fn a_session_cannot_be_claimed_by_two_connections() {
                 .unwrap_err();
             assert_eq!(
                 error.data.as_ref().unwrap()["reason"],
-                json!("session_already_bound")
+                json!("session_not_found")
             );
             Ok(())
         })
@@ -495,11 +505,17 @@ async fn a_session_cannot_be_claimed_by_two_connections() {
 
 #[serial]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn session_new_replaces_the_connection_binding() {
-    let env = start_test_env(vec![Scripted::Text {
-        chunks: vec!["ok".into()],
-        chunk_delay_ms: 0,
-    }])
+async fn one_connection_can_prompt_multiple_sessions() {
+    let env = start_test_env(vec![
+        Scripted::Text {
+            chunks: vec!["ok".into()],
+            chunk_delay_ms: 0,
+        },
+        Scripted::Text {
+            chunks: vec!["ok".into()],
+            chunk_delay_ms: 0,
+        },
+    ])
     .await;
     connect_collecting(&env.ws_url, |cx, _| {
         Box::pin(async move {
@@ -512,15 +528,13 @@ async fn session_new_replaces_the_connection_binding() {
                 .session_id;
             assert_ne!(first.0, second.0);
 
-            let error = cx
+            // Both sessions belong to this connection: either can be prompted.
+            let response = cx
                 .send_request(PromptRequest::new(first, vec![text_block("hi")]))
                 .block_task()
                 .await
-                .unwrap_err();
-            assert_eq!(
-                error.data.as_ref().unwrap()["reason"],
-                json!("session_already_bound")
-            );
+                .unwrap();
+            assert_eq!(response.stop_reason, StopReason::EndTurn);
 
             let response = cx
                 .send_request(PromptRequest::new(second, vec![text_block("hi")]))
@@ -561,10 +575,7 @@ async fn session_claim_is_released_when_connection_closes() {
                 .await
                 .unwrap();
             let response = cx
-                .send_request(authenticate_request_with_session(
-                    TEST_API_KEY,
-                    &session_id.0,
-                ))
+                .send_request(authenticate_request(TEST_API_KEY))
                 .block_task()
                 .await
                 .unwrap();
@@ -572,6 +583,11 @@ async fn session_claim_is_released_when_connection_closes() {
                 serde_json::to_value(&response).unwrap()["_meta"]["appId"],
                 json!("test")
             );
+            // The former owner released the claim; reloading works.
+            cx.send_request(LoadSessionRequest::new(session_id, std::env::temp_dir()))
+                .block_task()
+                .await
+                .unwrap();
             Ok(())
         })
     })
@@ -683,19 +699,34 @@ fn tool_call_updates(updates: &Updates, tool_call_id: &str) -> Vec<ToolCallUpdat
         .collect()
 }
 
-/// An `authenticate` request carrying an API key in `_meta.apiKey`.
-fn authenticate_request(api_key: &str) -> AuthenticateRequest {
-    let mut meta = serde_json::Map::new();
-    meta.insert("apiKey".to_string(), json!(api_key));
-    AuthenticateRequest::new(AuthMethodId::new("app-api-key")).meta(meta)
+/// Test-only shortcut: issue an access token directly with the dev secret.
+/// Browser clients obtain theirs from `/api/access_token` instead.
+fn access_token_for(api_key: &str) -> String {
+    let app_id = match api_key {
+        TEST_API_KEY => "test",
+        "key-a" => "app-a",
+        "key-b" => "app-b",
+        _ => "test",
+    };
+    issue_access_token(
+        DEV_JWT_SECRET,
+        Duration::from_secs(3_600),
+        app_id,
+        "test-subject",
+    )
+    .unwrap()
+    .access_token
 }
 
-/// `authenticate` asking to take over a known session id.
-fn authenticate_request_with_session(api_key: &str, session_id: &str) -> AuthenticateRequest {
+/// An `authenticate` request carrying an access token in `_meta.accessToken`.
+fn authenticate_request(api_key: &str) -> AuthenticateRequest {
+    authenticate_request_with_access_token(&access_token_for(api_key))
+}
+
+fn authenticate_request_with_access_token(access_token: &str) -> AuthenticateRequest {
     let mut meta = serde_json::Map::new();
-    meta.insert("apiKey".to_string(), json!(api_key));
-    meta.insert("sessionId".to_string(), json!(session_id));
-    AuthenticateRequest::new(AuthMethodId::new("app-api-key")).meta(meta)
+    meta.insert("accessToken".to_string(), json!(access_token));
+    AuthenticateRequest::new(AuthMethodId::new("access-token")).meta(meta)
 }
 
 /// `initialize` + `authenticate`: binds the connection to the test app.
@@ -710,20 +741,20 @@ async fn initialize_and_authenticate(cx: &ConnectionTo<Agent>, api_key: &str) {
         .unwrap();
 }
 
-/// `initialize` + `authenticate` claiming an existing session by id.
+/// `initialize` + `authenticate` + `session/load` claiming an existing session.
 async fn initialize_and_authenticate_session(
     cx: &ConnectionTo<Agent>,
     api_key: &str,
     session_id: &str,
 ) {
-    cx.send_request(InitializeRequest::new(ProtocolVersion::V1))
-        .block_task()
-        .await
-        .unwrap();
-    cx.send_request(authenticate_request_with_session(api_key, session_id))
-        .block_task()
-        .await
-        .unwrap();
+    initialize_and_authenticate(cx, api_key).await;
+    cx.send_request(LoadSessionRequest::new(
+        SessionId::from(session_id.to_string()),
+        std::env::temp_dir(),
+    ))
+    .block_task()
+    .await
+    .unwrap();
 }
 
 /// `initialize` + `authenticate` + `session/new`; returns the new session id.
@@ -764,12 +795,12 @@ async fn initialize_advertises_minimal_capabilities() {
             assert!(!caps.prompt_capabilities.audio);
             assert!(!caps.prompt_capabilities.embedded_context);
 
-            // Exactly one auth method: the app-api-key agent method.
+            // Exactly one auth method: the access-token agent method.
             assert_eq!(init.auth_methods.len(), 1);
             match &init.auth_methods[0] {
                 AuthMethod::Agent(method) => {
-                    assert_eq!(&*method.id.0, "app-api-key");
-                    assert_eq!(method.name, "App API key");
+                    assert_eq!(&*method.id.0, "access-token");
+                    assert_eq!(method.name, "Access token");
                 }
                 other => panic!("unexpected auth method: {other:?}"),
             }
@@ -1592,7 +1623,7 @@ async fn unauthenticated_session_methods_are_rejected() {
 
 #[serial]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn authenticate_rejects_bad_api_keys() {
+async fn authenticate_rejects_invalid_access_tokens() {
     let env = start_test_env(vec![]).await;
     connect_collecting(&env.ws_url, |cx, _updates| {
         Box::pin(async move {
@@ -1601,28 +1632,31 @@ async fn authenticate_rejects_bad_api_keys() {
                 .await
                 .unwrap();
 
-            // Wrong API key.
+            // Malformed access token.
             let error = cx
-                .send_request(authenticate_request("wrong-token"))
+                .send_request(authenticate_request_with_access_token("not-a-jwt"))
                 .block_task()
                 .await
                 .unwrap_err();
             assert_eq!(error.code.value(), -32000);
             let data = error.data.as_ref().expect("error carries data");
-            assert_eq!(data["reason"], json!("invalid_api_key"));
+            assert_eq!(data["reason"], json!("invalid_access_token"));
 
-            // Missing API key (no `_meta`).
+            // Missing access token (no `_meta`).
             let error = cx
-                .send_request(AuthenticateRequest::new(AuthMethodId::new("app-api-key")))
+                .send_request(AuthenticateRequest::new(AuthMethodId::new("access-token")))
                 .block_task()
                 .await
                 .unwrap_err();
             let data = error.data.as_ref().expect("error carries data");
-            assert_eq!(data["reason"], json!("missing_api_key"));
+            assert_eq!(data["reason"], json!("missing_access_token"));
 
             // Unknown method id.
             let mut meta = serde_json::Map::new();
-            meta.insert("apiKey".to_string(), json!(TEST_API_KEY));
+            meta.insert(
+                "accessToken".to_string(),
+                json!(access_token_for(TEST_API_KEY)),
+            );
             let error = cx
                 .send_request(AuthenticateRequest::new(AuthMethodId::new("nope")).meta(meta))
                 .block_task()
@@ -1749,7 +1783,7 @@ async fn sessions_are_isolated_between_apps() {
 
 #[serial]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn session_survives_reconnect_within_ttl() {
+async fn session_survives_reconnect() {
     let env = start_test_env(vec![
         Scripted::Text {
             chunks: vec!["first".into()],
@@ -1781,7 +1815,7 @@ async fn session_survives_reconnect_within_ttl() {
     })
     .await;
     // The scenario finished: connection 1 is torn down. The session lives on
-    // in the process-level registry (TTL 900s, no GC in tests).
+    // in the process-level registry (there is no TTL/GC in this service).
 
     // Connection 2: authenticate fresh, reuse the session by id.
     let session_id = session_id.lock().unwrap().clone().expect("captured");
@@ -2166,4 +2200,41 @@ async fn session_delete_soft_deletes_and_hides_the_session() {
         })
     })
     .await;
+}
+
+#[serial]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn access_token_endpoint_exchanges_the_app_key_for_a_jwt() {
+    let env = start_test_env(vec![]).await;
+    let http_base = env.ws_url.replacen("ws://", "http://", 1);
+    let client = reqwest::Client::new();
+    let url = format!("{http_base}/api/access_token");
+
+    // The app key is accepted server-to-server and never returned.
+    let response = client
+        .post(&url)
+        .json(&json!({ "appKey": TEST_API_KEY, "subject": "browser-1" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let body: Value = response.json().await.unwrap();
+    let access_token = body["accessToken"].as_str().expect("accessToken");
+    assert!(body["expiresAt"].as_i64().unwrap() > 0);
+    assert!(body.get("appKey").is_none());
+    let claims = verify_access_token(DEV_JWT_SECRET, access_token).unwrap();
+    assert_eq!(claims.app_id, "test");
+    assert_eq!(claims.sub, "browser-1");
+
+    // A wrong app key gets a 401 and no token.
+    let response = client
+        .post(&url)
+        .json(&json!({ "appKey": "wrong-key", "subject": "browser-1" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["error"], json!("invalid_app_key"));
+    assert!(body.get("accessToken").is_none());
 }

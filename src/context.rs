@@ -16,7 +16,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::token::{TokenCounter, TokenizerKind};
+use crate::llm_token::{LlmTokenCounter, TokenizerKind};
 
 /// Default total context window assumed for an app that does not override it.
 pub const DEFAULT_MODEL_WINDOW: usize = 131_072;
@@ -196,7 +196,7 @@ pub struct ContextConfig {
     /// Maximum tokens in a generated summary.
     pub summary_max_tokens: usize,
     /// BPE encoding used for counting.
-    pub tokenizer: crate::token::TokenizerKind,
+    pub tokenizer: crate::llm_token::TokenizerKind,
 }
 
 impl Default for ContextConfig {
@@ -211,7 +211,7 @@ impl Default for ContextConfig {
             compress_at_tokens: None,
             summary_target_ratio: DEFAULT_SUMMARY_TARGET_RATIO,
             summary_max_tokens: DEFAULT_SUMMARY_MAX_TOKENS,
-            tokenizer: crate::token::TokenizerKind::Cl100kBase,
+            tokenizer: crate::llm_token::TokenizerKind::Cl100kBase,
         }
     }
 }
@@ -310,7 +310,7 @@ pub fn turn_count(messages: &[ChatMessage]) -> usize {
 /// The newest turn is always retained, even if it alone exceeds the target.
 pub fn retention_start(
     messages: &[ChatMessage],
-    counter: &TokenCounter,
+    counter: &LlmTokenCounter,
     target_tokens: usize,
     max_turns: usize,
 ) -> usize {
@@ -370,10 +370,10 @@ pub fn elide_old_tool_results(messages: &[ChatMessage], keep_recent: usize) -> V
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::token::{TokenCounter, TokenizerKind};
+    use crate::llm_token::{LlmTokenCounter, TokenizerKind};
 
-    fn counter() -> TokenCounter {
-        TokenCounter::new(TokenizerKind::Cl100kBase)
+    fn counter() -> LlmTokenCounter {
+        LlmTokenCounter::new(TokenizerKind::Cl100kBase)
     }
 
     fn turn(user: &str, assistant: &str) -> Vec<ChatMessage> {

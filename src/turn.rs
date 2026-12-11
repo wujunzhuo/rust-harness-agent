@@ -32,9 +32,9 @@ use crate::agent::BoundApp;
 use crate::context::{ChatMessage, ToolCallRequest};
 use crate::error::AgentError;
 use crate::llm::{FinishReason, LlmDelta};
+use crate::llm_token::LlmTokenCounter;
 use crate::prompt::{Prepared, build_prompt};
 use crate::session::SessionRegistry;
-use crate::token::TokenCounter;
 use crate::tool::{AppContext, ToolResult};
 
 /// Why a turn ended. Maps 1:1 onto an ACP `StopReason`.
@@ -61,7 +61,7 @@ const MAX_TOOL_CALLS_PER_RESPONSE: usize = 64;
 
 /// Attach an exact token count so the store can persist it and later prompt
 /// assembly can reuse it instead of re-encoding the message.
-fn counted(mut msg: ChatMessage, counter: &TokenCounter) -> ChatMessage {
+fn counted(mut msg: ChatMessage, counter: &LlmTokenCounter) -> ChatMessage {
     msg.tokens = Some(counter.count_message(&msg) as u64);
     msg.tokenizer = Some(counter.kind());
     msg
@@ -98,11 +98,13 @@ enum StreamEnd {
 ///
 /// All per-app state (LLM client, config, tool registry) travels in `bound`,
 /// resolved from the config file when the connection authenticated; sessions
-/// are addressed by `(bound.app_id, session_id)`. The per-turn [`AppContext`]
+/// are addressed by `(bound.app_id, bound.subject_id, session_id)`. The per-turn [`AppContext`]
 /// (session temp dir + tool registry) is built here from the session.
+#[allow(clippy::too_many_arguments)]
 pub async fn run_turn(
     cx: &ConnectionTo<Client>,
     sessions: &SessionRegistry,
+    subject_id: &str,
     session_id: &str,
     user_text: &str,
     bound: &BoundApp,
@@ -112,12 +114,13 @@ pub async fn run_turn(
     let app_id = bound.app_id.as_str();
     let request_model = bound.state.llm.model().to_string();
     let context_cfg = &bound.state.config.context;
-    let counter = TokenCounter::new(context_cfg.tokenizer);
+    let counter = LlmTokenCounter::new(context_cfg.tokenizer);
     // Count once at write time; the cache is stored with the message so later
     // prompt assembly never has to re-encode large tool outputs.
     sessions
         .append_with_model(
             app_id,
+            subject_id,
             session_id,
             turn_id,
             counted(ChatMessage::user(user_text), &counter),
@@ -149,6 +152,7 @@ pub async fn run_turn(
             bound.state.config.llm_timeout,
             sessions,
             app_id,
+            subject_id,
             &session_id.0,
             &token,
         )
@@ -284,6 +288,7 @@ pub async fn run_turn(
             sessions
                 .append_with_model(
                     app_id,
+                    subject_id,
                     &session_id.0,
                     turn_id,
                     counted(ChatMessage::assistant(content), &counter),
@@ -310,6 +315,7 @@ pub async fn run_turn(
         sessions
             .append_with_model(
                 app_id,
+                subject_id,
                 &session_id.0,
                 turn_id,
                 counted(
@@ -344,6 +350,7 @@ pub async fn run_turn(
             sessions
                 .append_with_model(
                     app_id,
+                    subject_id,
                     &session_id.0,
                     turn_id,
                     counted(message, &counter),

@@ -27,8 +27,8 @@ use crate::context::{
 };
 use crate::error::AgentError;
 use crate::llm::LlmClient;
+use crate::llm_token::LlmTokenCounter;
 use crate::session::SessionRegistry;
-use crate::token::TokenCounter;
 
 /// Result of preparing one prompt.
 #[derive(Debug)]
@@ -57,10 +57,11 @@ const SUMMARY_INSTRUCTION: &str = "You compress the earlier part of an agent con
 /// rows, elided stubs, synthetic notices). BPE is CPU-bound: run it on a
 /// blocking thread so prompt assembly never stalls a tokio worker.
 async fn fill_token_counts(
-    counter: TokenCounter,
+    counter: LlmTokenCounter,
     messages: &mut [ChatMessage],
     sessions: &SessionRegistry,
     app_id: &str,
+    subject_id: &str,
     session_id: &str,
 ) {
     let pending: Vec<ChatMessage> = messages
@@ -102,7 +103,7 @@ async fn fill_token_counts(
     }
     if !writeback.is_empty() {
         let _ = sessions
-            .cache_token_counts(app_id, session_id, writeback)
+            .cache_token_counts(app_id, subject_id, session_id, writeback)
             .await;
     }
 }
@@ -117,10 +118,11 @@ pub async fn build_prompt(
     llm_timeout: Duration,
     sessions: &SessionRegistry,
     app_id: &str,
+    subject_id: &str,
     session_id: &str,
     token: &CancellationToken,
 ) -> Result<Prepared, AgentError> {
-    let counter = TokenCounter::new(cfg.tokenizer);
+    let counter = LlmTokenCounter::new(cfg.tokenizer);
     let system = ChatMessage::system(system_prompt);
     let system_tokens = counter.count_message(&system);
     let reserved = system_tokens.saturating_add(tool_tokens);
@@ -138,7 +140,7 @@ pub async fn build_prompt(
     let budget = cfg.token_budget.unwrap_or(hard_budget).min(hard_budget);
 
     let (mut history, checkpoint) = sessions
-        .snapshot(app_id, session_id)
+        .snapshot(app_id, subject_id, session_id)
         .await
         .ok_or_else(|| AgentError::SessionNotFound(session_id.to_string()))?;
     let covered = checkpoint
@@ -173,6 +175,7 @@ pub async fn build_prompt(
         &mut history[covered..],
         sessions,
         app_id,
+        subject_id,
         session_id,
     )
     .await;
@@ -199,7 +202,15 @@ pub async fn build_prompt(
 
     // Step 1: elide old tool results. If that alone is enough, stop here.
     let mut elided = elide_old_tool_results(active, KEEP_RECENT_TOOL_RESULTS);
-    fill_token_counts(counter, &mut elided, sessions, app_id, session_id).await;
+    fill_token_counts(
+        counter,
+        &mut elided,
+        sessions,
+        app_id,
+        subject_id,
+        session_id,
+    )
+    .await;
     let elided_tokens = counter
         .count_messages(&elided)
         .saturating_add(summary_tokens);
@@ -261,7 +272,15 @@ pub async fn build_prompt(
     }
 
     let mut history_messages = compose_history(&summary, fallback, &tail);
-    fill_token_counts(counter, &mut history_messages, sessions, app_id, session_id).await;
+    fill_token_counts(
+        counter,
+        &mut history_messages,
+        sessions,
+        app_id,
+        subject_id,
+        session_id,
+    )
+    .await;
     if counter.count_messages(&history_messages) > budget {
         // Final hard trim: keep as much of the recent tail as the budget
         // allows, but never drop the summary/marker or the newest turn.
@@ -276,7 +295,15 @@ pub async fn build_prompt(
             );
             tail = tail[keep_from..].to_vec();
             history_messages = compose_history(&summary, fallback, &tail);
-            fill_token_counts(counter, &mut history_messages, sessions, app_id, session_id).await;
+            fill_token_counts(
+                counter,
+                &mut history_messages,
+                sessions,
+                app_id,
+                subject_id,
+                session_id,
+            )
+            .await;
             // Make the loss explicit rather than silent.
             let notice =
                 ChatMessage::system("[Some recent turns were omitted to fit the context window.]");
@@ -307,7 +334,7 @@ pub async fn build_prompt(
             turn_id: covered_turn_id,
         };
         if let Err(err) = sessions
-            .set_checkpoint(app_id, session_id, checkpoint)
+            .set_checkpoint(app_id, subject_id, session_id, checkpoint)
             .await
         {
             warn!(err = %err, "failed to store summary checkpoint");
@@ -365,7 +392,7 @@ fn editable_history(summary: &str, tail: &[ChatMessage]) -> Vec<ChatMessage> {
 }
 
 fn overflow_error(
-    counter: &TokenCounter,
+    counter: &LlmTokenCounter,
     cfg: &ContextConfig,
     history: &[ChatMessage],
     reserved: usize,
@@ -388,7 +415,7 @@ enum SummaryAttempt {
 }
 
 async fn summarize_prefix(
-    counter: &TokenCounter,
+    counter: &LlmTokenCounter,
     cfg: &ContextConfig,
     llm: &LlmClient,
     llm_timeout: Duration,
@@ -435,7 +462,7 @@ enum ChunkOutcome {
 }
 
 async fn summarize_chunk(
-    counter: &TokenCounter,
+    counter: &LlmTokenCounter,
     cfg: &ContextConfig,
     llm: &LlmClient,
     llm_timeout: Duration,
@@ -512,7 +539,7 @@ fn render_message(out: &mut String, msg: &ChatMessage) {
 mod tests {
     use super::*;
     use crate::config::AppConfig;
-    use crate::token::TokenizerKind;
+    use crate::llm_token::TokenizerKind;
 
     fn test_llm() -> LlmClient {
         let cfg = AppConfig {
@@ -543,13 +570,13 @@ mod tests {
     #[tokio::test]
     async fn fast_path_returns_system_plus_history() {
         let sessions = SessionRegistry::new();
-        let id = sessions.create("app").await.unwrap();
+        let id = sessions.create("app", "subject").await.unwrap();
         sessions
-            .append("app", &id, 1, ChatMessage::user("hello"))
+            .append("app", "subject", &id, 1, ChatMessage::user("hello"))
             .await
             .unwrap();
         sessions
-            .append("app", &id, 1, ChatMessage::assistant("hi"))
+            .append("app", "subject", &id, 1, ChatMessage::assistant("hi"))
             .await
             .unwrap();
 
@@ -561,6 +588,7 @@ mod tests {
             Duration::from_secs(5),
             &sessions,
             "app",
+            "subject",
             &id,
             &CancellationToken::new(),
         )
@@ -578,18 +606,25 @@ mod tests {
     #[tokio::test]
     async fn checkpoint_summary_is_prepended_without_resending_covered_messages() {
         let sessions = SessionRegistry::new();
-        let id = sessions.create("app").await.unwrap();
+        let id = sessions.create("app", "subject").await.unwrap();
         sessions
-            .append("app", &id, 1, ChatMessage::user("old question"))
+            .append("app", "subject", &id, 1, ChatMessage::user("old question"))
             .await
             .unwrap();
         sessions
-            .append("app", &id, 1, ChatMessage::assistant("old answer"))
+            .append(
+                "app",
+                "subject",
+                &id,
+                1,
+                ChatMessage::assistant("old answer"),
+            )
             .await
             .unwrap();
         sessions
             .set_checkpoint(
                 "app",
+                "subject",
                 &id,
                 SummaryCheckpoint {
                     covered_messages: 2,
@@ -608,6 +643,7 @@ mod tests {
             Duration::from_secs(5),
             &sessions,
             "app",
+            "subject",
             &id,
             &CancellationToken::new(),
         )
@@ -625,7 +661,7 @@ mod tests {
     #[tokio::test]
     async fn fixed_parts_that_do_not_fit_are_reported_as_overflow() {
         let sessions = SessionRegistry::new();
-        let id = sessions.create("app").await.unwrap();
+        let id = sessions.create("app", "subject").await.unwrap();
         let cfg = ContextConfig {
             model_window: 100,
             max_output_tokens: 50,
@@ -640,6 +676,7 @@ mod tests {
             Duration::from_secs(5),
             &sessions,
             "app",
+            "subject",
             &id,
             &CancellationToken::new(),
         )
@@ -651,9 +688,15 @@ mod tests {
     #[tokio::test]
     async fn oversized_newest_turn_is_reported_instead_of_truncated() {
         let sessions = SessionRegistry::new();
-        let id = sessions.create("app").await.unwrap();
+        let id = sessions.create("app", "subject").await.unwrap();
         sessions
-            .append("app", &id, 1, ChatMessage::user("word ".repeat(3_000)))
+            .append(
+                "app",
+                "subject",
+                &id,
+                1,
+                ChatMessage::user("word ".repeat(3_000)),
+            )
             .await
             .unwrap();
         let cfg = ContextConfig {
@@ -671,6 +714,7 @@ mod tests {
             Duration::from_secs(5),
             &sessions,
             "app",
+            "subject",
             &id,
             &CancellationToken::new(),
         )
@@ -686,9 +730,15 @@ mod tests {
     #[tokio::test]
     async fn small_explicit_budget_does_not_reject_a_newest_turn_that_fits_the_window() {
         let sessions = SessionRegistry::new();
-        let id = sessions.create("app").await.unwrap();
+        let id = sessions.create("app", "subject").await.unwrap();
         sessions
-            .append("app", &id, 1, ChatMessage::user("word ".repeat(1_000)))
+            .append(
+                "app",
+                "subject",
+                &id,
+                1,
+                ChatMessage::user("word ".repeat(1_000)),
+            )
             .await
             .unwrap();
         let cfg = ContextConfig {
@@ -706,6 +756,7 @@ mod tests {
             Duration::from_secs(5),
             &sessions,
             "app",
+            "subject",
             &id,
             &CancellationToken::new(),
         )

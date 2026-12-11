@@ -5,11 +5,15 @@
 # HTTP/WebSocket listen address.
 bindAddr: 127.0.0.1:8080
 
-# SQLite file holding apps, session history and checkpoints.
+# SQLite file holding apps, sessions and checkpoints.
 # Parent directories are created automatically. Add an app with
-# `harness-agent create-app`.
+# `harness-agent create-app`. Delete this file after a schema change.
 dbPath: data/sessions.db
 
-# Idle session TTL in seconds. GC sweeps expired sessions every 60s and
-# deletes their rows. Default is 7 days.
-sessionTtlSecs: 604800
+# Persistent HMAC secret used to sign access_token JWTs. Must be at least 32
+# bytes and MUST NOT change across restarts, otherwise issued access tokens
+# become invalid. Generate one with: openssl rand -hex 32
+jwtSecret: REPLACE_WITH_A_RANDOM_SECRET_AT_LEAST_32_BYTES_LONG
+
+# Lifetime of an access_token in seconds. Default is 7 days.
+jwtTtlSecs: 604800

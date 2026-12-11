@@ -4,7 +4,7 @@
 //! not all share one tokenizer, so the encoding is per-app configurable; counts
 //! are exact for the selected encoding plus the usual chat-framing overhead.
 //! The tokenizer data is embedded in the crate and the singleton accessors
-//! initialise lazily, so constructing an [`TokenCounter`] is cheap.
+//! initialise lazily, so constructing an [`LlmTokenCounter`] is cheap.
 
 use serde::{Deserialize, Serialize};
 use tiktoken_rs::CoreBPE;
@@ -91,11 +91,11 @@ impl TokenizerKind {
 
 /// Counts tokens with one encoding.
 #[derive(Debug, Clone, Copy)]
-pub struct TokenCounter {
+pub struct LlmTokenCounter {
     kind: TokenizerKind,
 }
 
-impl TokenCounter {
+impl LlmTokenCounter {
     pub fn new(kind: TokenizerKind) -> Self {
         Self { kind }
     }
@@ -194,7 +194,7 @@ mod tests {
 
     #[test]
     fn counts_are_exact_for_known_text() {
-        let c = TokenCounter::new(TokenizerKind::Cl100kBase);
+        let c = LlmTokenCounter::new(TokenizerKind::Cl100kBase);
         // cl100k_base: "hello world" is two tokens.
         assert_eq!(c.count("hello world"), 2);
         assert_eq!(c.count(""), 0);
@@ -204,7 +204,7 @@ mod tests {
 
     #[test]
     fn truncation_stops_at_a_token_boundary() {
-        let c = TokenCounter::new(TokenizerKind::Cl100kBase);
+        let c = LlmTokenCounter::new(TokenizerKind::Cl100kBase);
         let text = "one two three four five";
         let cut = c.truncate(text, 3);
         assert!(c.count(&cut) <= 3);
@@ -213,7 +213,7 @@ mod tests {
 
     #[test]
     fn message_counts_include_tool_payloads() {
-        let c = TokenCounter::new(TokenizerKind::Cl100kBase);
+        let c = LlmTokenCounter::new(TokenizerKind::Cl100kBase);
         let plain = c.count_message(&ChatMessage::user("hello"));
         let with_call = c.count_message(&ChatMessage::assistant_with_tool_calls(
             "",
@@ -229,7 +229,7 @@ mod tests {
 
     #[test]
     fn cached_counts_are_reused() {
-        let c = TokenCounter::new(TokenizerKind::Cl100kBase);
+        let c = LlmTokenCounter::new(TokenizerKind::Cl100kBase);
         let mut msg = ChatMessage::user("hello world");
         let exact = c.count_message(&msg);
         msg.tokens = Some(exact as u64);

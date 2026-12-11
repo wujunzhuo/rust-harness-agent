@@ -37,7 +37,6 @@
     border-color: var(--accent);
   }
   #wsUrl { flex: 1 1 240px; min-width: 200px; }
-  #appApiKey { flex: 0 1 180px; }
   button {
     background: var(--accent); color: #fff; border: 0; border-radius: 6px;
     padding: 7px 14px; font-size: 13px; cursor: pointer;
@@ -216,6 +215,10 @@
   }
   .thought.expanded .thought-body { display: block; }
 
+  /* Each session owns its own pane; only the active one is displayed. */
+  .session-pane { display: none; flex-direction: column; gap: 10px; min-height: 0; }
+  .session-pane.active { display: flex; }
+
   .composer { padding: 14px 18px; border-top: 1px solid var(--border); background: var(--panel);
               display: flex; gap: 8px; align-items: flex-end; }
   .composer textarea {
@@ -249,7 +252,6 @@
 <header>
   <h1>harness-agent</h1>
   <input id="wsUrl" spellcheck="false" placeholder="ws://127.0.0.1:8080/acp">
-  <input id="appApiKey" type="password" placeholder="App API Key" spellcheck="false">
   <button id="connectBtn">连接</button>
   <span id="status" class="status">未连接</span>
 </header>
@@ -280,26 +282,41 @@ const $ = (id) => document.getElementById(id);
 
 let ws = null;
 let nextId = 1;
-let sessionId = null;
+let accessToken = null;
+let accessTokenExpiresAt = 0;      // Unix seconds
 let promptRunning = false;
-const pending = new Map();        // request id -> {resolve, reject}
-const toolEls = new Map();        // toolCallId -> DOM element
-const assistantEls = new Map();   // messageId -> assistant segment (._raw, ._frame)
-const thoughtEls = new Map();     // messageId -> reasoning block
-let lastAssistantEl = null;       // most recent assistant segment (for stop reason)
+let runningSessionId = null;       // the session whose turn is in flight
+let activeSessionId = null;
+const sessions = new Map();        // sessionId -> per-session state
+const pending = new Map();         // request id -> {resolve, reject}
 
 // ---- per-tab state -------------------------------------------------------
-// sessionStorage is scoped to this tab: separate windows never share a
-// session id, API key or transcript. No cross-tab sync/broadcast is used.
+// sessionStorage is scoped to this tab. It now holds several sessions, each
+// with its own transcript. The subject is an HttpOnly cookie owned by the
+// Python server; only it can exchange the app key for an access token.
 const TAB_KEY = "harnessAgent.tab";
-let transcript = [];
 let restoring = false;
-let needsTranscriptRender = false;
 let sessionListGeneration = 0;
 let reconnectTimer = null;
 let reconnectAttempt = 0;
 let intentionalClose = false;
 let connecting = false;
+
+function newSessionState(id, transcript) {
+  return {
+    id,
+    transcript: Array.isArray(transcript) ? transcript.slice(-200) : [],
+    pane: null,
+    assistantEls: new Map(),
+    thoughtEls: new Map(),
+    toolEls: new Map(),
+    lastAssistantEl: null,
+    needsRender: Array.isArray(transcript) && transcript.length > 0,
+  };
+}
+function activeSession() {
+  return activeSessionId ? sessions.get(activeSessionId) || null : null;
+}
 
 function loadTab() {
   try { return JSON.parse(sessionStorage.getItem(TAB_KEY) || "{}") || {}; }
@@ -308,22 +325,51 @@ function loadTab() {
 function saveTab() {
   try {
     sessionStorage.setItem(TAB_KEY, JSON.stringify({
-      sessionId, transcript,
-      wsUrl: $("wsUrl").value, appApiKey: $("appApiKey").value,
+      sessions: [...sessions.values()].map((s) => ({ id: s.id, transcript: s.transcript })),
+      activeSessionId,
+      wsUrl: $("wsUrl").value,
     }));
   } catch (_) { /* storage disabled or full: the demo still works */ }
 }
 const saved = loadTab();
 $("wsUrl").value = saved.wsUrl || "ws://127.0.0.1:8080/acp";
-$("appApiKey").value = saved.appApiKey || "";
-sessionId = saved.sessionId || null;
-transcript = Array.isArray(saved.transcript) ? saved.transcript : [];
-needsTranscriptRender = transcript.length > 0;
+for (const item of (Array.isArray(saved.sessions) ? saved.sessions : [])) {
+  if (item && typeof item.id === "string") {
+    sessions.set(item.id, newSessionState(item.id, item.transcript));
+  }
+}
+activeSessionId = sessions.has(saved.activeSessionId)
+  ? saved.activeSessionId
+  : (sessions.keys().next().value || null);
 
 function setStatus(text, cls) {
   const el = $("status");
   el.textContent = text;
   el.className = "status" + (cls ? " " + cls : "");
+}
+
+// ---- access token --------------------------------------------------------
+// The browser NEVER sees the app API key. It asks the Python tenant server
+// for a short-lived exchange of its cookie-bound subject for a JWT.
+async function fetchAccessToken(force) {
+  const now = Date.now() / 1000;
+  if (!force && accessToken && accessTokenExpiresAt - now > 60) return accessToken;
+  let res;
+  try {
+    res = await fetch("/api/access_token", { credentials: "same-origin", cache: "no-store" });
+  } catch (e) {
+    throw new Error("无法连接 Python 服务获取 access_token：" + e.message);
+  }
+  if (!res.ok) {
+    let reason = "";
+    try { reason = (await res.json()).error || ""; } catch (_) { /* ignore */ }
+    throw new Error("access_token 获取失败：" + (reason || res.status));
+  }
+  const data = await res.json();
+  if (!data.accessToken) throw new Error("access_token 响应缺少 accessToken");
+  accessToken = data.accessToken;
+  accessTokenExpiresAt = Number(data.expiresAt) || 0;
+  return accessToken;
 }
 
 // ---- JSON-RPC plumbing ---------------------------------------------------
@@ -337,7 +383,6 @@ function request(method, params) {
 function notify(method, params) {
   ws.send(JSON.stringify({ jsonrpc: "2.0", method, params }));
 }
-
 function formatError(err) {
   if (!err) return "未知错误";
   const reason = err.data && err.data.reason ? ` (${err.data.reason})` : "";
@@ -345,17 +390,27 @@ function formatError(err) {
   return `#${err.code} ${msg}${reason}`;
 }
 
-// ---- rendering helpers (all dynamic text via textContent: no injection) --
+// ---- rendering helpers ---------------------------------------------------
 function el(tag, cls, text) {
   const n = document.createElement(tag);
   if (cls) n.className = cls;
   if (text !== undefined) n.textContent = text;
   return n;
 }
-// Sticky auto-scroll: an update follows the bottom only if the viewport was
-// already at the bottom *before* the update. If the user scrolls up during a
-// stream, later chunks leave their position untouched; scrolling back down
-// resumes following.
+function paneFor(s) {
+  if (!s) return $("chat");
+  if (!s.pane) {
+    const pane = el("div", "session-pane");
+    $("chat").appendChild(pane);
+    s.pane = pane;
+  }
+  return s.pane;
+}
+function showActivePane() {
+  for (const s of sessions.values()) {
+    if (s.pane) s.pane.classList.toggle("active", s.id === activeSessionId);
+  }
+}
 const NEAR_BOTTOM_PX = 48;
 function isNearBottom() {
   const c = $("chat");
@@ -365,64 +420,68 @@ function scrollToBottom() {
   const c = $("chat");
   c.scrollTop = c.scrollHeight;
 }
-function addMsg(cls, text) {
+function addMsg(cls, text, s) {
   const follow = isNearBottom();
   const n = el("div", "msg " + cls, text);
-  $("chat").appendChild(n);
-  if (!restoring) pushTranscript({ kind: cls, text });
+  paneFor(s || null).appendChild(n);
+  if (!restoring && s) pushTranscript(s, { kind: cls, text });
   if (follow) scrollToBottom();
   return n;
 }
-
-function pushTranscript(rec) {
+function pushTranscript(s, rec) {
+  if (!s) return;
   if (typeof rec.text === "string" && rec.text.length > 2000) {
     rec.text = rec.text.slice(0, 2000) + "…";
   }
-  transcript.push(rec);
-  if (transcript.length > 200) transcript = transcript.slice(-200);
+  s.transcript.push(rec);
+  if (s.transcript.length > 200) s.transcript = s.transcript.slice(-200);
   saveTab();
 }
-
-// Streamed blocks are recorded once they finish, so the saved transcript
-// holds whole messages instead of partial chunks.
-function flushTranscript() {
-  for (const seg of assistantEls.values()) {
+function flushTranscript(s) {
+  if (!s) return;
+  for (const seg of s.assistantEls.values()) {
     if (seg._raw && !seg._recorded) {
-      pushTranscript({ kind: "assistant", text: seg._raw });
+      pushTranscript(s, { kind: "assistant", text: seg._raw });
       seg._recorded = true;
     }
   }
-  for (const box of thoughtEls.values()) {
+  for (const box of s.thoughtEls.values()) {
     const text = box._body.textContent;
     if (text && !box._recorded) {
-      pushTranscript({ kind: "thought", text });
+      pushTranscript(s, { kind: "thought", text });
       box._recorded = true;
     }
   }
 }
-
-function renderTranscript() {
-  if (!transcript.length) return;
+function resetSession(s) {
+  s.transcript = [];
+  s.assistantEls.clear(); s.thoughtEls.clear(); s.toolEls.clear();
+  s.lastAssistantEl = null;
+  if (s.pane) s.pane.innerHTML = "";
+  s.needsRender = false;
+}
+function renderTranscript(s) {
+  if (!s || !s.transcript.length) return;
   restoring = true;
-  for (const rec of transcript) {
+  for (const rec of s.transcript) {
     const text = typeof rec.text === "string" ? rec.text : "";
     if (rec.kind === "assistant") {
       const seg = el("div", "msg assistant", "");
       seg._raw = text;
-      $("chat").appendChild(seg);
+      paneFor(s).appendChild(seg);
       renderAssistant(seg);
       seg._recorded = true;
     } else if (rec.kind === "thought") {
-      const box = addThought("replay");
+      const box = addThought("replay", s);
       box._body.textContent = text;
       markThoughtDone(box);
       box.classList.remove("expanded");
       box._head.setAttribute("aria-expanded", "false");
       box._recorded = true;
     } else if (rec.kind === "tool") {
-      addMsg("system", "🔧 " + text);
+      addMsg("system", "🔧 " + text, s);
     } else {
-      addMsg(rec.kind || "system", text);
+      addMsg(rec.kind || "system", text, s);
     }
   }
   restoring = false;
@@ -430,15 +489,10 @@ function renderTranscript() {
 }
 
 // ---- Markdown rendering (markdown-it) ------------------------------------
-// Vendored official UMD build so the page also works when opened via file://
-// (ES module imports are blocked on file://). `html: false` escapes raw HTML
-// in model output and markdown-it rejects javascript: URLs by default, so
-// rendered replies cannot inject scripts.
 const md = window.markdownit
   ? window.markdownit({ html: false, linkify: true, breaks: true })
   : null;
 if (md) {
-  // Open links in a new tab without giving them access to this page.
   const defaultLinkOpen = md.renderer.rules.link_open
     || ((tokens, idx, options, env, self) => self.renderToken(tokens, idx, options));
   md.renderer.rules.link_open = (tokens, idx, options, env, self) => {
@@ -447,15 +501,12 @@ if (md) {
     return defaultLinkOpen(tokens, idx, options, env, self);
   };
 }
-
 function renderAssistant(seg) {
   if (!seg) return;
   if (md) seg.innerHTML = md.render(seg._raw || "");
-  else seg.textContent = seg._raw || ""; // vendored script failed to load
+  else seg.textContent = seg._raw || "";
   seg.style.display = "block";
 }
-
-// Coalesce streaming chunks into one render per animation frame, per segment.
 function queueAssistantRender(seg) {
   if (!seg || seg._frame != null) return;
   seg._frame = requestAnimationFrame(() => {
@@ -467,7 +518,7 @@ function queueAssistantRender(seg) {
 }
 
 // ---- reasoning blocks ----------------------------------------------------
-function addThought(messageId) {
+function addThought(messageId, s) {
   const follow = isNearBottom();
   const box = el("div", "thought expanded");
   const head = el("button", "thought-head");
@@ -493,29 +544,26 @@ function addThought(messageId) {
   box._status = status;
   box._pinned = false;
   box._messageId = messageId;
-  $("chat").appendChild(box);
+  paneFor(s).appendChild(box);
   if (follow) scrollToBottom();
   return box;
 }
-
 function markThoughtDone(box) {
   box._status.classList.remove("streaming");
   if (box._status.textContent === "思考中…") box._status.textContent = "已完成";
 }
-
-// Collapse reasoning blocks when the final answer (or a tool call) starts.
-// Blocks the user manually toggled are left exactly as they set them.
-function collapseThoughts() {
-  for (const box of thoughtEls.values()) {
+function collapseThoughts(s) {
+  if (!s) return;
+  for (const box of s.thoughtEls.values()) {
     markThoughtDone(box);
     if (box._pinned) continue;
     box.classList.remove("expanded");
     box._head.setAttribute("aria-expanded", "false");
   }
 }
-
-function finishThoughts() {
-  for (const box of thoughtEls.values()) {
+function finishThoughts(s) {
+  if (!s) return;
+  for (const box of s.thoughtEls.values()) {
     markThoughtDone(box);
     if (!box._pinned) {
       box.classList.remove("expanded");
@@ -524,13 +572,12 @@ function finishThoughts() {
   }
 }
 
-// Render an arbitrary JSON-RPC value as human-readable text.
+// ---- tool cards ----------------------------------------------------------
 function stringifyValue(value) {
   if (value == null) return "";
   if (typeof value === "string") return value;
   try { return JSON.stringify(value, null, 2); } catch (_) { return String(value); }
 }
-
 function makeSection(labelText, error) {
   const sec = el("div", "tool-section" + (error ? " error" : ""));
   sec.appendChild(el("div", "label", labelText));
@@ -550,8 +597,7 @@ function expandTool(box) {
   box.classList.add("expanded");
   if (box._head) box._head.setAttribute("aria-expanded", "true");
 }
-
-function addToolCall(u) {
+function addToolCall(u, s) {
   const follow = isNearBottom();
   const box = el("div", "tool");
   const head = el("button", "tool-head");
@@ -572,27 +618,23 @@ function addToolCall(u) {
     head.setAttribute("aria-expanded", String(expanded));
   });
   box.appendChild(head);
-
   const body = el("div", "tool-body");
   const sections = {
     input: makeSection("输入 · rawInput", false),
     output: makeSection("输出 · rawOutput", false),
     error: makeSection("错误", true),
   };
-  for (const s of Object.values(sections)) body.appendChild(s.sec);
+  for (const section of Object.values(sections)) body.appendChild(section.sec);
   box.appendChild(body);
-
   box._badge = badge;
   box._head = head;
   box._title = title;
   box._summary = summary;
   box._sections = sections;
-  $("chat").appendChild(box);
+  paneFor(s).appendChild(box);
   if (follow) scrollToBottom();
   return box;
 }
-
-// Recursively pull human-readable text out of ToolCallContent payloads.
 function deepText(node) {
   if (node == null) return "";
   if (typeof node === "string") return node;
@@ -617,8 +659,6 @@ function toolPreview(content) {
   }
   return parts.join("\n");
 }
-
-// First meaningful line, shortened for a collapsed tool card.
 function oneLine(text, max = 90) {
   const lines = String(text || "")
     .split("\n")
@@ -629,9 +669,12 @@ function oneLine(text, max = 90) {
   return line.length > max ? line.slice(0, max) + "…" : line;
 }
 
-// ---- session/update handling --------------------------------------------
+// ---- session/update handling (routed by sessionId) -----------------------
 function handleUpdate(params) {
-  const u = params && params.update;
+  if (!params || !params.sessionId) return;
+  const s = sessions.get(String(params.sessionId));
+  if (!s) return;                 // updates for sessions we do not track
+  const u = params.update;
   if (!u) return;
   switch (u.sessionUpdate) {
     case "agent_thought_chunk": {
@@ -640,10 +683,10 @@ function handleUpdate(params) {
       if (!t) break;
       const key = u.messageId || "thought";
       const follow = isNearBottom();
-      let box = thoughtEls.get(key);
+      let box = s.thoughtEls.get(key);
       if (!box) {
-        box = addThought(key);
-        thoughtEls.set(key, box);
+        box = addThought(key, s);
+        s.thoughtEls.set(key, box);
       }
       box._body.textContent += t;
       box._status.textContent = "思考中…";
@@ -659,31 +702,29 @@ function handleUpdate(params) {
       const c = u.content;
       const t = c && c.type === "text" ? c.text : "";
       if (!t) break;
-      // The final answer started: collapse finished reasoning blocks.
-      collapseThoughts();
+      collapseThoughts(s);
       const key = u.messageId || "assistant";
-      let seg = assistantEls.get(key);
+      let seg = s.assistantEls.get(key);
       if (!seg) {
         seg = el("div", "msg assistant", "");
         seg._raw = "";
-        $("chat").appendChild(seg);
-        assistantEls.set(key, seg);
+        paneFor(s).appendChild(seg);
+        s.assistantEls.set(key, seg);
       }
       seg._raw += t;
-      lastAssistantEl = seg;
+      s.lastAssistantEl = seg;
       queueAssistantRender(seg);
       break;
     }
     case "tool_call": {
-      // A tool call ends the current reasoning phase.
-      collapseThoughts();
-      const box = addToolCall(u);
-      if (u.toolCallId) toolEls.set(u.toolCallId, box);
+      collapseThoughts(s);
+      const box = addToolCall(u, s);
+      if (u.toolCallId) s.toolEls.set(u.toolCallId, box);
       if (u.rawInput !== undefined) setSection(box, "input", u.rawInput);
       break;
     }
     case "tool_call_update": {
-      const box = toolEls.get(u.toolCallId);
+      const box = s.toolEls.get(u.toolCallId);
       if (!box) return;
       const follow = isNearBottom();
       if (u.status) {
@@ -697,9 +738,8 @@ function handleUpdate(params) {
         setSection(box, "error", errText);
         setSection(box, "output", "");
         box._summary.textContent = oneLine(errText) || "失败";
-        expandTool(box); // surface the error without an extra click
+        expandTool(box);
       } else {
-        // rawOutput is the canonical result; fall back to rendered content.
         setSection(box, "output", u.rawOutput !== undefined ? u.rawOutput : contentText);
         setSection(box, "error", "");
         box._summary.textContent =
@@ -707,7 +747,7 @@ function handleUpdate(params) {
       }
       if (u.rawInput !== undefined) setSection(box, "input", u.rawInput);
       if ((u.status === "completed" || u.status === "failed") && !box._recorded) {
-        pushTranscript({
+        pushTranscript(s, {
           kind: "tool",
           text: `${box._title}: ${box._summary.textContent}`.trim(),
         });
@@ -717,12 +757,11 @@ function handleUpdate(params) {
       break;
     }
     default:
-      // plan / usage / notices / etc. are not rendered in this minimal demo.
       break;
   }
 }
 
-// ---- session list / switching ---------------------------------------------
+// ---- session list / switching --------------------------------------------
 function renderSessionList(infos) {
   const list = $("sessionList");
   list.innerHTML = "";
@@ -732,24 +771,23 @@ function renderSessionList(infos) {
   }
   for (const info of infos) {
     const id = info.sessionId;
-    const row = el("div", "session-row" + (id === sessionId ? " active" : ""));
+    const row = el("div", "session-row" + (id === activeSessionId ? " active" : ""));
     const btn = el("button", "session-item");
     btn.type = "button";
     btn.appendChild(el("div", "sid", id.slice(0, 8) + "…"));
     if (info.updatedAt) {
       btn.appendChild(el("div", "when", String(info.updatedAt).slice(0, 16).replace("T", " ")));
     }
-    btn.addEventListener("click", () => switchSession(id));
+    btn.addEventListener("click", () => switchSession(id).catch(() => {}));
     const del = el("button", "session-del", "×");
     del.type = "button";
     del.title = "删除会话";
-    del.addEventListener("click", (e) => { e.stopPropagation(); deleteSession(id); });
+    del.addEventListener("click", (e) => { e.stopPropagation(); deleteSession(id).catch(() => {}); });
     row.appendChild(btn);
     row.appendChild(del);
     list.appendChild(row);
   }
 }
-
 async function fetchSessionInfos() {
   const infos = [];
   let cursor;
@@ -760,7 +798,6 @@ async function fetchSessionInfos() {
   } while (cursor && infos.length < 500);
   return infos;
 }
-
 async function loadSessions() {
   if (!ws || ws.readyState !== 1) return;
   const generation = ++sessionListGeneration;
@@ -771,47 +808,40 @@ async function loadSessions() {
     setStatus("会话列表加载失败：" + formatError(e), "err");
     return;
   }
-  if (generation !== sessionListGeneration) return; // ignore a stale response
+  if (generation !== sessionListGeneration) return;
   renderSessionList(infos);
-}
-
-function resetChat() {
-  transcript = [];
-  $("chat").innerHTML = "";
-  toolEls.clear(); assistantEls.clear(); thoughtEls.clear();
-  lastAssistantEl = null;
-  needsTranscriptRender = false;
 }
 
 /** Attach to the most recent reachable session; create one only as a last resort. */
 async function attachToRecentOrCreate() {
-  resetChat();
-  let joined = false;
   const infos = await fetchSessionInfos().catch(() => []);
   for (const info of infos) {
+    const s = newSessionState(info.sessionId, []);
+    sessions.set(info.sessionId, s);
     try {
       await request("session/load", {
         sessionId: info.sessionId, cwd: "/", mcpServers: [],
       });
-      sessionId = info.sessionId;
-      joined = true;
-      break;
-    } catch (_) { /* taken or gone: try the next most recent session */ }
+      activeSessionId = info.sessionId;
+      showActivePane();
+      addMsg("system", `已接入最近会话：${info.sessionId.slice(0, 8)}…`, s);
+      saveTab();
+      return;
+    } catch (_) {
+      sessions.delete(info.sessionId);   // taken or gone: try the next one
+    }
   }
-  if (joined) {
-    flushTranscript();
-    addMsg("system", `已接入最近会话：${sessionId.slice(0, 8)}…`);
-  } else {
-    const sess = await request("session/new", { cwd: "/", mcpServers: [] });
-    sessionId = sess.sessionId;
-    resetChat();
-    addMsg("system", `会话已创建：${sessionId}`);
-  }
+  const created = await request("session/new", { cwd: "/", mcpServers: [] });
+  const s = newSessionState(created.sessionId, []);
+  sessions.set(created.sessionId, s);
+  activeSessionId = created.sessionId;
+  showActivePane();
+  addMsg("system", `会话已创建：${created.sessionId.slice(0, 8)}…`, s);
   saveTab();
 }
 
 async function deleteSession(id) {
-  if (!sessionId || promptRunning || !ws || ws.readyState !== 1) return;
+  if (!ws || ws.readyState !== 1) return;
   if (!window.confirm(`删除会话 ${id.slice(0, 8)}…？该操作只标记删除，消息记录仍保留。`)) return;
   try {
     await request("session/delete", { sessionId: id });
@@ -819,64 +849,75 @@ async function deleteSession(id) {
     addMsg("error", "删除会话失败：" + formatError(e));
     return;
   }
-  if (id === sessionId) {
-    sessionId = null;
-    await attachToRecentOrCreate();
+  const s = sessions.get(id);
+  if (s && s.pane) s.pane.remove();
+  sessions.delete(id);
+  if (activeSessionId === id) {
+    activeSessionId = sessions.keys().next().value || null;
+    showActivePane();
+    if (!activeSessionId) await attachToRecentOrCreate();
   }
+  saveTab();
   await loadSessions().catch(() => {});
 }
 
 /**
- * Switch sessions on the SAME websocket. The server claims one session per
- * connection and rejects a second owner, so we never open another socket here:
- * session/load replaces this connection's binding in place.
+ * Switch sessions on the SAME websocket. An unfinished prompt does not block
+ * this: only the 发送 button is greyed out; input and display stay usable.
  */
 async function switchSession(id) {
-  if (!sessionId || id === sessionId || promptRunning) return;
-  if (!ws || ws.readyState !== 1) return;
-  resetChat();
-  try {
-    await request("session/load", { sessionId: id, cwd: "/", mcpServers: [] });
-  } catch (e) {
-    addMsg("error", "切换会话失败：" + formatError(e));
-    // The chat was cleared for the replay: restore the current session from
-    // the server so a failed switch never leaves the tab blank.
+  if (!ws || ws.readyState !== 1 || id === activeSessionId) return;
+  let s = sessions.get(id);
+  if (!s) {
+    s = newSessionState(id, []);
+    sessions.set(id, s);
     try {
-      await request("session/load", { sessionId, cwd: "/", mcpServers: [] });
-      flushTranscript();
-    } catch (_) { /* keep the error already shown */ }
-    await loadSessions().catch(() => {});
-    return;
+      await request("session/load", { sessionId: id, cwd: "/", mcpServers: [] });
+    } catch (e) {
+      sessions.delete(id);
+      addMsg("error", "切换会话失败：" + formatError(e));
+      await loadSessions().catch(() => {});
+      return;
+    }
   }
-  sessionId = id;
+  activeSessionId = id;
+  showActivePane();
+  if (s.needsRender) {
+    renderTranscript(s);
+    s.needsRender = false;
+  }
   saveTab();
-  flushTranscript();
-  setStatus(`已连接 · session: ${sessionId.slice(0, 8)}…`, "ok");
+  setStatus(
+    `已连接 · ${sessions.size} 个会话 · 当前 ${id.slice(0, 8)}…` +
+      (promptRunning ? ` · 正在回复 ${String(runningSessionId).slice(0, 8)}…` : ""),
+    "ok",
+  );
   await loadSessions();
 }
 
 async function createSession() {
-  if (!sessionId || promptRunning || !ws || ws.readyState !== 1) return;
-  let sess;
+  if (!ws || ws.readyState !== 1) return;
+  let created;
   try {
-    sess = await request("session/new", { cwd: "/", mcpServers: [] });
+    created = await request("session/new", { cwd: "/", mcpServers: [] });
   } catch (e) {
     addMsg("error", "新建会话失败：" + formatError(e));
     return;
   }
-  sessionId = sess.sessionId;
-  resetChat();
-  addMsg("system", `会话已创建：${sessionId.slice(0, 8)}…`);
+  const s = newSessionState(created.sessionId, []);
+  sessions.set(created.sessionId, s);
+  activeSessionId = created.sessionId;
+  showActivePane();
+  addMsg("system", `会话已创建：${created.sessionId.slice(0, 8)}…`, s);
   saveTab();
   await loadSessions();
 }
 
-// ---- connection lifecycle -------------------------------------------------
+// ---- connection lifecycle ------------------------------------------------
 function cancelReconnect() {
   if (reconnectTimer != null) { clearTimeout(reconnectTimer); reconnectTimer = null; }
   reconnectAttempt = 0;
 }
-
 function scheduleReconnect() {
   if (reconnectTimer != null || intentionalClose) return;
   reconnectAttempt += 1;
@@ -888,28 +929,35 @@ function scheduleReconnect() {
   }, wait);
 }
 
-/** Open a socket. `reuse` keeps this tab's session id instead of creating one. */
+/** Open a socket. `reuse` re-claims every session saved in this tab. */
 async function openConnection(reuse) {
   if (connecting) return;
   const url = $("wsUrl").value.trim();
-  const apiKey = $("appApiKey").value;
-  if (!url || !apiKey) { setStatus("请填写 WebSocket 地址和 App API Key", "err"); return; }
+  if (!url) { setStatus("请填写 WebSocket 地址", "err"); return; }
 
   connecting = true;
   intentionalClose = false;
   setStatus(reuse ? "重新连接中…" : "连接中…", "pending");
   $("connectBtn").disabled = true;
 
-  // A reconnect keeps the id from memory (seeded from this tab's storage).
-  if (!reuse) sessionId = null;
-  const showReattach = reuse && needsTranscriptRender;
+  // Fresh exchange on every connection: the token may have expired or the
+  // tenant may have rotated its subject cookie.
+  let token;
+  try {
+    token = await fetchAccessToken(true);
+  } catch (e) {
+    connecting = false;
+    intentionalClose = true;
+    $("connectBtn").disabled = false;
+    setStatus("认证失败：" + e.message, "err");
+    return;
+  }
 
   let socket;
   try {
     socket = new WebSocket(url);
     ws = socket;
   } catch (e) {
-    // A malformed URL is not transient: let the user fix it.
     connecting = false;
     intentionalClose = true;
     $("connectBtn").disabled = false;
@@ -921,60 +969,59 @@ async function openConnection(reuse) {
     if (ws !== socket) return;
     try {
       await request("initialize", { protocolVersion: 1 });
-      const authMeta = { apiKey };
-      if (sessionId) authMeta.sessionId = sessionId;
-      let auth;
-      try {
-        auth = await request("authenticate", {
-          methodId: "app-api-key",
-          _meta: authMeta,
-        });
-      } catch (e) {
-        const reason = e && e.data && e.data.reason;
-        if (reason !== "session_in_use" && reason !== "session_not_found") throw e;
-        // Another connection still owns the saved session (or it is gone):
-        // drop it here and let session/new below create a fresh one.
-        sessionId = null;
-        transcript = [];
-        needsTranscriptRender = false;
-        $("chat").innerHTML = "";
-        toolEls.clear(); assistantEls.clear(); thoughtEls.clear();
-        lastAssistantEl = null;
-        saveTab();
-        auth = await request("authenticate", {
-          methodId: "app-api-key",
-          _meta: { apiKey },
-        });
-      }
+      const auth = await request("authenticate", {
+        methodId: "access-token",
+        _meta: { accessToken: token },
+      });
       const appId = auth && auth._meta ? auth._meta.appId : "?";
-      if (!sessionId) {
-        // No local session id: attach to the most recent session. Only the
-        // 新建会话 button (or an empty list) calls session/new.
+
+      if (reuse && sessions.size) {
+        // Re-claim every saved session on this new connection. Replay from the
+        // server rebuilds each transcript; sessions held elsewhere are dropped.
+        const failed = [];
+        for (const old of [...sessions.values()]) {
+          const s = newSessionState(old.id, []);
+          sessions.set(old.id, s);
+          try {
+            await request("session/load", {
+              sessionId: old.id, cwd: "/", mcpServers: [],
+            });
+          } catch (_) {
+            failed.push(old.id);
+          }
+        }
+        for (const id of failed) {
+          const s = sessions.get(id);
+          if (s && s.pane) s.pane.remove();
+          sessions.delete(id);
+        }
+        if (!sessions.size) {
+          await attachToRecentOrCreate();
+        } else if (!sessions.has(activeSessionId)) {
+          activeSessionId = sessions.keys().next().value;
+        }
+      } else if (!sessions.size) {
         await attachToRecentOrCreate();
-      } else if (!transcript.length) {
-        // Session id survived but the local transcript did not: ask the
-        // server to replay it on this same connection.
-        try {
-          await request("session/load", { sessionId, cwd: "/", mcpServers: [] });
-          flushTranscript();
-        } catch (e) {
-          addMsg("error", "历史回放失败：" + formatError(e));
+      }
+
+      showActivePane();
+      for (const s of sessions.values()) {
+        if (s.needsRender) {
+          renderTranscript(s);
+          s.needsRender = false;
         }
       }
       saveTab();
       reconnectAttempt = 0;
-      setStatus(`已连接 · app: ${appId} · session: ${sessionId.slice(0, 8)}…`, "ok");
-      $("sendBtn").disabled = false;
+      setStatus(
+        `已连接 · app: ${appId} · ${sessions.size} 个会话` +
+          (activeSessionId ? ` · 当前 ${activeSessionId.slice(0, 8)}…` : ""),
+        "ok",
+      );
+      $("sendBtn").disabled = promptRunning;
       $("connectBtn").disabled = false;
       connecting = false;
       loadSessions().catch(() => {});
-      if (needsTranscriptRender) {
-        // Replay first, then announce: the notice is recorded last and
-        // cannot be pulled into the replay loop as it grows.
-        renderTranscript();
-        needsTranscriptRender = false;
-        if (showReattach) addMsg("system", `已重新接入会话：${sessionId.slice(0, 8)}…`);
-      }
     } catch (e) {
       // Auth/init failures are not transient: stop retrying.
       intentionalClose = true;
@@ -982,7 +1029,7 @@ async function openConnection(reuse) {
       addMsg("error", "认证失败：" + formatError(e));
       connecting = false;
       $("connectBtn").disabled = false;
-      try { socket.close(); } catch (_) {}
+      try { socket.close(); } catch (_) { /* ignore */ }
     }
   };
 
@@ -1004,8 +1051,10 @@ async function openConnection(reuse) {
     if (ws !== socket) return; // superseded by a newer connection
     ws = null;
     connecting = false;
-    flushTranscript();
-    finishThoughts();
+    for (const s of sessions.values()) {
+      flushTranscript(s);
+      finishThoughts(s);
+    }
     if (!intentionalClose) setStatus("已断开", "err");
     $("sendBtn").disabled = true;
     $("cancelBtn").disabled = true;
@@ -1018,142 +1067,140 @@ async function openConnection(reuse) {
   socket.onerror = () => { /* onclose follows; status set there */ };
 }
 
-/** User clicked Connect: reattach to the most recent session (or create one if none exists). */
 async function connect() {
   cancelReconnect();
   intentionalClose = true;
   if (ws) { try { ws.close(); } catch (_) {} ws = null; }
+  for (const s of sessions.values()) {
+    if (s.pane) s.pane.remove();
+  }
+  sessions.clear();
+  activeSessionId = null;
+  promptRunning = false;
+  runningSessionId = null;
   $("chat").innerHTML = "";
-  toolEls.clear();
-  assistantEls.clear();
-  thoughtEls.clear();
-  lastAssistantEl = null;
-  sessionId = null;
-  transcript = [];
-  needsTranscriptRender = false;
   saveTab();
   await openConnection(false);
 }
 
-// ---- sending turns ---------------------------------------------------------
-function promptOnce(text) {
+// ---- sending turns -------------------------------------------------------
+function promptOnce(text, sid) {
   return request("session/prompt", {
-    sessionId,
+    sessionId: sid,
     prompt: [{ type: "text", text }],
   });
 }
-
-/**
- * Current session became unavailable: try to attach to another recent session
- * on this same socket. Only the 新建会话 button is allowed to call session/new.
- * Returns false when no session can be attached, so send() stops.
- */
 async function recoverSession(text, reason) {
-  resetChat();
-  const infos = await fetchSessionInfos().catch(() => []);
-  let loaded = false;
-  for (const info of infos) {
-    if (info.sessionId === sessionId) continue;
-    try {
-      await request("session/load", {
-        sessionId: info.sessionId, cwd: "/", mcpServers: [],
-      });
-      sessionId = info.sessionId;
-      loaded = true;
-      break;
-    } catch (_) { /* taken or gone: try the next one */ }
-  }
-  if (!loaded) {
-    addMsg("error", `原会话不可用（${reason}），且没有可接入的会话；请点击「＋」新建会话后重试。`);
+  const previous = activeSessionId;
+  try {
+    await attachToRecentOrCreate();
+  } catch (_) {
+    addMsg("error", `原会话不可用（${reason}），且无法接入其他会话；请点击「＋」新建会话后重试。`);
     return false;
   }
-  saveTab();
+  if (!activeSessionId || activeSessionId === previous) {
+    addMsg("error", `原会话不可用（${reason}）；请点击「＋」新建会话后重试。`);
+    return false;
+  }
+  showActivePane();
   loadSessions().catch(() => {});
-  addMsg("system", `原会话不可用，已接入：${sessionId.slice(0, 8)}…`);
+  addMsg("system", `原会话不可用，已接入：${activeSessionId.slice(0, 8)}…`);
   addMsg("user", text);
   return true;
 }
 
 async function send() {
   const text = $("input").value.trim();
-  if (!text || !sessionId || promptRunning || !ws || ws.readyState !== 1) return;
+  if (!text || !activeSessionId || promptRunning || !ws || ws.readyState !== 1) return;
   $("input").value = "";
-  addMsg("user", text);
+  const sid = activeSessionId;
+  const s = sessions.get(sid);
+  addMsg("user", text, s);
 
-  // Segments and cards are created lazily as updates arrive, so reasoning,
-  // tool calls and answers stay in stream order.
-  assistantEls.clear();
-  thoughtEls.clear();
-  toolEls.clear();
-  lastAssistantEl = null;
-  scrollToBottom(); // a new turn always jumps to the bottom
+  // Segments and cards are created lazily as updates arrive, in stream order.
+  s.assistantEls.clear();
+  s.thoughtEls.clear();
+  s.toolEls.clear();
+  s.lastAssistantEl = null;
+  scrollToBottom();
 
   promptRunning = true;
+  runningSessionId = sid;
+  // Only 发送 is greyed out: the textarea, session list and other panes stay
+  // fully usable while a prompt runs in another session.
   $("sendBtn").disabled = true;
   $("cancelBtn").disabled = false;
+  setStatus(
+    `已连接 · ${sessions.size} 个会话 · 正在回复 ${sid.slice(0, 8)}…（切换会话仍可用）`,
+    "pending",
+  );
 
   try {
     let res;
     try {
-      res = await promptOnce(text);
+      res = await promptOnce(text, sid);
     } catch (e) {
       const reason = e && e.data && e.data.reason;
       if (reason !== "session_not_found" && reason !== "session_in_use") throw e;
       if (!(await recoverSession(text, reason))) return;
-      res = await promptOnce(text); // retry once on the attached session
+      runningSessionId = activeSessionId;
+      res = await promptOnce(text, activeSessionId);
     }
-    finishAssistant(res && res.stopReason);
+    finishAssistant(res && res.stopReason, sessions.get(runningSessionId || sid));
   } catch (e) {
-    addMsg("error", "请求失败：" + formatError(e));
-    finishThoughts();
+    addMsg("error", "请求失败：" + formatError(e), s);
+    finishThoughts(s);
   } finally {
     promptRunning = false;
+    runningSessionId = null;
     $("sendBtn").disabled = !(ws && ws.readyState === 1);
     $("cancelBtn").disabled = true;
     $("input").focus();
+    await loadSessions().catch(() => {});
   }
 }
 
-function finishAssistant(stopReason) {
+function finishAssistant(stopReason, s) {
+  if (!s) return;
   const follow = isNearBottom();
-  flushTranscript();
-  // Flush any pending Markdown renders before the turn is declared done.
-  for (const seg of assistantEls.values()) {
+  flushTranscript(s);
+  for (const seg of s.assistantEls.values()) {
     if (seg._frame != null) { cancelAnimationFrame(seg._frame); seg._frame = null; }
     if (seg._raw) renderAssistant(seg);
   }
-  finishThoughts();
+  finishThoughts(s);
   if (stopReason && stopReason !== "end_turn") {
-    if (lastAssistantEl) lastAssistantEl.appendChild(el("span", "stop", `— ${stopReason}`));
-    else addMsg("system", `— ${stopReason}`);
+    if (s.lastAssistantEl) s.lastAssistantEl.appendChild(el("span", "stop", `— ${stopReason}`));
+    else addMsg("system", `— ${stopReason}`, s);
   }
   if (follow) scrollToBottom();
 }
 
 function cancel() {
-  if (sessionId && ws && ws.readyState === 1) notify("session/cancel", { sessionId });
+  const sid = runningSessionId || activeSessionId;
+  if (sid && ws && ws.readyState === 1) {
+    notify("session/cancel", { sessionId: sid });
+  }
 }
 
-// ---- wiring -----------------------------------------------------------------
-$("connectBtn").addEventListener("click", connect);
-$("sendBtn").addEventListener("click", send);
+// ---- wiring --------------------------------------------------------------
+$("connectBtn").addEventListener("click", () => connect().catch(() => {}));
+$("sendBtn").addEventListener("click", () => send().catch(() => {}));
 $("cancelBtn").addEventListener("click", cancel);
 $("refreshSessions").addEventListener("click", () => loadSessions().catch(() => {}));
 $("newSession").addEventListener("click", () => createSession().catch(() => {}));
-// Enter is also the IME's "confirm candidate" key: while composing, let the
-// browser handle it so Chinese input does not send the prompt mid-selection.
+
 const input = $("input");
 let composing = false;
 input.addEventListener("compositionstart", () => { composing = true; });
 input.addEventListener("compositionend", () => { composing = false; });
 input.addEventListener("keydown", (e) => {
   if (composing || e.isComposing || e.keyCode === 229) return;
-  if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); }
+  if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send().catch(() => {}); }
 });
 
-// Re-attach on reload. sessionStorage is per-tab, so each window keeps its
-// own session; there is deliberately no cross-tab coordination.
-if (sessionId && $("appApiKey").value) openConnection(true);
+// Re-attach on reload with every session saved in this tab.
+if (sessions.size) openConnection(true);
 </script>
 </body>
 </html>

@@ -18,7 +18,8 @@ use crate::store::{AppRow, Store};
 pub struct LoadedApp {
     /// Tenant identifier (unique, stable; namespaces its sessions).
     pub id: String,
-    /// Shared secret presented in `authenticate`'s `_meta.apiKey`.
+    /// Shared secret accepted only by `POST /api/access_token`; it is never
+    /// sent to browsers or included in a JWT.
     pub api_key: String,
     /// Runtime configuration for this app.
     pub config: AppConfig,
@@ -142,11 +143,17 @@ impl AppRegistry {
         Ok(Self { apps })
     }
 
-    /// The app whose API key matches `presented`.
+    /// The app whose API key matches `presented`. Used only by the
+    /// `access_token` endpoint; the app key stays on the tenant server.
     pub fn find_by_api_key(&self, presented: &str) -> Option<&LoadedApp> {
         self.apps
             .iter()
             .find(|app| api_key_equals(&app.api_key, presented))
+    }
+
+    /// The app named by a verified access token.
+    pub fn find_by_id(&self, id: &str) -> Option<&LoadedApp> {
+        self.apps.iter().find(|app| app.id == id)
     }
 }
 
@@ -188,8 +195,8 @@ fn api_key_equals(expected: &str, presented: &str) -> bool {
 mod tests {
     use super::*;
     use crate::context::DEFAULT_MODEL_WINDOW;
+    use crate::llm_token::TokenizerKind;
     use crate::store::{SessionStore, SqliteStore};
-    use crate::token::TokenizerKind;
 
     fn app_row(id: &str, api_key: &str) -> AppRow {
         AppRow {

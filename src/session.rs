@@ -1,33 +1,34 @@
 //! Session registry backed by SQLite.
 //!
-//! Sessions — not apps — are the unit of isolation: they are keyed by
-//! `(app_id, session_id)`, so a session is reachable only through the app it
-//! was created under, and only by a client that presents its id (the id is
-//! the access capability). A session is claimed by one live connection at a
-//! time, so two clients cannot blend their conversations even if one learns
-//! the other's id; the claim is released when that connection terminates.
+//! Sessions — not apps — are the unit of isolation, and are keyed by
+//! `(app_id, subject_id, session_id)`: `app_id` is the tenant, `subject_id` is
+//! the tenant's opaque end-user identity from the access token, and
+//! `session_id` names a conversation within that scope. Rust never interprets
+//! the subject: it is only a namespace. A session is claimed by one live
+//! connection at a time, so two connections cannot blend conversations even if
+//! one learns the other's id; the claim is released when that connection
+//! terminates.
 //!
 //! History and the compression checkpoint live in SQLite and are read on every
 //! access — there is no in-memory history cache. The only process-local state
 //! is live turn handles (a cancellation token cannot be persisted). Tools get
 //! their own temporary directories per call; sessions own no filesystem.
-//! A session therefore survives both disconnects and process restarts within
-//! its TTL.
+//! A session therefore survives both disconnects and process restarts.
 //!
-//! Idle sessions are expired by the server's GC task via
-//! [`SessionRegistry::evict_expired`], which deletes their rows.
+//! This registry deliberately has no expiry/GC policy. A real deployment can
+//! back the store with Redis and let its own key TTL reclaim idle sessions;
+//! soft-deleted rows are likewise reclaimed by that external service.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::Duration;
 
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::context::{ChatMessage, INTERRUPTED_TURN_NOTICE, Role, SummaryCheckpoint};
+use crate::llm_token::TokenizerKind;
 use crate::store::{SqliteStore, Store, StoredMessage};
-use crate::token::TokenizerKind;
 
 /// Errors returned by [`SessionRegistry`].
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -65,16 +66,18 @@ impl TurnHandle {
 #[derive(Debug, Default)]
 struct RegistryInner {
     /// Live turns. A cancelled turn keeps its slot until its task ends.
-    turns: HashMap<(String, String), TurnHandle>,
+    turns: HashMap<Key, TurnHandle>,
     /// Connection that currently owns each session. Process-local: released
     /// when the owning connection terminates.
-    owners: HashMap<(String, String), String>,
+    owners: HashMap<Key, String>,
     /// Sessions created by this process: their snapshots are never "recovered".
-    created: HashSet<(String, String)>,
+    created: HashSet<Key>,
     /// Loaded sessions whose first snapshot has been checked already, so an
     /// interrupted-turn marker is never injected twice.
-    repair_checked: HashSet<(String, String)>,
+    repair_checked: HashSet<Key>,
 }
+
+type Key = (String, String, String);
 
 /// Shared session registry. Cheap to clone (an `Arc`).
 #[derive(Clone)]
@@ -132,15 +135,19 @@ impl SessionRegistry {
             .map_err(|err| SessionError::Storage(err.to_string()))
     }
 
-    /// Create a session under `app_id` and return its id.
-    pub async fn create(&self, app_id: &str) -> Result<String, SessionError> {
+    /// Create a session under `(app_id, subject_id)` and return its id.
+    pub async fn create(&self, app_id: &str, subject_id: &str) -> Result<String, SessionError> {
         // UUID v7 is time-ordered and `.simple()` omits the hyphens.
         let id = Uuid::now_v7().simple().to_string();
         self.store
-            .create(app_id, &id, now_millis())
+            .create(app_id, subject_id, &id, now_millis())
             .await
             .map_err(|err| SessionError::Storage(err.to_string()))?;
-        self.inner.lock().await.created.insert(key(app_id, &id));
+        self.inner
+            .lock()
+            .await
+            .created
+            .insert(key(app_id, subject_id, &id));
         Ok(id)
     }
 
@@ -148,11 +155,12 @@ impl SessionRegistry {
     pub async fn append(
         &self,
         app_id: &str,
+        subject_id: &str,
         session_id: &str,
         turn_id: u64,
         msg: ChatMessage,
     ) -> Result<(), SessionError> {
-        self.append_with_model(app_id, session_id, turn_id, msg, None)
+        self.append_with_model(app_id, subject_id, session_id, turn_id, msg, None)
             .await
     }
 
@@ -162,6 +170,7 @@ impl SessionRegistry {
     pub async fn append_with_model(
         &self,
         app_id: &str,
+        subject_id: &str,
         session_id: &str,
         turn_id: u64,
         msg: ChatMessage,
@@ -169,7 +178,7 @@ impl SessionRegistry {
     ) -> Result<(), SessionError> {
         let exists = self
             .store
-            .exists(app_id, session_id)
+            .exists(app_id, subject_id, session_id)
             .await
             .map_err(|err| SessionError::Storage(err.to_string()))?;
         if !exists {
@@ -179,7 +188,7 @@ impl SessionRegistry {
         // the message; the message store never runs aggregate queries.
         let seq = self
             .store
-            .allocate_seq(app_id, session_id)
+            .allocate_seq(app_id, subject_id, session_id)
             .await
             .map_err(|err| SessionError::Storage(err.to_string()))?;
         let stored = StoredMessage {
@@ -196,16 +205,25 @@ impl SessionRegistry {
             model,
         };
         self.store
-            .append(app_id, session_id, &stored)
+            .append(app_id, subject_id, session_id, &stored)
             .await
             .map_err(|err| SessionError::Storage(err.to_string()))
     }
 
     /// Clone of a session's full history, or `None` if it is unknown.
-    pub async fn history(&self, app_id: &str, session_id: &str) -> Option<Vec<ChatMessage>> {
-        let snapshot = self.store.snapshot(app_id, session_id).await.ok()??;
+    pub async fn history(
+        &self,
+        app_id: &str,
+        subject_id: &str,
+        session_id: &str,
+    ) -> Option<Vec<ChatMessage>> {
+        let snapshot = self
+            .store
+            .snapshot(app_id, subject_id, session_id)
+            .await
+            .ok()??;
         self.store
-            .touch(app_id, session_id, now_millis())
+            .touch(app_id, subject_id, session_id, now_millis())
             .await
             .ok()?;
         decode_messages(snapshot.messages)
@@ -220,11 +238,12 @@ impl SessionRegistry {
     pub async fn snapshot(
         &self,
         app_id: &str,
+        subject_id: &str,
         session_id: &str,
     ) -> Option<(Vec<ChatMessage>, Option<SummaryCheckpoint>)> {
-        let result = self.snapshot_inner(app_id, session_id).await?;
+        let result = self.snapshot_inner(app_id, subject_id, session_id).await?;
         self.store
-            .touch(app_id, session_id, now_millis())
+            .touch(app_id, subject_id, session_id, now_millis())
             .await
             .ok()?;
         Some(result)
@@ -236,23 +255,29 @@ impl SessionRegistry {
     pub async fn snapshot_without_touch(
         &self,
         app_id: &str,
+        subject_id: &str,
         session_id: &str,
     ) -> Option<(Vec<ChatMessage>, Option<SummaryCheckpoint>)> {
-        self.snapshot_inner(app_id, session_id).await
+        self.snapshot_inner(app_id, subject_id, session_id).await
     }
 
     async fn snapshot_inner(
         &self,
         app_id: &str,
+        subject_id: &str,
         session_id: &str,
     ) -> Option<(Vec<ChatMessage>, Option<SummaryCheckpoint>)> {
-        let snapshot = self.store.snapshot(app_id, session_id).await.ok()??;
+        let snapshot = self
+            .store
+            .snapshot(app_id, subject_id, session_id)
+            .await
+            .ok()??;
         let mut messages = decode_messages(snapshot.messages)?;
         let checkpoint = snapshot
             .checkpoint
             .and_then(|value| serde_json::from_value::<SummaryCheckpoint>(value).ok());
 
-        let key = key(app_id, session_id);
+        let key = key(app_id, subject_id, session_id);
         let mut inner = self.inner.lock().await;
         // A live turn means this is a healthy in-progress turn, not a crash.
         let live = inner.turns.contains_key(&key);
@@ -271,13 +296,14 @@ impl SessionRegistry {
     pub async fn set_checkpoint(
         &self,
         app_id: &str,
+        subject_id: &str,
         session_id: &str,
         checkpoint: SummaryCheckpoint,
     ) -> Result<(), SessionError> {
         let value = serde_json::to_string(&checkpoint)
             .map_err(|err| SessionError::Storage(err.to_string()))?;
         self.store
-            .set_checkpoint(app_id, session_id, &value)
+            .set_checkpoint(app_id, subject_id, session_id, &value)
             .await
             .map_err(|err| SessionError::Storage(err.to_string()))
     }
@@ -288,37 +314,41 @@ impl SessionRegistry {
     pub async fn cache_token_counts(
         &self,
         app_id: &str,
+        subject_id: &str,
         session_id: &str,
         entries: Vec<(i64, u64, u8)>,
     ) -> Result<(), SessionError> {
         self.store
-            .update_token_counts(app_id, session_id, entries)
+            .update_token_counts(app_id, subject_id, session_id, entries)
             .await
             .map_err(|err| SessionError::Storage(err.to_string()))
     }
 
     /// Soft-delete a session, drop any live turn slot for it, and release the
     /// caller's claim. Messages are kept in the log (the `deleted_at` marker
-    /// hides the session from list/load/exists); TTL GC hard-deletes later.
+    /// hides the session from list/load/exists); physical cleanup is left to
+    /// the storage backend (e.g. Redis TTL or an external janitor).
     pub async fn delete_session(
         &self,
         app_id: &str,
+        subject_id: &str,
         session_id: &str,
         owner_id: &str,
     ) -> Result<bool, SessionError> {
         let deleted = self
             .store
-            .soft_delete_session(app_id, session_id, now_millis())
+            .soft_delete_session(app_id, subject_id, session_id, now_millis())
             .await
             .map_err(|err| SessionError::Storage(err.to_string()))?;
         if deleted {
-            let key = key(app_id, session_id);
+            let key = key(app_id, subject_id, session_id);
             let mut inner = self.inner.lock().await;
             inner.turns.remove(&key);
             inner.created.remove(&key);
             inner.repair_checked.remove(&key);
             drop(inner);
-            self.release_session(app_id, session_id, owner_id).await;
+            self.release_session(app_id, subject_id, session_id, owner_id)
+                .await;
         }
         Ok(deleted)
     }
@@ -329,19 +359,20 @@ impl SessionRegistry {
     pub async fn claim_session(
         &self,
         app_id: &str,
+        subject_id: &str,
         session_id: &str,
         owner_id: &str,
     ) -> Result<(), SessionError> {
         let exists = self
             .store
-            .exists(app_id, session_id)
+            .exists(app_id, subject_id, session_id)
             .await
             .map_err(|err| SessionError::Storage(err.to_string()))?;
         if !exists {
             return Err(SessionError::NotFound(session_id.to_string()));
         }
         let mut inner = self.inner.lock().await;
-        let key = key(app_id, session_id);
+        let key = key(app_id, subject_id, session_id);
         match inner.owners.get(&key) {
             Some(current) if current != owner_id => Err(SessionError::SessionInUse),
             Some(_) => Ok(()),
@@ -354,18 +385,30 @@ impl SessionRegistry {
 
     /// Whether a connection owns a session. Unclaimed sessions are open to the
     /// first connection that uses them.
-    pub async fn is_owner(&self, app_id: &str, session_id: &str, owner_id: &str) -> bool {
+    pub async fn is_owner(
+        &self,
+        app_id: &str,
+        subject_id: &str,
+        session_id: &str,
+        owner_id: &str,
+    ) -> bool {
         let inner = self.inner.lock().await;
         inner
             .owners
-            .get(&key(app_id, session_id))
+            .get(&key(app_id, subject_id, session_id))
             .is_none_or(|owner| owner == owner_id)
     }
 
     /// Release one session when its owner rotates to a new one.
-    pub async fn release_session(&self, app_id: &str, session_id: &str, owner_id: &str) {
+    pub async fn release_session(
+        &self,
+        app_id: &str,
+        subject_id: &str,
+        session_id: &str,
+        owner_id: &str,
+    ) {
         let mut inner = self.inner.lock().await;
-        let key = key(app_id, session_id);
+        let key = key(app_id, subject_id, session_id);
         if inner
             .owners
             .get(&key)
@@ -385,18 +428,19 @@ impl SessionRegistry {
     pub async fn begin_turn(
         &self,
         app_id: &str,
+        subject_id: &str,
         session_id: &str,
     ) -> Result<TurnHandle, SessionError> {
         let exists = self
             .store
-            .exists(app_id, session_id)
+            .exists(app_id, subject_id, session_id)
             .await
             .map_err(|err| SessionError::Storage(err.to_string()))?;
         if !exists {
             return Err(SessionError::NotFound(session_id.to_string()));
         }
         let mut inner = self.inner.lock().await;
-        let key = key(app_id, session_id);
+        let key = key(app_id, subject_id, session_id);
         if inner.turns.contains_key(&key) {
             return Err(SessionError::TurnInProgress);
         }
@@ -404,7 +448,7 @@ impl SessionRegistry {
         // from the message log; no FIFO ordering assumption is needed.
         let turn_id = self
             .store
-            .allocate_turn(app_id, session_id, now_millis())
+            .allocate_turn(app_id, subject_id, session_id, now_millis())
             .await
             .map_err(|err| SessionError::Storage(err.to_string()))?;
         let turn = TurnHandle {
@@ -413,16 +457,22 @@ impl SessionRegistry {
         };
         inner.turns.insert(key, turn.clone());
         self.store
-            .touch(app_id, session_id, now_millis())
+            .touch(app_id, subject_id, session_id, now_millis())
             .await
             .map_err(|err| SessionError::Storage(err.to_string()))?;
         Ok(turn)
     }
 
     /// Finish the current turn, clearing the slot only if it still owns it.
-    pub async fn end_turn(&self, app_id: &str, session_id: &str, turn: &TurnHandle) {
+    pub async fn end_turn(
+        &self,
+        app_id: &str,
+        subject_id: &str,
+        session_id: &str,
+        turn: &TurnHandle,
+    ) {
         let mut inner = self.inner.lock().await;
-        let key = key(app_id, session_id);
+        let key = key(app_id, subject_id, session_id);
         if inner
             .turns
             .get(&key)
@@ -431,16 +481,16 @@ impl SessionRegistry {
             inner.turns.remove(&key);
         }
         self.store
-            .touch(app_id, session_id, now_millis())
+            .touch(app_id, subject_id, session_id, now_millis())
             .await
             .ok();
     }
 
     /// Fire the in-flight turn's cancellation token. The slot stays occupied
     /// until the turn task calls `end_turn`.
-    pub async fn cancel(&self, app_id: &str, session_id: &str) -> bool {
+    pub async fn cancel(&self, app_id: &str, subject_id: &str, session_id: &str) -> bool {
         let inner = self.inner.lock().await;
-        match inner.turns.get(&key(app_id, session_id)) {
+        match inner.turns.get(&key(app_id, subject_id, session_id)) {
             Some(turn) => {
                 turn.token.cancel();
                 true
@@ -448,46 +498,18 @@ impl SessionRegistry {
             None => false,
         }
     }
-
-    /// Delete sessions idle for at least `ttl` whose turn is not live.
-    /// Returns the number evicted.
-    pub async fn evict_expired(&self, ttl: Duration) -> usize {
-        // A session owned by a connection is in use even when no turn is
-        // running: loading it must not leave it eligible for GC.
-        let live: Vec<(String, String)> = {
-            let inner = self.inner.lock().await;
-            inner
-                .turns
-                .keys()
-                .chain(inner.owners.keys())
-                .cloned()
-                .collect()
-        };
-        let ttl_ms = ttl.as_millis().min(i64::MAX as u128) as i64;
-        let expired = match self.store.evict_expired(now_millis(), ttl_ms, live).await {
-            Ok(expired) => expired,
-            Err(err) => {
-                tracing::warn!(err = %err, "session eviction failed");
-                return 0;
-            }
-        };
-        let count = expired.len();
-        let mut inner = self.inner.lock().await;
-        for key in expired {
-            inner.repair_checked.remove(&key);
-            inner.created.remove(&key);
-            inner.owners.remove(&key);
-        }
-        count
-    }
 }
 
 fn now_millis() -> i64 {
     crate::store::now_millis()
 }
 
-fn key(app_id: &str, session_id: &str) -> (String, String) {
-    (app_id.to_string(), session_id.to_string())
+fn key(app_id: &str, subject_id: &str, session_id: &str) -> Key {
+    (
+        app_id.to_string(),
+        subject_id.to_string(),
+        session_id.to_string(),
+    )
 }
 
 fn decode_messages(messages: Vec<StoredMessage>) -> Option<Vec<ChatMessage>> {
@@ -530,16 +552,22 @@ mod tests {
     use crate::store::SessionStore;
 
     const APP: &str = "app";
+    const SUBJECT: &str = "subject";
 
     #[tokio::test]
     async fn loading_a_session_does_not_change_list_order() {
         let store = SqliteStore::memory();
         let registry = SessionRegistry::with_store(store.clone());
-        store.create(APP, "s1", 1_000).await.unwrap();
-        store.create(APP, "s2", 2_000).await.unwrap();
+        store.create(APP, SUBJECT, "s1", 1_000).await.unwrap();
+        store.create(APP, SUBJECT, "s2", 2_000).await.unwrap();
 
-        assert!(registry.snapshot_without_touch(APP, "s1").await.is_some());
-        let rows = store.list_sessions(APP, None, 10).await.unwrap();
+        assert!(
+            registry
+                .snapshot_without_touch(APP, SUBJECT, "s1")
+                .await
+                .is_some()
+        );
+        let rows = store.list_sessions(APP, SUBJECT, None, 10).await.unwrap();
         assert_eq!(rows[0].session_id, "s2");
         assert_eq!(rows[1].session_id, "s1");
         assert_eq!(rows[1].last_seen_ms, 1_000);
@@ -548,16 +576,16 @@ mod tests {
     #[tokio::test]
     async fn create_returns_unique_ids() {
         let registry = SessionRegistry::new();
-        let a = registry.create(APP).await.unwrap();
-        let b = registry.create(APP).await.unwrap();
+        let a = registry.create(APP, SUBJECT).await.unwrap();
+        let b = registry.create(APP, SUBJECT).await.unwrap();
         assert_ne!(a, b);
-        assert!(registry.history(APP, &a).await.is_some());
+        assert!(registry.history(APP, SUBJECT, &a).await.is_some());
     }
 
     #[tokio::test]
     async fn session_ids_are_uuid_v7_without_hyphens() {
         let registry = SessionRegistry::new();
-        let id = registry.create(APP).await.unwrap();
+        let id = registry.create(APP, SUBJECT).await.unwrap();
         assert_eq!(id.len(), 32, "simple UUID format: {id}");
         assert!(!id.contains('-'), "{id}");
         let parsed = uuid::Uuid::try_parse(&id).expect("valid UUID");
@@ -568,28 +596,34 @@ mod tests {
     async fn messages_carry_turn_id_seq_and_utc_timestamp() {
         let store = SqliteStore::memory();
         let registry = SessionRegistry::with_store(store.clone());
-        let id = registry.create(APP).await.unwrap();
+        let id = registry.create(APP, SUBJECT).await.unwrap();
 
-        let first = registry.begin_turn(APP, &id).await.unwrap();
+        let first = registry.begin_turn(APP, SUBJECT, &id).await.unwrap();
         assert_eq!(first.turn_id(), 1);
         registry
-            .append(APP, &id, first.turn_id(), ChatMessage::user("q1"))
+            .append(APP, SUBJECT, &id, first.turn_id(), ChatMessage::user("q1"))
             .await
             .unwrap();
         registry
-            .append(APP, &id, first.turn_id(), ChatMessage::assistant("a1"))
+            .append(
+                APP,
+                SUBJECT,
+                &id,
+                first.turn_id(),
+                ChatMessage::assistant("a1"),
+            )
             .await
             .unwrap();
-        registry.end_turn(APP, &id, &first).await;
+        registry.end_turn(APP, SUBJECT, &id, &first).await;
 
-        let second = registry.begin_turn(APP, &id).await.unwrap();
+        let second = registry.begin_turn(APP, SUBJECT, &id).await.unwrap();
         assert_eq!(second.turn_id(), 2);
         registry
-            .append(APP, &id, second.turn_id(), ChatMessage::user("q2"))
+            .append(APP, SUBJECT, &id, second.turn_id(), ChatMessage::user("q2"))
             .await
             .unwrap();
 
-        let snapshot = store.snapshot(APP, &id).await.unwrap().unwrap();
+        let snapshot = store.snapshot(APP, SUBJECT, &id).await.unwrap().unwrap();
         assert_eq!(
             snapshot
                 .messages
@@ -613,50 +647,52 @@ mod tests {
     #[tokio::test]
     async fn append_preserves_order() {
         let registry = SessionRegistry::new();
-        let id = registry.create(APP).await.unwrap();
+        let id = registry.create(APP, SUBJECT).await.unwrap();
         registry
-            .append(APP, &id, 1, ChatMessage::user("q1"))
+            .append(APP, SUBJECT, &id, 1, ChatMessage::user("q1"))
             .await
             .unwrap();
         registry
-            .append(APP, &id, 1, ChatMessage::assistant("a1"))
+            .append(APP, SUBJECT, &id, 1, ChatMessage::assistant("a1"))
             .await
             .unwrap();
         registry
-            .append(APP, &id, 1, ChatMessage::user("q2"))
+            .append(APP, SUBJECT, &id, 1, ChatMessage::user("q2"))
             .await
             .unwrap();
-        let history = registry.history(APP, &id).await.unwrap();
+        let history = registry.history(APP, SUBJECT, &id).await.unwrap();
         assert_eq!(history.len(), 3);
         assert_eq!(history[0].content, "q1");
         assert_eq!(history[2].content, "q2");
     }
 
     #[tokio::test]
-    async fn sessions_are_scoped_per_app() {
+    async fn sessions_are_scoped_per_app_and_subject() {
         let registry = SessionRegistry::new();
-        let id = registry.create("app-a").await.unwrap();
-        assert!(registry.history("app-b", &id).await.is_none());
+        let id = registry.create("app-a", "s1").await.unwrap();
+        assert!(registry.history("app-b", "s1", &id).await.is_none());
+        assert!(registry.history("app-a", "s2", &id).await.is_none());
         assert_eq!(
             registry
-                .append("app-b", &id, 1, ChatMessage::user("x"))
+                .append("app-b", "s1", &id, 1, ChatMessage::user("x"))
                 .await,
             Err(SessionError::NotFound(id.clone()))
         );
-        assert!(registry.history("app-a", &id).await.is_some());
+        assert!(registry.history("app-a", "s1", &id).await.is_some());
     }
 
     #[tokio::test]
     async fn checkpoint_round_trips_with_the_session() {
         let registry = SessionRegistry::new();
-        let id = registry.create(APP).await.unwrap();
-        let (history, checkpoint) = registry.snapshot(APP, &id).await.unwrap();
+        let id = registry.create(APP, SUBJECT).await.unwrap();
+        let (history, checkpoint) = registry.snapshot(APP, SUBJECT, &id).await.unwrap();
         assert!(history.is_empty());
         assert!(checkpoint.is_none());
 
         registry
             .set_checkpoint(
                 APP,
+                SUBJECT,
                 &id,
                 SummaryCheckpoint {
                     covered_messages: 3,
@@ -666,13 +702,13 @@ mod tests {
             )
             .await
             .unwrap();
-        let (_, checkpoint) = registry.snapshot(APP, &id).await.unwrap();
+        let (_, checkpoint) = registry.snapshot(APP, SUBJECT, &id).await.unwrap();
         assert_eq!(checkpoint.unwrap().covered_messages, 3);
 
-        // Appending to an unknown session is an error; rows are app-scoped.
+        // Appending to an unknown session is an error; rows are scoped.
         assert_eq!(
             registry
-                .append(APP, "nope", 1, ChatMessage::user("x"))
+                .append(APP, SUBJECT, "nope", 1, ChatMessage::user("x"))
                 .await,
             Err(SessionError::NotFound("nope".into()))
         );
@@ -683,13 +719,13 @@ mod tests {
         let registry = SessionRegistry::new();
         assert_eq!(
             registry
-                .append(APP, "nope", 1, ChatMessage::user("x"))
+                .append(APP, SUBJECT, "nope", 1, ChatMessage::user("x"))
                 .await,
             Err(SessionError::NotFound("nope".into()))
         );
-        assert!(registry.history(APP, "nope").await.is_none());
+        assert!(registry.history(APP, SUBJECT, "nope").await.is_none());
         assert_eq!(
-            registry.begin_turn(APP, "nope").await.unwrap_err(),
+            registry.begin_turn(APP, SUBJECT, "nope").await.unwrap_err(),
             SessionError::NotFound("nope".into())
         );
     }
@@ -697,103 +733,83 @@ mod tests {
     #[tokio::test]
     async fn second_concurrent_turn_is_rejected() {
         let registry = SessionRegistry::new();
-        let id = registry.create(APP).await.unwrap();
-        let first = registry.begin_turn(APP, &id).await.unwrap();
+        let id = registry.create(APP, SUBJECT).await.unwrap();
+        let first = registry.begin_turn(APP, SUBJECT, &id).await.unwrap();
         assert!(!first.token().is_cancelled());
         assert_eq!(
-            registry.begin_turn(APP, &id).await.unwrap_err(),
+            registry.begin_turn(APP, SUBJECT, &id).await.unwrap_err(),
             SessionError::TurnInProgress
         );
 
-        registry.end_turn(APP, &id, &first).await;
-        assert!(registry.begin_turn(APP, &id).await.is_ok());
+        registry.end_turn(APP, SUBJECT, &id, &first).await;
+        assert!(registry.begin_turn(APP, SUBJECT, &id).await.is_ok());
     }
 
     #[tokio::test]
     async fn cancelled_turn_keeps_slot_until_task_finishes() {
         let registry = SessionRegistry::new();
-        let id = registry.create(APP).await.unwrap();
-        let first = registry.begin_turn(APP, &id).await.unwrap();
+        let id = registry.create(APP, SUBJECT).await.unwrap();
+        let first = registry.begin_turn(APP, SUBJECT, &id).await.unwrap();
         first.token().cancel();
         assert_eq!(
-            registry.begin_turn(APP, &id).await.unwrap_err(),
+            registry.begin_turn(APP, SUBJECT, &id).await.unwrap_err(),
             SessionError::TurnInProgress
         );
         registry
-            .append(APP, &id, first.turn_id(), ChatMessage::user("q"))
+            .append(APP, SUBJECT, &id, first.turn_id(), ChatMessage::user("q"))
             .await
             .unwrap();
-        registry.end_turn(APP, &id, &first).await;
-        let second = registry.begin_turn(APP, &id).await.unwrap();
+        registry.end_turn(APP, SUBJECT, &id, &first).await;
+        let second = registry.begin_turn(APP, SUBJECT, &id).await.unwrap();
         assert!(second.turn_id() > first.turn_id());
     }
 
     #[tokio::test]
     async fn end_turn_only_clears_its_own_turn() {
         let registry = SessionRegistry::new();
-        let id = registry.create(APP).await.unwrap();
-        let first = registry.begin_turn(APP, &id).await.unwrap();
+        let id = registry.create(APP, SUBJECT).await.unwrap();
+        let first = registry.begin_turn(APP, SUBJECT, &id).await.unwrap();
         first.token().cancel();
         registry
-            .append(APP, &id, first.turn_id(), ChatMessage::user("q1"))
+            .append(APP, SUBJECT, &id, first.turn_id(), ChatMessage::user("q1"))
             .await
             .unwrap();
-        registry.end_turn(APP, &id, &first).await;
+        registry.end_turn(APP, SUBJECT, &id, &first).await;
 
-        let second = registry.begin_turn(APP, &id).await.unwrap();
+        let second = registry.begin_turn(APP, SUBJECT, &id).await.unwrap();
         assert!(second.turn_id() > first.turn_id());
         registry
-            .append(APP, &id, second.turn_id(), ChatMessage::user("q2"))
+            .append(APP, SUBJECT, &id, second.turn_id(), ChatMessage::user("q2"))
             .await
             .unwrap();
         // Stale end_turn must not clear the newer turn's slot.
-        registry.end_turn(APP, &id, &first).await;
+        registry.end_turn(APP, SUBJECT, &id, &first).await;
         assert_eq!(
-            registry.begin_turn(APP, &id).await.unwrap_err(),
+            registry.begin_turn(APP, SUBJECT, &id).await.unwrap_err(),
             SessionError::TurnInProgress
         );
-        registry.end_turn(APP, &id, &second).await;
-        assert!(registry.begin_turn(APP, &id).await.unwrap().turn_id() > second.turn_id());
+        registry.end_turn(APP, SUBJECT, &id, &second).await;
+        assert!(
+            registry
+                .begin_turn(APP, SUBJECT, &id)
+                .await
+                .unwrap()
+                .turn_id()
+                > second.turn_id()
+        );
     }
 
     #[tokio::test]
     async fn cancel_fires_inflight_token() {
         let registry = SessionRegistry::new();
-        let id = registry.create(APP).await.unwrap();
-        let turn = registry.begin_turn(APP, &id).await.unwrap();
-        assert!(registry.cancel(APP, &id).await);
+        let id = registry.create(APP, SUBJECT).await.unwrap();
+        let turn = registry.begin_turn(APP, SUBJECT, &id).await.unwrap();
+        assert!(registry.cancel(APP, SUBJECT, &id).await);
         assert!(turn.token().is_cancelled());
-        assert!(registry.cancel(APP, &id).await);
-        registry.end_turn(APP, &id, &turn).await;
-        assert!(!registry.cancel(APP, &id).await);
-        assert!(!registry.cancel(APP, "unknown").await);
-    }
-
-    #[tokio::test]
-    async fn evict_expired_drops_idle_sessions() {
-        let registry = SessionRegistry::new();
-        let id = registry.create(APP).await.unwrap();
-        assert_eq!(registry.evict_expired(Duration::ZERO).await, 1);
-        assert!(registry.history(APP, &id).await.is_none());
-    }
-
-    #[tokio::test]
-    async fn evict_expired_keeps_fresh_and_live_turn_sessions() {
-        let registry = SessionRegistry::new();
-        let idle = registry.create(APP).await.unwrap();
-        let busy = registry.create(APP).await.unwrap();
-        let turn = registry.begin_turn(APP, &busy).await.unwrap();
-
-        assert_eq!(registry.evict_expired(Duration::from_secs(900)).await, 0);
-        assert_eq!(registry.evict_expired(Duration::ZERO).await, 1);
-        assert!(registry.history(APP, &idle).await.is_none());
-        assert!(registry.history(APP, &busy).await.is_some());
-
-        turn.token().cancel();
-        assert_eq!(registry.evict_expired(Duration::ZERO).await, 0);
-        registry.end_turn(APP, &busy, &turn).await;
-        assert_eq!(registry.evict_expired(Duration::ZERO).await, 1);
-        assert!(registry.history(APP, &busy).await.is_none());
+        assert!(registry.cancel(APP, SUBJECT, &id).await);
+        registry.end_turn(APP, SUBJECT, &id, &turn).await;
+        assert!(!registry.cancel(APP, SUBJECT, &id).await);
+        assert!(!registry.cancel(APP, SUBJECT, "unknown").await);
     }
 
     // -- persistence --------------------------------------------------------
@@ -804,14 +820,15 @@ mod tests {
         let path = dir.path().join("sessions.db");
         let id = {
             let registry = SessionRegistry::open(&path).unwrap();
-            let id = registry.create(APP).await.unwrap();
+            let id = registry.create(APP, SUBJECT).await.unwrap();
             registry
-                .append(APP, &id, 1, ChatMessage::user("before restart"))
+                .append(APP, SUBJECT, &id, 1, ChatMessage::user("before restart"))
                 .await
                 .unwrap();
             registry
                 .set_checkpoint(
                     APP,
+                    SUBJECT,
                     &id,
                     SummaryCheckpoint {
                         covered_messages: 1,
@@ -825,7 +842,7 @@ mod tests {
             id
         };
         let registry = SessionRegistry::open(&path).unwrap();
-        let history = registry.history(APP, &id).await.unwrap();
+        let history = registry.history(APP, SUBJECT, &id).await.unwrap();
         assert_eq!(history.len(), 1);
         assert_eq!(history[0].content, "before restart");
     }
@@ -836,26 +853,26 @@ mod tests {
         let path = dir.path().join("sessions.db");
         let id = {
             let registry = SessionRegistry::open(&path).unwrap();
-            let id = registry.create(APP).await.unwrap();
+            let id = registry.create(APP, SUBJECT).await.unwrap();
             // A crash after the user message but before the answer.
             registry
-                .append(APP, &id, 1, ChatMessage::user("unanswered"))
+                .append(APP, SUBJECT, &id, 1, ChatMessage::user("unanswered"))
                 .await
                 .unwrap();
             registry.close().await.unwrap();
             id
         };
         let registry = SessionRegistry::open(&path).unwrap();
-        let (history, _) = registry.snapshot(APP, &id).await.unwrap();
+        let (history, _) = registry.snapshot(APP, SUBJECT, &id).await.unwrap();
         assert_eq!(history.len(), 2);
         assert_eq!(history[1].role, Role::Assistant);
         assert_eq!(history[1].content, INTERRUPTED_TURN_NOTICE);
 
         // The repair is not written back to SQLite.
-        let raw = registry.history(APP, &id).await.unwrap();
+        let raw = registry.history(APP, SUBJECT, &id).await.unwrap();
         assert_eq!(raw.len(), 1);
         // It is not injected again on later snapshots (one marker per restart).
-        let (again, _) = registry.snapshot(APP, &id).await.unwrap();
+        let (again, _) = registry.snapshot(APP, SUBJECT, &id).await.unwrap();
         assert_eq!(again.len(), 1);
     }
 }

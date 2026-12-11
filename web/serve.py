@@ -1,50 +1,174 @@
 #!/usr/bin/env python3
-"""Static file server for the browser demo, with a /health endpoint.
+"""Static file server for the browser demo, the tenant-side access-token
+broker, and a /health endpoint.
 
 Usage:
-    python3 web/serve.py [port]      # default: 8000
+    python3 web/serve.py --app-key KEY [port]
 
-This serves web/ over HTTP. The ACP WebSocket endpoint lives on the Rust
-server (default :8080/acp); this server only hosts index.html and /health.
+The app's API key is a tenant secret: it is supplied to THIS PROCESS only
+(--app-key or APP_API_KEY) and is never sent to the browser. The browser calls
+GET /api/access_token on this server; this server exchanges the app key plus the
+browser's opaque ``subject`` (a persistent cookie) for a JWT by calling the
+Rust service's POST /api/access_token, then returns only that JWT to the page.
 """
 
+import argparse
 import json
+import os
 import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+import uuid
+from http.cookies import SimpleCookie
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
+COOKIE_NAME = "ha_sub"
+COOKIE_MAX_AGE = 365 * 24 * 60 * 60
+# Refresh a cached access token a minute before it expires.
+REFRESH_MARGIN_SECS = 60
+
+app_key = ""
+rust_base_url = ""
+_token_cache = {}
+_token_lock = threading.Lock()
+
+
+class TokenError(Exception):
+    def __init__(self, status, reason):
+        super().__init__(reason)
+        self.status = status
+        self.reason = reason
+
+
+def subject_from_cookie(handler):
+    """Return this browser's stable subject; mark the response to set it."""
+    cookie = SimpleCookie()
+    try:
+        cookie.load(handler.headers.get("Cookie", ""))
+    except Exception:
+        pass
+    morsel = cookie.get(COOKIE_NAME)
+    if morsel and 1 <= len(morsel.value) <= 256:
+        return morsel.value
+    if not getattr(handler, "_new_subject", None):
+        handler._new_subject = uuid.uuid4().hex
+    return handler._new_subject
+
+
+def fetch_access_token(subject):
+    """Exchange the tenant app key + subject for a JWT from the Rust service."""
+    now = time.time()
+    with _token_lock:
+        cached = _token_cache.get(subject)
+        if cached and cached["expiresAt"] - now > REFRESH_MARGIN_SECS:
+            return cached
+
+    body = json.dumps({"appKey": app_key, "subject": subject}).encode("utf-8")
+    request = urllib.request.Request(
+        f"{rust_base_url}/api/access_token",
+        data=body,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=10) as response:
+            token = json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        try:
+            reason = json.loads(exc.read().decode("utf-8")).get("error", "upstream_error")
+        except Exception:
+            reason = "upstream_error"
+        raise TokenError(502, reason) from exc
+    except (urllib.error.URLError, TimeoutError, ValueError) as exc:
+        raise TokenError(502, "rust_service_unavailable") from exc
+    if not token.get("accessToken") or not isinstance(token.get("expiresAt"), (int, float)):
+        raise TokenError(502, "invalid_upstream_response")
+
+    with _token_lock:
+        _token_cache[subject] = token
+    return token
 
 
 class DemoHandler(SimpleHTTPRequestHandler):
     def __init__(self, *args, **kwargs):
+        self._new_subject = None
         super().__init__(*args, directory=str(ROOT), **kwargs)
 
     def end_headers(self):
-        # Always serve the latest demo files; avoids stale cached HTML after
-        # an edit (a hard refresh would also work).
+        # Always serve the latest demo files; avoids stale cached HTML.
         self.send_header("Cache-Control", "no-store, max-age=0")
+        if self._new_subject:
+            # HttpOnly: JavaScript never reads the subject; it only calls
+            # /api/access_token and lets the server set/refresh the cookie.
+            self.send_header(
+                "Set-Cookie",
+                f"{COOKIE_NAME}={self._new_subject}; Path=/; "
+                f"Max-Age={COOKIE_MAX_AGE}; SameSite=Lax; HttpOnly",
+            )
         super().end_headers()
 
+    def _json(self, status, payload):
+        body = json.dumps(payload).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
     def do_GET(self):
-        if self.path.split("?", 1)[0].rstrip("/") == "/health":
-            body = json.dumps({"status": "ok"}).encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+        path = self.path.split("?", 1)[0].rstrip("/") or "/"
+        if path == "/health":
+            self._json(200, {"status": "ok"})
+            return
+        if path == "/api/access_token":
+            try:
+                subject = subject_from_cookie(self)
+                token = fetch_access_token(subject)
+            except TokenError as exc:
+                self._json(exc.status, {"error": exc.reason})
+                return
+            # Only the JWT crosses into the browser. The app key stays here.
+            self._json(200, token)
             return
         return super().do_GET()
 
 
-if __name__ == "__main__":
-    port = int(sys.argv[1]) if len(sys.argv) > 1 else 8000
-    server = ThreadingHTTPServer(("", port), DemoHandler)
-    print(f"serving {ROOT} on http://localhost:{port} (GET /health -> ok)")
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("port", nargs="?", type=int, default=8000)
+    parser.add_argument(
+        "--app-key",
+        default=os.environ.get("APP_API_KEY", ""),
+        help="tenant app API key (or APP_API_KEY env var); never sent to browsers",
+    )
+    parser.add_argument(
+        "--rust-url",
+        default=os.environ.get("RUST_BASE_URL", "http://127.0.0.1:8080"),
+        help="base URL of the Rust agent service",
+    )
+    args = parser.parse_args()
+    global app_key, rust_base_url
+    app_key = args.app_key
+    rust_base_url = args.rust_url.rstrip("/")
+    if not app_key:
+        parser.error("an app API key is required: pass --app-key or set APP_API_KEY")
+
+    server = ThreadingHTTPServer(("", args.port), DemoHandler)
+    print(
+        f"serving {ROOT} on http://localhost:{args.port} "
+        f"(GET /health -> ok, GET /api/access_token -> JWT via {rust_base_url})"
+    )
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
         server.server_close()
+
+
+if __name__ == "__main__":
+    main()

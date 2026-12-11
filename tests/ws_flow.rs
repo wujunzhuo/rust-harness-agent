@@ -38,7 +38,7 @@ use harness_agent::agent::{ServerCtx, build_agent};
 use harness_agent::api;
 use harness_agent::auth::{DEV_JWT_SECRET, issue_access_token, verify_access_token};
 use harness_agent::config::ServerLimits;
-use harness_agent::store::{AppRow, MessageStore, SqliteStore, Store};
+use harness_agent::store::{AppRow, MessageStore, SessionStore, SqliteStore, Store};
 
 // ---------------------------------------------------------------------------
 // Mock OpenAI-compatible LLM server
@@ -2118,10 +2118,60 @@ async fn session_list_returns_the_apps_sessions() {
                 .collect();
             // Newest-created first; the list never reorders on activity.
             assert_eq!(ids, vec![&second, &first]);
+            assert!(listed.next_cursor.is_none());
             Ok(())
         })
     })
     .await;
+}
+
+#[serial]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_list_paginates_by_session_id_cursor() {
+    let store = SqliteStore::memory();
+    seed_apps(
+        store.as_ref(),
+        vec![app_spec("test", TEST_API_KEY, "http://127.0.0.1:9/v1")],
+    )
+    .await;
+    for id in [
+        "019a0000-0000-7000-8000-000000000001",
+        "019a0000-0000-7000-8000-000000000002",
+        "019a0000-0000-7000-8000-000000000003",
+    ] {
+        store.create("test", "test-subject", id).await.unwrap();
+    }
+
+    let first = store
+        .list_sessions("test", "test-subject", None, 2)
+        .await
+        .unwrap();
+    assert_eq!(
+        first
+            .iter()
+            .map(|row| row.session_id.as_str())
+            .collect::<Vec<_>>(),
+        vec![
+            "019a0000-0000-7000-8000-000000000003",
+            "019a0000-0000-7000-8000-000000000002",
+        ]
+    );
+    let second = store
+        .list_sessions(
+            "test",
+            "test-subject",
+            Some("019a0000-0000-7000-8000-000000000002"),
+            2,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        second
+            .iter()
+            .map(|row| row.session_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["019a0000-0000-7000-8000-000000000001"]
+    );
 }
 
 #[serial]

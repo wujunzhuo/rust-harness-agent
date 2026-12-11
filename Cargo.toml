@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 description = "A minimal server-side agent speaking ACP (Agent Client Protocol) v1 over WebSocket"
 license = "MIT"
+license-file = "LICENSE"
 
 [dependencies]
 # Async trait objects for the Tool trait (object-safe async fn).

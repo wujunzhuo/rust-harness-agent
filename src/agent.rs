@@ -58,6 +58,8 @@ pub const AUTH_METHOD_ID: &str = "access-token";
 
 /// All sessions share this sentinel cwd: the agent has no workdir.
 const SESSION_CWD: &str = "/";
+/// Page size for `session/list`. One extra row is read to detect `nextCursor`.
+const LIST_SESSIONS_PAGE_SIZE: usize = 100;
 
 /// Per-app shared tool concurrency limiter.
 type AppSemaphoreRegistry = Arc<Mutex<HashMap<String, (usize, Arc<tokio::sync::Semaphore>)>>>;
@@ -556,7 +558,7 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
         // session/list: metadata only, scoped to the bound (app, subject)
         // ------------------------------------------------------------------
         .on_receive_request(
-            async move |_req: ListSessionsRequest, responder, _cx| {
+            async move |req: ListSessionsRequest, responder, _cx| {
                 let Some(bound) = list_binding.lock().unwrap().clone() else {
                     let _ = responder.respond_with_error(
                         AgentError::Unauthenticated {
@@ -566,9 +568,18 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
                     );
                     return Ok(());
                 };
+                // UUIDv7 ids are time-ordered, so the id itself is a stable
+                // descending cursor. Fetch one extra row to decide whether a
+                // next page exists; the ACP cursor is always the last id sent.
+                let limit = LIST_SESSIONS_PAGE_SIZE + 1;
                 let rows = match list_server
                     .store
-                    .list_sessions(&bound.app_id, &bound.subject_id)
+                    .list_sessions(
+                        &bound.app_id,
+                        &bound.subject_id,
+                        req.cursor.as_deref(),
+                        limit,
+                    )
                     .await
                 {
                     Ok(rows) => rows,
@@ -578,16 +589,27 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
                         return Ok(());
                     }
                 };
-                let infos = rows
-                    .into_iter()
+                let has_more = rows.len() > LIST_SESSIONS_PAGE_SIZE;
+                let page = if has_more {
+                    &rows[..LIST_SESSIONS_PAGE_SIZE]
+                } else {
+                    &rows
+                };
+                let next_cursor = page.last().map(|row| row.session_id.clone());
+                let infos = page
+                    .iter()
                     .map(|row| {
                         SessionInfo::new(
-                            SessionId::from(row.session_id),
+                            SessionId::from(row.session_id.clone()),
                             PathBuf::from(SESSION_CWD),
                         )
                     })
                     .collect();
-                responder.respond(ListSessionsResponse::new(infos))
+                let mut response = ListSessionsResponse::new(infos);
+                if has_more && let Some(cursor) = next_cursor {
+                    response = response.next_cursor(cursor);
+                }
+                responder.respond(response)
             },
             on_receive_request!(),
         )

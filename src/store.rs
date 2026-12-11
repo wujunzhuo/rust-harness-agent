@@ -139,8 +139,15 @@ pub trait SessionStore: Send + Sync {
         deleted_at_ms: i64,
     ) -> Result<bool>;
 
-    /// All sessions of one `(app, subject)`, newest-created first.
-    async fn list_sessions(&self, app: &str, subject: &str) -> Result<Vec<SessionMeta>>;
+    /// Sessions of one `(app, subject)`, newest-created first. `after` is an
+    /// exclusive UUIDv7 `session_id` cursor; `limit` bounds the result count.
+    async fn list_sessions(
+        &self,
+        app: &str,
+        subject: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<SessionMeta>>;
 
     /// Allocate the next 1-based turn number atomically. Gaps are allowed: a
     /// turn that fails before appending messages still consumes a number.
@@ -296,6 +303,8 @@ enum Command {
     ListSessions {
         app: String,
         subject: String,
+        after: Option<String>,
+        limit: usize,
         reply: oneshot::Sender<Result<Vec<SessionMeta>>>,
     },
     UpdateTokens {
@@ -395,10 +404,18 @@ impl SessionStore for SqliteStore {
         .await
     }
 
-    async fn list_sessions(&self, app: &str, subject: &str) -> Result<Vec<SessionMeta>> {
+    async fn list_sessions(
+        &self,
+        app: &str,
+        subject: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<SessionMeta>> {
         self.read(|reply| Command::ListSessions {
             app: app.into(),
             subject: subject.into(),
+            after: after.map(str::to_string),
+            limit,
             reply,
         })
         .await
@@ -839,21 +856,35 @@ fn run(mut conn: Connection, mut rx: mpsc::Receiver<Command>) -> Result<()> {
             Command::ListSessions {
                 app,
                 subject,
+                after,
+                limit,
                 reply,
             } => {
                 let result = (|| -> Result<Vec<SessionMeta>> {
-                    let mut stmt = conn.prepare(
+                    let sql = if after.is_some() {
                         "SELECT session_id FROM session
                          WHERE app_id = ?1 AND subject_id = ?2 AND deleted_at IS NULL
-                         ORDER BY session_id DESC",
-                    )?;
-                    let rows = stmt.query_map(params![app, subject], |row| {
+                           AND session_id < ?3
+                         ORDER BY session_id DESC LIMIT ?4"
+                    } else {
+                        "SELECT session_id FROM session
+                         WHERE app_id = ?1 AND subject_id = ?2 AND deleted_at IS NULL
+                         ORDER BY session_id DESC LIMIT ?3"
+                    };
+                    let mut stmt = conn.prepare(sql)?;
+                    let decode = |row: &rusqlite::Row<'_>| {
                         Ok(SessionMeta {
                             session_id: row.get(0)?,
                         })
-                    })?;
-                    rows.collect::<std::result::Result<Vec<_>, _>>()
-                        .map_err(Into::into)
+                    };
+                    if let Some(cursor) = &after {
+                        stmt.query_map(params![app, subject, cursor, limit as i64], decode)?
+                            .collect::<std::result::Result<Vec<_>, _>>()
+                    } else {
+                        stmt.query_map(params![app, subject, limit as i64], decode)?
+                            .collect::<std::result::Result<Vec<_>, _>>()
+                    }
+                    .map_err(Into::into)
                 })();
                 let _ = reply.send(result);
             }
@@ -1153,7 +1184,13 @@ mod tests {
                 .await
                 .unwrap()
         );
-        assert!(store.list_sessions(APP, SUBJECT).await.unwrap().is_empty());
+        assert!(
+            store
+                .list_sessions(APP, SUBJECT, None, 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
         // Soft delete only marks the session: the record log is untouched.
         assert_eq!(
             store

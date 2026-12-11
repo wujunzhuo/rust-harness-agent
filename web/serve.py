@@ -3,7 +3,7 @@
 broker, and a /health endpoint.
 
 Usage:
-    python3 web/serve.py --app-key KEY [port]
+    python3 web/serve.py --app-key KEY [--host HOST] [--port PORT] [--api-url URL] [--ws-url URL]
 
 The ACP WebSocket URL is given to the page by GET /api/config, so the browser
 never needs an address field.
@@ -22,7 +22,6 @@ the body to the Rust service, so the browser needs no credentials or CORS.
 import argparse
 import json
 import os
-import sys
 import threading
 import time
 import urllib.error
@@ -39,7 +38,7 @@ COOKIE_MAX_AGE = 365 * 24 * 60 * 60
 REFRESH_MARGIN_SECS = 60
 
 app_key = ""
-rust_base_url = ""
+api_url = ""
 ws_url = ""
 _token_cache = {}
 _token_lock = threading.Lock()
@@ -77,7 +76,7 @@ def fetch_access_token(subject):
 
     body = json.dumps({"appKey": app_key, "subject": subject}).encode("utf-8")
     request = urllib.request.Request(
-        f"{rust_base_url}/api/access_token",
+        f"{api_url}/api/access_token",
         data=body,
         headers={"Content-Type": "application/json"},
         method="POST",
@@ -105,7 +104,7 @@ def call_rust_chat_completion(payload, access_token):
     """Forward an OpenAI-style completion to Rust with the cached token."""
     body = json.dumps(payload).encode("utf-8")
     request = urllib.request.Request(
-        f"{rust_base_url}/api/v1/chat/completions",
+        f"{api_url}/api/v1/chat/completions",
         data=body,
         headers={
             "Content-Type": "application/json",
@@ -201,16 +200,26 @@ class DemoHandler(SimpleHTTPRequestHandler):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("port", nargs="?", type=int, default=8000)
+    parser.add_argument(
+        "--host",
+        default=os.environ.get("HOST", "127.0.0.1"),
+        help="listen address (or HOST env var; default 127.0.0.1)",
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=int(os.environ.get("PORT", "8000")),
+        help="listen port (or PORT env var; default 8000)",
+    )
     parser.add_argument(
         "--app-key",
         default=os.environ.get("APP_API_KEY", ""),
         help="tenant app API key (or APP_API_KEY env var); never sent to browsers",
     )
     parser.add_argument(
-        "--rust-url",
-        default=os.environ.get("RUST_BASE_URL", "http://127.0.0.1:8080"),
-        help="base URL of the Rust agent service",
+        "--api-url",
+        default=os.environ.get("API_URL", "http://127.0.0.1:8080"),
+        help="base URL of the agent API service (or API_URL env var)",
     )
     parser.add_argument(
         "--ws-url",
@@ -218,17 +227,17 @@ def main():
         help="ACP WebSocket URL handed to the browser (or WS_URL env var)",
     )
     args = parser.parse_args()
-    global app_key, rust_base_url, ws_url
+    global app_key, api_url, ws_url
     app_key = args.app_key
-    rust_base_url = args.rust_url.rstrip("/")
+    api_url = args.api_url.rstrip("/")
     ws_url = args.ws_url
     if not app_key:
         parser.error("an app API key is required: pass --app-key or set APP_API_KEY")
 
-    server = ThreadingHTTPServer(("", args.port), DemoHandler)
+    server = ThreadingHTTPServer((args.host, args.port), DemoHandler)
     print(
-        f"serving {ROOT} on http://localhost:{args.port} "
-        f"(ws {ws_url}; /api/config, /api/access_token, /api/v1/chat/completions)"
+        f"serving {ROOT} on http://{args.host}:{args.port} "
+        f"(api {api_url}; ws {ws_url}; /api/config, /api/access_token, /api/v1/chat/completions)"
     )
     try:
         server.serve_forever()

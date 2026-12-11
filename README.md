@@ -39,7 +39,9 @@ Python 服务 `web/serve.py` 对外暴露同源的 `/api/config`（返回 wsUrl�
 cp config.example.yaml config.yaml       # 填入 jwtSecret
 cargo run -- create-app                  # 生成 app id 与 API key
 cargo run -- serve
-python3 web/serve.py --app-key <API key> [--ws-url ws://127.0.0.1:8080/acp]
+python3 web/serve.py --app-key <API key> \
+  [--host 127.0.0.1] [--port 8000] \
+  [--api-url http://127.0.0.1:8080] [--ws-url ws://127.0.0.1:8080/acp]
 ```
 
 ## 测试

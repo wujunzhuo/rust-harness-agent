@@ -2405,6 +2405,66 @@ async fn session_delete_soft_deletes_and_hides_the_session() {
 
 #[serial]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_delete_rejects_a_running_turn_until_it_finishes() {
+    let env = start_test_env(vec![Scripted::Text {
+        chunks: vec!["working ".into(); 50],
+        chunk_delay_ms: 200,
+    }])
+    .await;
+    connect_collecting(&env.ws_url, |cx, updates| {
+        let ws_url = env.ws_url.clone();
+        Box::pin(async move {
+            let session_id = authenticate_and_new_session(&cx, TEST_API_KEY).await;
+            let prompt = cx.send_request(PromptRequest::new(
+                session_id.clone(),
+                vec![text_block("start a long reply")],
+            ));
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while chunks_text(&updates).is_empty() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("prompt should start streaming");
+
+            let error = cx
+                .send_request(DeleteSessionRequest::new(session_id.clone()))
+                .block_task()
+                .await
+                .unwrap_err();
+            assert_eq!(error.data.unwrap()["reason"], "turn_in_progress");
+
+            connect_collecting(&ws_url, |other, _| {
+                let session_id = session_id.clone();
+                Box::pin(async move {
+                    initialize_and_authenticate(&other, TEST_API_KEY).await;
+                    let error = other
+                        .send_request(DeleteSessionRequest::new(session_id))
+                        .block_task()
+                        .await
+                        .unwrap_err();
+                    assert_eq!(error.data.unwrap()["reason"], "turn_in_progress");
+                    Ok(())
+                })
+            })
+            .await;
+
+            cx.send_notification(CancelNotification::new(session_id.clone()))?;
+            let result = tokio::time::timeout(Duration::from_secs(3), prompt.block_task())
+                .await
+                .expect("cancelled prompt should finish promptly")?;
+            assert_eq!(result.stop_reason, StopReason::Cancelled);
+            cx.send_request(DeleteSessionRequest::new(session_id))
+                .block_task()
+                .await?;
+            Ok(())
+        })
+    })
+    .await;
+}
+
+#[serial]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn access_token_endpoint_exchanges_the_app_key_for_a_jwt() {
     let env = start_test_env(vec![]).await;
     let http_base = env.ws_url.replacen("ws://", "http://", 1);

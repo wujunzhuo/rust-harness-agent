@@ -316,31 +316,30 @@ impl SessionRegistry {
             .map_err(|err| SessionError::Storage(err.to_string()))
     }
 
-    /// Soft-delete a session, drop any live turn slot for it, and release the
-    /// caller's claim. Messages are kept in the log (the `deleted_at` marker
-    /// hides the session from list/load/exists); physical cleanup is left to
-    /// the storage backend (e.g. Redis TTL or an external janitor).
+    /// Soft-delete an idle session and release its claim. A running or
+    /// cancelling turn keeps its slot and blocks deletion until cleanup ends.
+    /// Messages are kept in the log.
     pub async fn delete_session(
         &self,
         app_id: &str,
         subject_id: &str,
         session_id: &str,
-        owner_id: &str,
     ) -> Result<bool, SessionError> {
+        let key = key(app_id, subject_id, session_id);
+        // Serialize the busy check and the soft delete with begin_turn.
+        let mut inner = self.inner.lock().await;
+        if inner.turns.contains_key(&key) {
+            return Err(SessionError::TurnInProgress);
+        }
         let deleted = self
             .store
             .soft_delete_session(app_id, subject_id, session_id, now_millis())
             .await
             .map_err(|err| SessionError::Storage(err.to_string()))?;
         if deleted {
-            let key = key(app_id, subject_id, session_id);
-            let mut inner = self.inner.lock().await;
-            inner.turns.remove(&key);
+            inner.owners.remove(&key);
             inner.created.remove(&key);
             inner.repair_checked.remove(&key);
-            drop(inner);
-            self.release_session(app_id, subject_id, session_id, owner_id)
-                .await;
         }
         Ok(deleted)
     }
@@ -355,6 +354,7 @@ impl SessionRegistry {
         session_id: &str,
         owner_id: &str,
     ) -> Result<(), SessionError> {
+        let mut inner = self.inner.lock().await;
         let exists = self
             .store
             .exists(app_id, subject_id, session_id)
@@ -363,7 +363,6 @@ impl SessionRegistry {
         if !exists {
             return Err(SessionError::NotFound(session_id.to_string()));
         }
-        let mut inner = self.inner.lock().await;
         let key = key(app_id, subject_id, session_id);
         match inner.owners.get(&key) {
             Some(current) if current != owner_id => Err(SessionError::SessionInUse),
@@ -391,25 +390,6 @@ impl SessionRegistry {
             .is_none_or(|owner| owner == owner_id)
     }
 
-    /// Release one session from its current owner (used when deleting).
-    pub async fn release_session(
-        &self,
-        app_id: &str,
-        subject_id: &str,
-        session_id: &str,
-        owner_id: &str,
-    ) {
-        let mut inner = self.inner.lock().await;
-        let key = key(app_id, subject_id, session_id);
-        if inner
-            .owners
-            .get(&key)
-            .is_some_and(|owner| owner == owner_id)
-        {
-            inner.owners.remove(&key);
-        }
-    }
-
     /// Release all sessions held by a terminated connection.
     pub async fn release_owner(&self, owner_id: &str) {
         let mut inner = self.inner.lock().await;
@@ -423,6 +403,7 @@ impl SessionRegistry {
         subject_id: &str,
         session_id: &str,
     ) -> Result<TurnHandle, SessionError> {
+        let mut inner = self.inner.lock().await;
         let exists = self
             .store
             .exists(app_id, subject_id, session_id)
@@ -431,7 +412,6 @@ impl SessionRegistry {
         if !exists {
             return Err(SessionError::NotFound(session_id.to_string()));
         }
-        let mut inner = self.inner.lock().await;
         let key = key(app_id, subject_id, session_id);
         if inner.turns.contains_key(&key) {
             return Err(SessionError::TurnInProgress);

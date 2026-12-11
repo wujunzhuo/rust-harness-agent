@@ -911,7 +911,11 @@ async function deleteSession(id) {
   try {
     await request("session/delete", { sessionId: id });
   } catch (e) {
-    addMsg("error", "删除会话失败：" + formatError(e));
+    if (e?.data?.reason === "turn_in_progress") {
+      addMsg("error", "该会话仍在运行，请等待当前回复结束或停止回复后再删除。", sessions.get(id));
+    } else {
+      addMsg("error", "删除会话失败：" + formatError(e));
+    }
     return;
   }
   const s = sessions.get(id);

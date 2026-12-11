@@ -359,7 +359,6 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
     let delete_server = server.clone();
     let delete_binding = binding.clone();
     let delete_owned = owned_sessions.clone();
-    let delete_owner = owner_id.clone();
     let cancel_server = server.clone();
     let cancel_binding = binding.clone();
     let cancel_owned = owned_sessions;
@@ -652,7 +651,7 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
             on_receive_request!(),
         )
         // ------------------------------------------------------------------
-        // session/delete: soft-delete any session of the bound (app, subject)
+        // session/delete: soft-delete an idle session of the bound (app, subject)
         // ------------------------------------------------------------------
         .on_receive_request(
             async move |req: DeleteSessionRequest, responder, _cx| {
@@ -668,7 +667,7 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
                 let session_id = req.session_id.0.to_string();
                 match delete_server
                     .sessions
-                    .delete_session(&bound.app_id, &bound.subject_id, &session_id, &delete_owner)
+                    .delete_session(&bound.app_id, &bound.subject_id, &session_id)
                     .await
                 {
                     Ok(true) => {

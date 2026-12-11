@@ -683,6 +683,17 @@ function handleUpdate(params) {
   const u = params.update;
   if (!u) return;
   switch (u.sessionUpdate) {
+    case "user_message_chunk": {
+      // Only replay emits user chunks; a live prompt carries its text in the
+      // request itself. Recording it here lets us title restored sessions.
+      const c = u.content;
+      const t = c && c.type === "text" ? c.text : "";
+      if (!t) break;
+      const follow = isNearBottom();
+      addMsg("user", t, s);
+      if (follow) scrollToBottom();
+      break;
+    }
     case "agent_thought_chunk": {
       const c = u.content;
       const t = c && c.type === "text" ? c.text : "";
@@ -801,6 +812,18 @@ async function ensureTitle(sid, firstMessage) {
   } catch (_) { /* keep the local fallback */ }
 }
 
+function maybeTitleFromHistory(s) {
+  if (!s || sessionTitles.has(s.id)) return;
+  flushTranscript(s);
+  const rec = s.transcript.find(
+    (r) => r.kind === "user" && typeof r.text === "string" && r.text.trim()
+  ) || s.transcript.find(
+    (r) => r.kind === "assistant" && typeof r.text === "string" && r.text.trim()
+  );
+  if (!rec) return;                 // a truly empty session stays 新会话
+  ensureTitle(s.id, rec.text).catch(() => {});
+}
+
 // ---- session list / switching --------------------------------------------
 // The server returns sessions in creation order and exposes no refresh API.
 // The page owns its list and sorts it locally by the UUIDv7 id (time-ordered),
@@ -853,6 +876,7 @@ async function attachToRecentOrCreate() {
       });
       activeSessionId = info.sessionId;
       showActivePane();
+      maybeTitleFromHistory(s);
       addMsg("system", "已接入最近的会话", s);
       saveTab();
       return;
@@ -905,6 +929,7 @@ async function switchSession(id) {
     sessions.set(id, s);
     try {
       await request("session/load", { sessionId: id, cwd: "/", mcpServers: [] });
+      maybeTitleFromHistory(s);
     } catch (e) {
       sessions.delete(id);
       addMsg("error", "切换会话失败：" + formatError(e));
@@ -1011,6 +1036,7 @@ async function openConnection(reuse) {
             await request("session/load", {
               sessionId: old.id, cwd: "/", mcpServers: [],
             });
+            maybeTitleFromHistory(s);
           } catch (_) {
             failed.push(old.id);
           }

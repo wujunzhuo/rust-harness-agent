@@ -378,7 +378,7 @@ impl SessionRegistry {
             .is_none_or(|owner| owner == owner_id)
     }
 
-    /// Release one session when its owner rotates to a new one.
+    /// Release one session from its current owner (used when deleting).
     pub async fn release_session(
         &self,
         app_id: &str,

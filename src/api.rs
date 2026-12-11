@@ -6,7 +6,7 @@
 //! exchanges it for a signed JWT access token and returns only that token to
 //! the frontend.
 //!
-//! `POST /api/v1/chat/completion` is an OpenAI-compatible, stateless chat
+//! `POST /api/v1/chat/completions` is an OpenAI-compatible, stateless chat
 //! completion. The tenant server forwards it from the browser so no CORS or
 //! credentials reach the page; the app's provider is selected by the token.
 
@@ -49,7 +49,6 @@ pub struct ApiState {
 pub fn router(state: ApiState) -> Router {
     Router::new()
         .route("/api/access_token", post(access_token))
-        .route("/api/v1/chat/completion", post(chat_completion))
         .route("/api/v1/chat/completions", post(chat_completion))
         .with_state(state)
 }

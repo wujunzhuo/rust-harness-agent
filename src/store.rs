@@ -2,7 +2,7 @@
 //!
 //! Storage is split in two: [`SessionStore`] holds apps and session metadata
 //! (small, transactional, low-latency), while [`MessageStore`] is an append-only
-//! record log with just two operations so it can later be backed by a log
+//! record log with a few operations so it can later be backed by a log
 //! service. [`Store`] combines both for the server and composes `snapshot()`
 //! from them.
 //!

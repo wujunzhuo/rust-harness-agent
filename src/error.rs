@@ -4,7 +4,7 @@
 //! space); a stable `data.reason` discriminator carries the specifics, so
 //! clients match on `reason` rather than on codes. Each [`AgentError`] variant
 //! maps to one code + reason; provider errors optionally carry extra data
-//! (`retryAfterMs`, `status`). The README has the full code/reason table.
+//! (`retryAfterMs`, `status`).
 
 use agent_client_protocol::{Error as AcpError, ErrorCode};
 use serde_json::json;

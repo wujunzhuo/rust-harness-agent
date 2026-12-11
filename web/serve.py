@@ -11,7 +11,7 @@ GET /api/access_token on this server; this server exchanges the app key plus the
 browser's opaque ``subject`` (a persistent cookie) for a JWT by calling the
 Rust service's POST /api/access_token, then returns only that JWT to the page.
 
-The page also calls POST /api/v1/chat/completion here (OpenAI-compatible). This
+The page also calls POST /api/v1/chat/completions here (OpenAI-compatible). This
 server attaches the cached access token as an Authorization header and forwards
 the body to the Rust service, so the browser needs no credentials or CORS.
 """
@@ -101,7 +101,7 @@ def call_rust_chat_completion(payload, access_token):
     """Forward an OpenAI-style completion to Rust with the cached token."""
     body = json.dumps(payload).encode("utf-8")
     request = urllib.request.Request(
-        f"{rust_base_url}/api/v1/chat/completion",
+        f"{rust_base_url}/api/v1/chat/completions",
         data=body,
         headers={
             "Content-Type": "application/json",
@@ -135,8 +135,8 @@ class DemoHandler(SimpleHTTPRequestHandler):
         # Always serve the latest demo files; avoids stale cached HTML.
         self.send_header("Cache-Control", "no-store, max-age=0")
         if self._new_subject:
-            # HttpOnly: JavaScript never reads the subject; it only calls
-            # /api/access_token and lets the server set/refresh the cookie.
+            # HttpOnly: JavaScript never reads the subject; it only calls the
+            # /api/* endpoints and lets the server set/refresh the cookie.
             self.send_header(
                 "Set-Cookie",
                 f"{COOKIE_NAME}={self._new_subject}; Path=/; "
@@ -171,7 +171,7 @@ class DemoHandler(SimpleHTTPRequestHandler):
 
     def do_POST(self):
         path = self.path.split("?", 1)[0].rstrip("/") or "/"
-        if path not in ("/api/v1/chat/completion", "/api/v1/chat/completions"):
+        if path != "/api/v1/chat/completions":
             self.send_error(404)
             return
         try:
@@ -215,7 +215,7 @@ def main():
     server = ThreadingHTTPServer(("", args.port), DemoHandler)
     print(
         f"serving {ROOT} on http://localhost:{args.port} "
-        f"(GET /health, GET /api/access_token, POST /api/v1/chat/completion)"
+        f"(GET /health, GET /api/access_token, POST /api/v1/chat/completions)"
     )
     try:
         server.serve_forever()

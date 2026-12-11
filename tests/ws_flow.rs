@@ -2241,7 +2241,7 @@ async fn chat_completion_endpoint_is_openai_compatible() {
     }])
     .await;
     let http_base = env.ws_url.replacen("ws://", "http://", 1);
-    let url = format!("{http_base}/api/v1/chat/completion");
+    let url = format!("{http_base}/api/v1/chat/completions");
     let client = reqwest::Client::new();
 
     let response = client
@@ -2265,19 +2265,6 @@ async fn chat_completion_endpoint_is_openai_compatible() {
     assert_eq!(body["choices"][0]["message"]["content"], json!("Hello"));
     assert_eq!(body["choices"][0]["finish_reason"], json!("stop"));
     assert!(body["usage"]["total_tokens"].as_u64().unwrap() > 0);
-
-    // The standard plural alias works too.
-    let plural = client
-        .post(format!("{http_base}/api/v1/chat/completions"))
-        .header(
-            "Authorization",
-            format!("Bearer {}", access_token_for(TEST_API_KEY)),
-        )
-        .json(&json!({ "messages": [{ "role": "user", "content": "hi" }] }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(plural.status(), reqwest::StatusCode::OK);
 
     let missing = client
         .post(&url)

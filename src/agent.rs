@@ -169,7 +169,7 @@ pub struct BoundApp {
     pub subject_id: String,
     /// Per-app LLM client + config.
     pub state: AppState,
-    /// This app's tool registry, shared across its sessions.
+    /// This connection's tool registry, shared across its sessions.
     pub tools: Arc<ToolRegistry>,
     /// Backend used by command-execution tools.
     pub execution: Arc<dyn ExecutionBackend>,

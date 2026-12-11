@@ -3,9 +3,10 @@
 //! The table holds only customer choices: id, API key, LLM endpoint/model/
 //! credentials, system prompt and the model's context window. Budgets and
 //! limits come from [`ServerLimits`] and are not customer configurable. The
-//! table is re-read on every `authenticate` — nothing is cached, so edits apply
-//! to the next connection without a restart. Loading validates everything up
-//! front and fails loudly. Use `harness-agent create-app` to add an app.
+//! table is re-read whenever an app is needed (authentication, token issue,
+//! completion) — nothing is cached, so edits apply without a restart. Loading
+//! validates everything up front and fails loudly. Use `harness-agent create-app`
+//! to add an app.
 
 use std::collections::HashSet;
 
@@ -16,7 +17,7 @@ use crate::store::{AppRow, Store};
 /// A validated app, ready to serve.
 #[derive(Debug, Clone)]
 pub struct LoadedApp {
-    /// Tenant identifier (unique, stable; namespaces its sessions).
+    /// Tenant identifier (unique, stable; scopes sessions with the subject).
     pub id: String,
     /// Shared secret accepted only by `POST /api/access_token`; it is never
     /// sent to browsers or included in a JWT.

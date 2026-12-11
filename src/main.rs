@@ -1,10 +1,10 @@
 //! harness-agent entry point.
 //!
 //! CLI: `harness-agent` / `harness-agent serve` starts the ACP v1 agent server;
-//! `harness-agent create-app MODEL` inserts a tenant app into the SQLite file
+//! `harness-agent create-app` inserts a tenant app into the SQLite file
 //! named by `config.yaml`. The server exposes `/acp` (WebSocket + HTTP/SSE) and
-//! `/health`. Apps, sessions and checkpoints live in SQLite (see
-//! [`harness_agent::app`] and [`harness_agent::store`]).
+//! `/health` and the `/api/*` REST endpoints. Apps, sessions and checkpoints
+//! live in SQLite (see [`harness_agent::app`] and [`harness_agent::store`]).
 
 use std::error::Error;
 use std::path::PathBuf;

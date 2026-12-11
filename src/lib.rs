@@ -3,7 +3,6 @@
 //! A minimal server-side agent that speaks the Agent Client Protocol (ACP) v1
 //! over WebSocket (via `agent-client-protocol` + `agent-client-protocol-http`).
 //!
-//! Modules are added incrementally; see the git history for the build-up.
 
 pub mod agent;
 pub mod api;

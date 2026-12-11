@@ -1,13 +1,13 @@
 //! Tool trait, per-app registry, and execution context.
 //!
-//! Modeled on pi's minimal tool design: a tool is a name, a description, a
+//! A tool is a name, a description, a
 //! JSON Schema for its arguments, and an async `execute`. The agent loop
 //! feeds registered tools to the LLM (OpenAI function-calling format) and
 //! executes the calls the model requests.
 //!
-//! Each agent instance ("app") owns its own [`ToolRegistry`]: registries are
-//! never global or shared between apps, so two connections cannot influence
-//! each other's tools. Every execution receives an [`AppContext`] carrying the
+//! Each connection owns its own [`ToolRegistry`]: registries are never global
+//! or shared, so connections cannot influence each other's tools. Every
+//! execution receives an [`AppContext`] carrying the
 //! app's tool registry and execution backend. Tools that need a workspace
 //! create their own temporary directory for the duration of one call.
 
@@ -23,7 +23,7 @@ use crate::execution::{ExecutionBackend, SubprocessBackend};
 /// Per-app execution context handed to every tool call.
 #[derive(Clone)]
 pub struct AppContext {
-    /// This app's isolated tool registry.
+    /// This connection's isolated tool registry.
     pub tools: Arc<ToolRegistry>,
     /// Pluggable command execution implementation.
     pub execution: Arc<dyn ExecutionBackend>,
@@ -106,7 +106,7 @@ pub trait Tool: Send + Sync {
     }
 }
 
-/// Name-keyed set of available tools. One instance per app (see
+/// Name-keyed set of available tools. One instance per connection (see
 /// [`AppContext`]); never shared globally.
 #[derive(Default, Clone)]
 pub struct ToolRegistry {

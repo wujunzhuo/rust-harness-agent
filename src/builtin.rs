@@ -2,7 +2,7 @@
 //!
 //! `bash` runs server-side with **no approval flow** and is intentionally
 //! unsandboxed for now: commands run as plain subprocesses of the agent
-//! process with the agent's own permissions (see README's security notes).
+//! process with the agent's own permissions; use only in a trusted environment.
 //! Each command runs in a fresh temporary directory created by the execution
 //! backend, which is removed when the command finishes.
 //!

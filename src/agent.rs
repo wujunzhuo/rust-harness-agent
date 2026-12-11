@@ -482,18 +482,17 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
                     }
                 };
 
-                // One binding per connection: a second `authenticate` is rejected.
-                {
-                    let slot = auth_binding.lock().unwrap();
-                    if slot.is_some() {
-                        let _ = responder.respond_with_error(
-                            AgentError::Unauthenticated {
-                                detail: "already_authenticated",
-                            }
-                            .into(),
-                        );
-                        return Ok(());
-                    }
+                // Check and set under one lock: concurrent authenticate requests
+                // on this connection must not both bind successfully.
+                let mut slot = auth_binding.lock().unwrap();
+                if slot.is_some() {
+                    let _ = responder.respond_with_error(
+                        AgentError::Unauthenticated {
+                            detail: "already_authenticated",
+                        }
+                        .into(),
+                    );
+                    return Ok(());
                 }
                 let bound = BoundApp::from_loaded(
                     &loaded,
@@ -507,7 +506,7 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
                     subject = %bound.subject_id,
                     "connection authenticated"
                 );
-                *auth_binding.lock().unwrap() = Some(bound);
+                *slot = Some(bound);
 
                 let mut meta = serde_json::Map::new();
                 meta.insert("appId".to_string(), json!(loaded.id));

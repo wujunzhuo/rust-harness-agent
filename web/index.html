@@ -1193,6 +1193,7 @@ async function send() {
     }
     finishAssistant(res, sessions.get(runningSessionId || sid));
   } catch (e) {
+    flushTranscript(s);
     addMsg("error", "请求失败：" + formatError(e), s);
     finishThoughts(s);
   } finally {

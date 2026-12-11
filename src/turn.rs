@@ -120,6 +120,15 @@ struct PartialToolCall {
     arguments: String,
 }
 
+fn merge_tool_call_start(call: &mut PartialToolCall, id: String, name: String) {
+    if !id.is_empty() {
+        call.id = id;
+    }
+    if !name.is_empty() {
+        call.name = name;
+    }
+}
+
 /// How the streaming phase of one LLM call ended. Deadlines are enforced by
 /// the LLM client (see [`crate::llm::Deadline`]) and surface as a failed
 /// stream carrying [`AgentError::Timeout`].
@@ -247,7 +256,11 @@ pub async fn run_turn(
         // Opening the HTTP stream (including waiting for headers) races
         // cancellation as well.
         let mut stream = tokio::select! {
-            opened = bound.state.llm.stream_chat(deadline, llm_messages, &tool_specs) => opened?,
+            opened = bound.state.llm.stream_chat(deadline, llm_messages, &tool_specs) => match opened {
+                Ok(stream) => stream,
+                Err(_) if token.is_cancelled() => return Ok(TurnOutcome::Cancelled.into()),
+                Err(err) => return Err(err),
+            },
             _ = token.cancelled() => return Ok(TurnOutcome::Cancelled.into()),
         };
 
@@ -298,10 +311,7 @@ pub async fn run_turn(
                                 });
                             }
                             let call = tool_calls.entry(index).or_default();
-                            if !id.is_empty() {
-                                call.id = id;
-                            }
-                            call.name = name;
+                            merge_tool_call_start(call, id, name);
                         }
                         LlmDelta::ToolCallArguments { index, fragment } => {
                             if index >= MAX_TOOL_CALLS_PER_RESPONSE {
@@ -351,6 +361,9 @@ pub async fn run_turn(
                     response_model,
                 )
                 .await?;
+            if token.is_cancelled() {
+                return Ok(TurnOutcome::Cancelled.into());
+            }
             return Ok(turn_result(
                 TurnOutcome::EndTurn,
                 usage_totals,
@@ -449,10 +462,9 @@ async fn run_tool_calls(
 /// Fan out independent tool calls, bounded by the app semaphore and racing cancellation.
 ///
 /// Each call is bounded by one absolute `deadline`, including queue time
-/// (see [`execute_one`]). `on_result`
-/// is invoked per call as it finishes — unless the turn was cancelled, in
-/// which case no callbacks fire — and is cloned into every task, so it must
-/// be `Clone + Send`.
+/// (see [`execute_one`]). `on_result` is invoked per call as it finishes,
+/// including interrupted calls, so every announced call receives a terminal
+/// update. It is cloned into every task, so it must be `Clone + Send`.
 async fn execute_tool_calls<F>(
     app: &AppContext,
     calls: &[ToolCallRequest],
@@ -470,9 +482,7 @@ where
         let on_result = on_result.clone();
         async move {
             let result = execute_one(&app, &call, deadline, &token).await;
-            if !token.is_cancelled() {
-                on_result(&call, &result);
-            }
+            on_result(&call, &result);
             result
         }
     });
@@ -979,7 +989,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cancelled_turn_skips_execution_and_callbacks() {
+    async fn cancelled_turn_reports_terminal_results_for_announced_calls() {
         let app = app_with(SleepTool);
         let calls = vec![call("c1", "sleep", "{}")];
         let token = CancellationToken::new();
@@ -999,11 +1009,18 @@ mod tests {
         .await;
 
         assert!(outcomes.iter().all(|outcome| outcome.is_err()));
-        assert_eq!(
-            fired.load(Ordering::SeqCst),
-            0,
-            "no completion callbacks after cancellation"
-        );
+        assert_eq!(fired.load(Ordering::SeqCst), calls.len());
+    }
+
+    #[test]
+    fn empty_tool_name_fragment_does_not_clear_known_name() {
+        let mut call = PartialToolCall {
+            id: "call-1".into(),
+            name: "bash".into(),
+            arguments: String::new(),
+        };
+        merge_tool_call_start(&mut call, "call-1".into(), String::new());
+        assert_eq!(call.name, "bash");
     }
 
     // -- title / kind mapping --------------------------------------------------

@@ -34,10 +34,25 @@ pub struct McpEndpoint {
     pub token: String,
 }
 
-/// Resolves the MCP endpoint for an app. Deployments implement this closure
-/// by looking up their own binding/credential store; the agent never sees how
-/// that mapping works.
-pub type EndpointResolver = Arc<dyn Fn(&AppBinding) -> Result<McpEndpoint, String> + Send + Sync>;
+/// Resolves the MCP endpoint for an app. Deployments implement this by
+/// looking up their own binding/credential store (typically over HTTP); the
+/// agent never sees how that mapping works.
+#[async_trait]
+pub trait EndpointResolver: Send + Sync {
+    async fn resolve(&self, app: &AppBinding) -> Result<McpEndpoint, String>;
+}
+
+/// Keeps simple static/mock resolvers ergonomic: a plain closure still works
+/// anywhere an [`EndpointResolver`] is expected.
+#[async_trait]
+impl<F> EndpointResolver for F
+where
+    F: Fn(&AppBinding) -> Result<McpEndpoint, String> + Send + Sync,
+{
+    async fn resolve(&self, app: &AppBinding) -> Result<McpEndpoint, String> {
+        self(app)
+    }
+}
 
 /// One MCP tool's model-facing shape.
 #[derive(Debug, Clone)]
@@ -192,17 +207,17 @@ struct CachedEndpoint {
 
 /// Registers an MCP server's tools as local tools for each app.
 pub struct McpToolFactory {
-    resolver: EndpointResolver,
+    resolver: Arc<dyn EndpointResolver>,
     cache: Arc<Mutex<HashMap<(String, String), CachedEndpoint>>>,
     ttl: Duration,
 }
 
 impl McpToolFactory {
-    pub fn new(resolver: EndpointResolver) -> Self {
+    pub fn new(resolver: Arc<dyn EndpointResolver>) -> Self {
         Self::with_ttl(resolver, Duration::from_secs(60))
     }
 
-    pub fn with_ttl(resolver: EndpointResolver, ttl: Duration) -> Self {
+    pub fn with_ttl(resolver: Arc<dyn EndpointResolver>, ttl: Duration) -> Self {
         Self {
             resolver,
             cache: Arc::new(Mutex::new(HashMap::new())),
@@ -232,7 +247,7 @@ impl McpToolFactory {
 #[async_trait]
 impl ToolFactory for McpToolFactory {
     async fn build(&self, app: &AppBinding) -> Result<ToolRegistry, String> {
-        let endpoint = (self.resolver)(app)?;
+        let endpoint = self.resolver.resolve(app).await?;
         let cached = self.cached(&endpoint).await?;
         let mut registry = ToolRegistry::new();
         for spec in &cached.specs {
@@ -392,11 +407,39 @@ mod tests {
         ctx
     }
 
+    struct AsyncResolver {
+        url: String,
+    }
+
+    #[async_trait::async_trait]
+    impl EndpointResolver for AsyncResolver {
+        async fn resolve(&self, app: &AppBinding) -> Result<McpEndpoint, String> {
+            // A real deployment awaits its internal HTTP lookup here.
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            if app.app_id == "app" {
+                Ok(McpEndpoint {
+                    url: self.url.clone(),
+                    token: "secret".into(),
+                })
+            } else {
+                Err(format!("unknown app {}", app.app_id))
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn async_endpoint_resolver_is_awaited() {
+        let (url, _) = spawn_mock().await;
+        let factory = McpToolFactory::new(Arc::new(AsyncResolver { url }));
+        let registry = factory.build(&binding()).await.unwrap();
+        assert_eq!(registry.openai_specs().len(), 3);
+    }
+
     #[tokio::test]
     async fn lists_and_calls_tools_with_bearer_and_session_meta() {
         let (url, recorded) = spawn_mock().await;
         let factory = McpToolFactory::with_ttl(
-            Arc::new(move |_| {
+            Arc::new(move |_: &AppBinding| {
                 Ok(McpEndpoint {
                     url: url.clone(),
                     token: "secret".into(),
@@ -434,7 +477,7 @@ mod tests {
     async fn caches_tool_catalog_and_maps_error_results() {
         let (url, recorded) = spawn_mock().await;
         let factory = McpToolFactory::with_ttl(
-            Arc::new(move |_| {
+            Arc::new(move |_: &AppBinding| {
                 Ok(McpEndpoint {
                     url: url.clone(),
                     token: "secret".into(),
@@ -469,7 +512,7 @@ mod tests {
     async fn cancellation_aborts_a_slow_call() {
         let (url, _) = spawn_mock().await;
         let factory = McpToolFactory::with_ttl(
-            Arc::new(move |_| {
+            Arc::new(move |_: &AppBinding| {
                 Ok(McpEndpoint {
                     url: url.clone(),
                     token: "secret".into(),

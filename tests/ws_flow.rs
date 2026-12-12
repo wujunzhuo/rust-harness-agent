@@ -3388,12 +3388,14 @@ async fn mcp_tools_are_advertised_and_results_fed_back() {
         vec![app_spec("test", TEST_API_KEY, &llm_base_url)],
     )
     .await;
-    let factory = harness_agent::mcp::McpToolFactory::new(Arc::new(move |_| {
-        Ok(harness_agent::mcp::McpEndpoint {
-            url: mcp_url.clone(),
-            token: "secret".into(),
-        })
-    }));
+    let factory = harness_agent::mcp::McpToolFactory::new(Arc::new(
+        move |_: &harness_agent::tool::AppBinding| {
+            Ok(harness_agent::mcp::McpEndpoint {
+                url: mcp_url.clone(),
+                token: "secret".into(),
+            })
+        },
+    ));
     let server = ServerCtx::with_store(store).with_tool_factory(Arc::new(factory));
     let ws_url = spawn_acp_server(server).await;
 

@@ -15,10 +15,13 @@
 //! `(app_id, subject_id, session_id)`, so they survive disconnects. The SDK's
 //! factory builds the component before any message arrives, which is why the
 //! binding is a mutable slot rather than a parameter.
+//!
+//! Standalone-demo helpers live in the gated [`demo`] submodule.
+
+#[cfg(feature = "demo")]
+mod demo;
 
 use std::collections::{HashMap, HashSet};
-#[cfg(feature = "demo")]
-use std::path::Path;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -44,21 +47,13 @@ use uuid::Uuid;
 
 use crate::app::{LoadedApp, load_by_id};
 use crate::auth::TokenVerifier;
-#[cfg(feature = "demo")]
-use crate::auth::{DEV_JWT_SECRET, HmacVerifier};
 use crate::config::{AppConfig, ServerLimits};
 use crate::context::{ChatMessage, DEFAULT_MODEL_WINDOW, Role};
 use crate::error::AgentError;
 use crate::execution::{ExecutionBackend, SubprocessBackend};
 use crate::llm::LlmClient;
-#[cfg(feature = "demo")]
-use crate::session::SessionError;
 use crate::session::SessionRegistry;
 use crate::store::{AppResolver, SessionStore};
-#[cfg(feature = "demo")]
-use crate::store::{AppStore, SqliteStore};
-#[cfg(feature = "demo")]
-use crate::tool::BuiltinToolFactory;
 use crate::tool::{EmptyToolFactory, ToolFactory, ToolRegistry};
 use crate::turn;
 
@@ -80,9 +75,6 @@ pub struct ServerCtx {
     /// App resolver used on the authenticated path. The app is read on every
     /// `authenticate`, so config edits apply to the next connection.
     pub store: Arc<dyn AppResolver>,
-    /// Local app administration; only the standalone demo needs this.
-    #[cfg(feature = "demo")]
-    pub admin_apps: Option<Arc<dyn AppStore>>,
     /// Process-level session registry keyed by `(app, subject, session)`.
     pub sessions: SessionRegistry,
     /// Server-enforced budgets and limits, applied to every app.
@@ -99,54 +91,12 @@ pub struct ServerCtx {
     /// Verifies access tokens presented by clients. Production uses a public
     /// key; the standalone demo uses HMAC with a shared secret.
     pub verifier: Arc<dyn TokenVerifier>,
-    /// Lifetime of access tokens issued locally by the demo.
+    /// Standalone-demo state, compiled only with the `demo` feature.
     #[cfg(feature = "demo")]
-    pub jwt_ttl: Duration,
-    /// HMAC secret for local token issuance; demo only.
-    #[cfg(feature = "demo")]
-    pub signing_secret: Option<String>,
-}
-
-#[cfg(feature = "demo")]
-impl Default for ServerCtx {
-    fn default() -> Self {
-        Self::new()
-    }
+    pub demo: demo::DemoState,
 }
 
 impl ServerCtx {
-    #[cfg(feature = "demo")]
-    pub fn new() -> Self {
-        Self::with_store(SqliteStore::memory())
-    }
-
-    /// Use one shared backend for apps and sessions (demo / direct wiring).
-    /// Uses the dev secret so tests can issue tokens without a config file.
-    #[cfg(feature = "demo")]
-    pub fn with_store<T>(store: Arc<T>) -> Self
-    where
-        T: AppStore + SessionStore + 'static,
-    {
-        Self::with_store_and_limits(store, ServerLimits::default())
-    }
-
-    /// Like [`Self::with_store`], with explicit server limits.
-    #[cfg(feature = "demo")]
-    pub fn with_store_and_limits<T>(store: Arc<T>, limits: ServerLimits) -> Self
-    where
-        T: AppStore + SessionStore + 'static,
-    {
-        Self::with_stores(
-            store.clone(),
-            store.clone(),
-            limits,
-            Arc::new(HmacVerifier::new(DEV_JWT_SECRET)),
-        )
-        .with_admin_store(store)
-        .with_signing_secret(DEV_JWT_SECRET)
-        .with_tool_factory(Arc::new(BuiltinToolFactory))
-    }
-
     /// Use an external app resolver, a session store and an explicit token
     /// verifier. There is deliberately no default verifier: a deployment must
     /// decide whose tokens it trusts. Per-app session engines are selected at
@@ -162,56 +112,13 @@ impl ServerCtx {
             limits,
             store,
             #[cfg(feature = "demo")]
-            admin_apps: None,
-            #[cfg(feature = "demo")]
-            signing_secret: None,
+            demo: demo::DemoState::new(),
             execution: Arc::new(SubprocessBackend),
             tools: Arc::new(EmptyToolFactory),
             tool_semaphores: Arc::new(Mutex::new(HashMap::new())),
             model_windows: Arc::new(Mutex::new(HashMap::new())),
             verifier,
-            #[cfg(feature = "demo")]
-            jwt_ttl: Duration::from_secs(crate::config::DEFAULT_JWT_TTL_SECS),
         }
-    }
-
-    /// Standalone wiring: one SQLite file for apps and the default session
-    /// engine, plus a shared in-memory store for memory-engine apps. Tokens
-    /// are signed and verified with the configured HMAC secret.
-    #[cfg(feature = "demo")]
-    pub fn open(
-        db_path: &Path,
-        jwt_secret: String,
-        jwt_ttl: Duration,
-    ) -> Result<Self, SessionError> {
-        let store =
-            SqliteStore::open(db_path).map_err(|err| SessionError::Storage(err.to_string()))?;
-        let mut ctx = Self::with_store(store);
-        ctx.verifier = Arc::new(HmacVerifier::new(jwt_secret.clone()));
-        ctx.signing_secret = Some(jwt_secret);
-        ctx.jwt_ttl = jwt_ttl;
-        Ok(ctx)
-    }
-
-    /// HMAC secret for the demo's local token issuance.
-    #[cfg(feature = "demo")]
-    pub fn with_signing_secret(mut self, secret: impl Into<String>) -> Self {
-        self.signing_secret = Some(secret.into());
-        self
-    }
-
-    /// Enable local app administration (demo token exchange / `create-app`).
-    #[cfg(feature = "demo")]
-    pub fn with_admin_store(mut self, store: Arc<dyn AppStore>) -> Self {
-        self.admin_apps = Some(store);
-        self
-    }
-
-    /// Lifetime of tokens issued locally by the demo.
-    #[cfg(feature = "demo")]
-    pub fn with_jwt_ttl(mut self, ttl: Duration) -> Self {
-        self.jwt_ttl = ttl;
-        self
     }
 
     pub fn with_execution(mut self, execution: Arc<dyn ExecutionBackend>) -> Self {

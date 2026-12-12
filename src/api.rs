@@ -59,10 +59,10 @@ impl ApiState {
     pub fn from_ctx(ctx: &ServerCtx, http: reqwest::Client) -> Self {
         Self {
             store: ctx.store.clone(),
-            admin_apps: ctx.admin_apps.clone(),
+            admin_apps: ctx.demo.admin_apps.clone(),
             verifier: ctx.verifier.clone(),
-            signing_secret: ctx.signing_secret.clone(),
-            jwt_ttl: ctx.jwt_ttl,
+            signing_secret: ctx.demo.signing_secret.clone(),
+            jwt_ttl: ctx.demo.jwt_ttl,
             http,
         }
     }

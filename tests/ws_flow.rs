@@ -453,7 +453,7 @@ async fn start_acp_server_with_db(db_path: PathBuf, apps: Vec<AppRow>) -> String
         Duration::from_secs(3_600),
     )
     .unwrap();
-    seed_apps(server.admin_apps.as_deref().unwrap(), apps).await;
+    seed_apps(server.demo.admin_apps.as_deref().unwrap(), apps).await;
     spawn_acp_server(server).await
 }
 

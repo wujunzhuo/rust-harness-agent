@@ -4,25 +4,23 @@
 //! chosen by the tenant's own server and carried in the JWT's standard `sub`
 //! claim. Rust only verifies the token and uses `sub` / `app_id` as namespace
 //! keys. Production uses [`AsymmetricVerifier`] with the tenant's public key,
-//! so the agent holds no signing key; [`HmacVerifier`] and the free functions
-//! below exist for the standalone demo and tests.
+//! so the agent holds no signing key. HMAC issuance lives in the gated `demo`
+//! submodule.
 
 use std::fmt;
-#[cfg(any(feature = "demo", test))]
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use jsonwebtoken::{Algorithm, DecodingKey, TokenData, Validation, decode};
-#[cfg(any(feature = "demo", test))]
-use jsonwebtoken::{EncodingKey, Header, encode};
 use serde::{Deserialize, Serialize};
+
+/// HMAC issuance and verification, used only by the standalone demo.
+#[cfg(feature = "demo")]
+mod demo;
+#[cfg(feature = "demo")]
+pub use demo::{DEV_JWT_SECRET, HmacVerifier, issue_access_token, verify_access_token};
 
 /// Minimum length of the configured signing secret. Short secrets make an
 /// offline brute force of the HMAC key practical.
 pub const MIN_SECRET_LEN: usize = 32;
-
-/// Secret used by the standalone demo's in-memory `ServerCtx`.
-#[cfg(feature = "demo")]
-pub const DEV_JWT_SECRET: &str = "harness-agent-dev-only-jwt-secret-0123456789";
 
 /// Claims carried by an access token. `sub` is the opaque tenant-side subject;
 /// `app_id` selects the app configuration. Both are validated on verification.
@@ -87,64 +85,6 @@ pub fn validate_secret(secret: &str) -> Result<(), AuthError> {
     }
 }
 
-#[cfg(any(feature = "demo", test))]
-fn now_secs() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as i64
-}
-
-#[cfg(feature = "demo")]
-fn encoding_key(secret: &str) -> Result<EncodingKey, AuthError> {
-    validate_secret(secret)?;
-    EncodingKey::from_secret(secret.as_bytes()).map_err(|_| AuthError::WeakSecret)
-}
-
-#[cfg(feature = "demo")]
-fn decoding_key(secret: &str) -> Result<DecodingKey, AuthError> {
-    validate_secret(secret)?;
-    DecodingKey::from_secret(secret.as_bytes()).map_err(|_| AuthError::WeakSecret)
-}
-
-/// Issue a long-lived access token for `(app_id, subject)`.
-/// Only compiled for the standalone demo; production tokens come from the
-/// tenant service.
-#[cfg(feature = "demo")]
-pub fn issue_access_token(
-    secret: &str,
-    ttl: Duration,
-    app_id: &str,
-    subject: &str,
-) -> Result<IssuedAccessToken, AuthError> {
-    let key = encoding_key(secret)?;
-    if app_id.is_empty() || subject.is_empty() {
-        return Err(AuthError::MissingClaim);
-    }
-    let iat = now_secs();
-    let exp = iat.saturating_add(ttl.as_secs().min(i64::MAX as u64) as i64);
-    let claims = AccessTokenClaims {
-        sub: subject.to_string(),
-        app_id: app_id.to_string(),
-        iat,
-        exp,
-    };
-    let access_token =
-        encode(&Header::new(Algorithm::HS256), &claims, &key).map_err(|_| AuthError::Sign)?;
-    Ok(IssuedAccessToken {
-        access_token,
-        expires_at: exp,
-    })
-}
-
-#[cfg(feature = "demo")]
-fn verification(secret: &str) -> Result<(DecodingKey, Validation), AuthError> {
-    let mut validation = Validation::new(Algorithm::HS256);
-    validation.leeway = 0;
-    validation.validate_aud = false;
-    Ok((decoding_key(secret)?, validation))
-}
-
 fn map_decode_error(err: &jsonwebtoken::errors::Error) -> AuthError {
     use jsonwebtoken::errors::ErrorKind::*;
     match err.kind() {
@@ -159,21 +99,6 @@ fn map_decode_error(err: &jsonwebtoken::errors::Error) -> AuthError {
     }
 }
 
-/// Verify an HMAC access token issued by the standalone demo.
-#[cfg(feature = "demo")]
-pub fn verify_access_token(
-    secret: &str,
-    access_token: &str,
-) -> Result<AccessTokenClaims, AuthError> {
-    let (key, validation) = verification(secret)?;
-    let TokenData { claims, .. }: TokenData<AccessTokenClaims> =
-        decode(access_token, &key, &validation).map_err(|err| map_decode_error(&err))?;
-    if claims.sub.is_empty() || claims.app_id.is_empty() {
-        return Err(AuthError::MissingClaim);
-    }
-    Ok(claims)
-}
-
 /// Verifies the `access_token` presented on ACP and REST connections.
 ///
 /// The agent never decides who a tenant's users are: it only verifies the
@@ -182,42 +107,6 @@ pub fn verify_access_token(
 /// standalone demo and tests use [`HmacVerifier`].
 pub trait TokenVerifier: Send + Sync {
     fn verify(&self, access_token: &str) -> Result<AccessTokenClaims, AuthError>;
-}
-
-/// HS256 verifier for the standalone demo and tests.
-///
-/// This is the only verifier that can also issue tokens. Production should
-/// use [`AsymmetricVerifier`] so the agent never holds a signing key.
-#[cfg(feature = "demo")]
-#[derive(Clone)]
-pub struct HmacVerifier {
-    secret: String,
-}
-
-#[cfg(feature = "demo")]
-impl HmacVerifier {
-    pub fn new(secret: impl Into<String>) -> Self {
-        Self {
-            secret: secret.into(),
-        }
-    }
-
-    /// Issue a token, for the demo's `POST /api/access_token` only.
-    pub fn issue(
-        &self,
-        ttl: Duration,
-        app_id: &str,
-        subject: &str,
-    ) -> Result<IssuedAccessToken, AuthError> {
-        issue_access_token(&self.secret, ttl, app_id, subject)
-    }
-}
-
-#[cfg(feature = "demo")]
-impl TokenVerifier for HmacVerifier {
-    fn verify(&self, access_token: &str) -> Result<AccessTokenClaims, AuthError> {
-        verify_access_token(&self.secret, access_token)
-    }
 }
 
 /// Public-key verifier for tokens issued by the tenant's own service.
@@ -292,53 +181,16 @@ impl TokenVerifier for AsymmetricVerifier {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use jsonwebtoken::{EncodingKey, Header, encode};
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     const SECRET: &str = "0123456789abcdef0123456789abcdef";
 
-    #[test]
-    fn issued_token_round_trips_and_expires() {
-        let issued =
-            issue_access_token(SECRET, Duration::from_secs(604_800), "app-1", "subject-1").unwrap();
-        assert_eq!(issued.access_token.split('.').count(), 3);
-        let claims = verify_access_token(SECRET, &issued.access_token).unwrap();
-        assert_eq!(claims.sub, "subject-1");
-        assert_eq!(claims.app_id, "app-1");
-        assert_eq!(claims.exp, issued.expires_at);
-        assert!(claims.exp > claims.iat);
-
-        let mut bad = issued.access_token.clone();
-        bad.replace_range(..1, "x");
-        assert!(verify_access_token(SECRET, &bad).is_err());
-        assert_eq!(
-            verify_access_token(
-                "another-32-byte-secret-abcdefghijklmn",
-                &issued.access_token
-            ),
-            Err(AuthError::InvalidSignature)
-        );
-    }
-
-    #[test]
-    fn expired_and_malformed_tokens_are_rejected() {
-        let now = now_secs();
-        let claims = AccessTokenClaims {
-            sub: "sub".into(),
-            app_id: "app".into(),
-            iat: now - 10,
-            exp: now - 1,
-        };
-        let token = encode(
-            &Header::new(Algorithm::HS256),
-            &claims,
-            &EncodingKey::from_secret(SECRET.as_bytes()).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(verify_access_token(SECRET, &token), Err(AuthError::Expired));
-        assert_eq!(
-            verify_access_token(SECRET, "not-a-jwt"),
-            Err(AuthError::Malformed)
-        );
-        assert!(verify_access_token("short", "x.y.z").is_err());
+    fn now_secs() -> i64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64
     }
 
     // A fixed test keypair. It is never used to issue tokens in production:

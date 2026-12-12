@@ -10,15 +10,36 @@
 //! labeled `exit_code`/`stdout`/`stderr` sections, and oversized output is
 //! truncated with a marker.
 
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use serde_json::{Value, json};
 
-use crate::tool::{AppContext, Tool, ToolResult};
+use crate::tool::{AppContext, Tool, ToolFactory, ToolRegistry, ToolResult};
 
 /// Per-stream cap for `bash` stdout/stderr. Oversized output is truncated.
 /// 32k chars is already ~8k tokens per stream; larger values mostly burn
 /// context budget and make every prompt assembly re-encode a huge string.
 const MAX_BASH_OUTPUT_CHARS: usize = 32_000;
+
+impl ToolRegistry {
+    /// Registry preloaded with the built-in `bash` tool.
+    pub fn with_builtins() -> Self {
+        let mut registry = Self::new();
+        registry.register(Arc::new(BashTool));
+        registry
+    }
+}
+
+/// Factory registering the built-in `bash` tool, used by the demo.
+#[derive(Debug, Default)]
+pub struct BuiltinToolFactory;
+
+impl ToolFactory for BuiltinToolFactory {
+    fn build(&self) -> ToolRegistry {
+        ToolRegistry::with_builtins()
+    }
+}
 
 /// Extract a required string argument.
 fn required_str(args: &Value, key: &str) -> Result<String, String> {
@@ -176,6 +197,14 @@ mod tests {
     }
 
     // -- registry -----------------------------------------------------------
+
+    #[test]
+    fn builtin_factory_produces_isolated_registries() {
+        let first = BuiltinToolFactory.build();
+        assert!(first.get("bash").is_some());
+        let second = BuiltinToolFactory.build();
+        assert!(!std::ptr::eq(&first, &second));
+    }
 
     #[test]
     fn only_bash_is_builtin() {

@@ -42,18 +42,6 @@ impl ToolFactory for EmptyToolFactory {
     }
 }
 
-/// Factory used by the standalone demo: registers the built-in `bash` tool.
-#[cfg(feature = "demo")]
-#[derive(Debug, Default)]
-pub struct BuiltinToolFactory;
-
-#[cfg(feature = "demo")]
-impl ToolFactory for BuiltinToolFactory {
-    fn build(&self) -> ToolRegistry {
-        ToolRegistry::with_builtins()
-    }
-}
-
 /// Per-app execution context handed to every tool call.
 #[derive(Clone)]
 pub struct AppContext {
@@ -161,15 +149,6 @@ impl ToolRegistry {
         Self::default()
     }
 
-    /// Registry preloaded with the built-in `bash` tool (see
-    /// [`crate::builtin`]). Demo only.
-    #[cfg(feature = "demo")]
-    pub fn with_builtins() -> Self {
-        let mut registry = Self::new();
-        registry.register(Arc::new(crate::builtin::BashTool));
-        registry
-    }
-
     pub fn register(&mut self, tool: Arc<dyn Tool>) {
         self.tools.insert(tool.name().to_string(), tool);
     }
@@ -264,15 +243,6 @@ mod tests {
     #[test]
     fn empty_factory_has_no_tools() {
         assert!(EmptyToolFactory.build().openai_specs().is_empty());
-    }
-
-    #[cfg(feature = "demo")]
-    #[test]
-    fn builtin_factory_produces_isolated_registries() {
-        let builtin = BuiltinToolFactory.build();
-        assert!(builtin.get("bash").is_some());
-        let other = BuiltinToolFactory.build();
-        assert!(!std::ptr::eq(&builtin, &other));
     }
 
     #[test]

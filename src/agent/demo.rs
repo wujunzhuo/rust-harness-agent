@@ -1,0 +1,113 @@
+//! Standalone-demo wiring for [`ServerCtx`].
+//!
+//! Everything in this module is gated by the `demo` feature, so a shim's
+//! binary never contains local app administration or HMAC token issuance.
+
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use crate::auth::{DEV_JWT_SECRET, HmacVerifier};
+use crate::builtin::BuiltinToolFactory;
+use crate::config::ServerLimits;
+use crate::session::SessionError;
+use crate::store::{AppStore, SessionStore, SqliteStore};
+
+use super::ServerCtx;
+
+/// Demo-only state, kept in one field so the rest of `ServerCtx` needs no
+/// feature attributes.
+#[derive(Clone)]
+pub struct DemoState {
+    pub admin_apps: Option<Arc<dyn AppStore>>,
+    pub signing_secret: Option<String>,
+    pub jwt_ttl: Duration,
+}
+
+impl DemoState {
+    pub fn new() -> Self {
+        Self {
+            admin_apps: None,
+            signing_secret: None,
+            jwt_ttl: Duration::from_secs(crate::config::DEFAULT_JWT_TTL_SECS),
+        }
+    }
+}
+
+impl Default for DemoState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Default for ServerCtx {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ServerCtx {
+    pub fn new() -> Self {
+        Self::with_store(SqliteStore::memory())
+    }
+
+    /// Use one shared backend for apps and sessions (demo / direct wiring).
+    /// Uses the dev secret so tests can issue tokens without a config file.
+    pub fn with_store<T>(store: Arc<T>) -> Self
+    where
+        T: AppStore + SessionStore + 'static,
+    {
+        Self::with_store_and_limits(store, ServerLimits::default())
+    }
+
+    /// Like [`Self::with_store`], with explicit server limits.
+    pub fn with_store_and_limits<T>(store: Arc<T>, limits: ServerLimits) -> Self
+    where
+        T: AppStore + SessionStore + 'static,
+    {
+        Self::with_stores(
+            store.clone(),
+            store.clone(),
+            limits,
+            Arc::new(HmacVerifier::new(DEV_JWT_SECRET)),
+        )
+        .with_admin_store(store)
+        .with_signing_secret(DEV_JWT_SECRET)
+        .with_tool_factory(Arc::new(BuiltinToolFactory))
+    }
+
+    /// Standalone wiring: one SQLite file for apps and the default session
+    /// engine, plus a shared in-memory store for memory-engine apps. Tokens
+    /// are signed and verified with the configured HMAC secret.
+    pub fn open(
+        db_path: &Path,
+        jwt_secret: String,
+        jwt_ttl: Duration,
+    ) -> Result<Self, SessionError> {
+        let store =
+            SqliteStore::open(db_path).map_err(|err| SessionError::Storage(err.to_string()))?;
+        let mut ctx = Self::with_store(store);
+        ctx.verifier = Arc::new(HmacVerifier::new(jwt_secret.clone()));
+        ctx.demo.signing_secret = Some(jwt_secret);
+        ctx.demo.jwt_ttl = jwt_ttl;
+        Ok(ctx)
+    }
+
+    /// HMAC secret for the demo's local token issuance.
+    pub fn with_signing_secret(mut self, secret: impl Into<String>) -> Self {
+        self.demo.signing_secret = Some(secret.into());
+        self
+    }
+
+    /// Enable local app administration (demo token exchange / `create-app`).
+    pub fn with_admin_store(mut self, store: Arc<dyn AppStore>) -> Self {
+        self.demo.admin_apps = Some(store);
+        self
+    }
+
+    /// Lifetime of tokens issued locally by the demo.
+    pub fn with_jwt_ttl(mut self, ttl: Duration) -> Self {
+        self.demo.jwt_ttl = ttl;
+        self
+    }
+}

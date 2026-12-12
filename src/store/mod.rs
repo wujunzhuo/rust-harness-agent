@@ -1,8 +1,11 @@
 //! Storage interfaces and shared definitions. Implementations live in
 //! [`sqlite`] and [`memory`].
 //!
-//! Storage is split in two: [`AppStore`] holds persistent app configuration,
-//! while [`SessionStore`] owns a session's metadata and message log, including
+//! Storage is split in two: app configuration and [`SessionStore`]. App reads
+//! on the authenticated path go through [`AppResolver`], a deliberately small
+//! trait so a deployment can resolve apps from its own service; [`AppStore`]
+//! adds the local administration methods used by the standalone demo. Session
+//! metadata and message logs, including
 //! the atomic `append_batch` / `snapshot` operations spanning both. Apps must
 //! survive restarts; sessions may be ephemeral (see [`MemorySessionStore`]).
 //!
@@ -157,15 +160,27 @@ pub struct Snapshot {
     pub checkpoint: Option<Value>,
 }
 
-/// Persistent app configuration. Apps must survive restarts, so this is
-/// backed by the relational store; session transports may differ.
+/// Read-side app lookup used on every authenticated request.
+///
+/// The only app information the agent needs at runtime is the configuration
+/// for an already verified `app_id`. Keeping this trait to one method lets a
+/// deployment implement it as a thin adapter over its own service without
+/// exposing that service's data structures in this crate.
 #[async_trait]
-pub trait AppStore: Send + Sync {
+pub trait AppResolver: Send + Sync {
+    /// The app with the given stable id, if any. `None` means unknown or
+    /// disabled; the caller must reject the connection.
+    async fn app_by_id(&self, id: &str) -> Result<Option<AppRow>>;
+}
+
+/// Local app administration for the standalone demo and tests.
+///
+/// Production deployments issue tokens in their own service and implement
+/// only [`AppResolver`]; they do not need API-key lookup or insertion.
+#[async_trait]
+pub trait AppStore: AppResolver {
     /// The app whose API key matches exactly, if any.
     async fn app_by_api_key(&self, api_key: &str) -> Result<Option<AppRow>>;
-
-    /// The app with the given stable id, if any.
-    async fn app_by_id(&self, id: &str) -> Result<Option<AppRow>>;
 
     /// Insert one app; fails if the id or API key already exists.
     async fn insert_app(&self, row: AppRow) -> Result<()>;

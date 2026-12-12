@@ -1,20 +1,19 @@
 //! harness-agent entry point.
 //!
-//! CLI: `harness-agent` / `harness-agent serve` starts the ACP v1 agent server;
-//! `harness-agent create-app` inserts a tenant app into the SQLite file
-//! named by `config.yaml`. The server exposes `/acp` (WebSocket + HTTP/SSE) and
-//! `/health` and the `/api/*` REST endpoints. Apps, sessions and checkpoints
-//! live in SQLite (see [`harness_agent::app`] and [`harness_agent::store`]).
+//! CLI: `harness-agent` / `harness-agent serve` starts the ACP v1 agent server
+//! in standalone demo mode; `harness-agent create-app` inserts a tenant app
+//! into the SQLite file named by `config.yaml`. Production deployments depend
+//! on this crate as a library instead: they supply an [`AppResolver`](harness_agent::store::AppResolver)
+//! and a token verifier and call [`server::serve`](harness_agent::server::serve).
+//! The server exposes `/acp` (WebSocket + HTTP/SSE), `/health` and `/api/*`.
 
 use std::error::Error;
 use std::path::PathBuf;
 
-use agent_client_protocol_http::{AcpHttpServer, CorsOptions, ServerOptions};
 use clap::{Parser, Subcommand};
 use uuid::Uuid;
 
-use harness_agent::agent::{ServerCtx, build_agent};
-use harness_agent::api;
+use harness_agent::agent::ServerCtx;
 use harness_agent::config::{DEFAULT_CONFIG_PATH, ServerConfig};
 use harness_agent::store::{AppRow, AppStore, SessionStore, SqliteStore};
 
@@ -148,7 +147,7 @@ async fn serve(config: ServerConfig) -> Result<(), Box<dyn Error>> {
     {
         std::fs::create_dir_all(parent)?;
     }
-    let server = ServerCtx::open(&config.db_path, config.jwt_secret.clone(), config.jwt_ttl)?;
+    let server = ServerCtx::open(&config.db_path, config.jwt_secret, config.jwt_ttl)?;
 
     // Apps are looked up per request, so the server can start before any app
     // exists and pick up new ones without a restart.
@@ -158,45 +157,7 @@ async fn serve(config: ServerConfig) -> Result<(), Box<dyn Error>> {
         "harness-agent starting"
     );
 
-    // Session lifetime is not managed here: a real deployment can back the
-    // store with Redis and let its own expiry policy reclaim idle sessions.
-
-    // One agent component per connection; all share `server`.
-    //
-    // CORS is opened to any origin so the standalone browser demo (web/) can
-    // connect — browsers always send an Origin header, which the default
-    // (disabled) policy rejects. Prototype-only; restrict before production.
-    // The SDK installs `GET /health` by default; keep it explicit so the
-    // endpoint survives option changes (the 404 in the demo came from the
-    // Python static server, not from this router).
-    let agent_server = server.clone();
-    let acp_router = AcpHttpServer::new(move || build_agent(agent_server.clone()))
-        .with_options(
-            ServerOptions::default()
-                .with_cors(CorsOptions::allow_any_origin())
-                .with_health_endpoint(true),
-        )
-        .into_router();
-    // Business REST API lives under /api/. The access-token endpoint is called
-    // server-to-server by the tenant's Python process; it never exposes the
-    // app API key to browsers.
-    let app = acp_router.merge(api::router(api::ApiState {
-        store: server.store.clone(),
-        jwt_secret: server.jwt_secret.clone(),
-        jwt_ttl: server.jwt_ttl,
-        http: reqwest::Client::new(),
-    }));
-
-    let listener = tokio::net::TcpListener::bind(&config.bind_addr).await?;
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
-        .await?;
-    // Graceful shutdown: the server has stopped accepting work, so drain
-    // queued writes before the process exits.
-    server.sessions.close().await?;
-    Ok(())
+    harness_agent::server::serve(server, &config.bind_addr).await
 }
 
 #[cfg(test)]

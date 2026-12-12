@@ -2,11 +2,11 @@
 //!
 //! Architecture: [`ServerConfig`] (bind address, SQLite path, persistent JWT
 //! secret and token lifetime) is read once at startup from the mandatory
-//! `config.yaml`. The `apps` table of that SQLite file holds only
-//! customer-chosen settings (provider endpoint, model, system prompt, context
-//! window); everything else is a server-enforced limit from [`ServerLimits`],
-//! re-assembled into [`AppConfig`] on every `authenticate` and access-token
-//! issue.
+//! `config.yaml` by the standalone demo binary. In production a deployment
+//! supplies its own app resolver and token verifier and skips this file.
+//! Everything except the per-app customer settings is a server-enforced limit
+//! from [`ServerLimits`], re-assembled into [`AppConfig`] on every
+//! `authenticate` and access-token issue.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;

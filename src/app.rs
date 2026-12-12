@@ -1,19 +1,17 @@
-//! Tenant app lookup, from the `app` table in SQLite.
+//! Tenant app lookup. Production deployments resolve apps through their own
+//! service via [`AppResolver`]; the standalone demo reads a local SQLite table
+//! through [`AppStore`].
 //!
-//! The table holds only customer choices: id, API key, LLM endpoint/model/
-//! credentials, system prompt and the model's context window. Budgets and
-//! limits come from [`ServerLimits`] and are not customer configurable.
-//!
-//! Each request reads only the app it needs: by API key when exchanging the
-//! tenant secret for a JWT, by id for JWT-authenticated ACP and REST requests.
-//! Nothing is cached, so edits apply to the next request without a restart.
-//! Validation is per row — one broken app cannot block any other tenant.
-//! Duplicate ids and API keys are rejected by the table's UNIQUE constraints
-//! at write time. Use `harness-agent create-app` to add an app.
+//! Validated apps carry the LLM endpoint/model/credentials, system prompt and
+//! context window. Budgets and limits come from [`ServerLimits`] and are not
+//! customer configurable. Each request reads only the app it needs: by API key
+//! when the demo exchanges a tenant secret for a JWT, by id for JWT-authenticated
+//! ACP and REST requests. Validation is per row — one broken app cannot block
+//! any other tenant.
 
 use crate::config::{AppConfig, DEFAULT_SYSTEM_PROMPT, ServerLimits};
 use crate::context::{ContextConfig, DEFAULT_MODEL_WINDOW};
-use crate::store::{AppRow, AppStore};
+use crate::store::{AppResolver, AppRow, AppStore};
 
 /// A validated app, ready to serve.
 #[derive(Debug, Clone)]
@@ -49,6 +47,11 @@ pub async fn load_by_api_key(
     else {
         return Ok(None);
     };
+    // The demo's API key is the tenant secret; an external resolver never
+    // supplies one, so it is only required on this path.
+    if row.api_key.is_empty() {
+        return Err(AppError::BadApiKey { app: row.id });
+    }
     Ok(Some(from_row(row, limits)?))
 }
 
@@ -56,7 +59,7 @@ pub async fn load_by_api_key(
 ///
 /// `Ok(None)` means the app was removed after the token was issued.
 pub async fn load_by_id(
-    store: &dyn AppStore,
+    store: &dyn AppResolver,
     limits: &ServerLimits,
     id: &str,
 ) -> Result<Option<LoadedApp>, AppError> {
@@ -78,9 +81,6 @@ fn from_row(row: AppRow, limits: &ServerLimits) -> Result<LoadedApp, AppError> {
             app,
             message: "id must not be empty".into(),
         });
-    }
-    if row.api_key.is_empty() {
-        return Err(AppError::BadApiKey { app });
     }
     if row.llm_base_url.trim().is_empty() {
         return Err(AppError::Invalid {
@@ -330,11 +330,13 @@ mod tests {
         row.api_key = String::new();
         let store = store_with(vec![row]).await;
         let limits = ServerLimits::default();
-        // The empty key cannot be presented, but resolving by id still catches it.
+        // API keys are only relevant on the demo's exchange path. An external
+        // resolver may leave the field empty when loading by id.
         assert!(matches!(
-            load_by_id(store.as_ref(), &limits, "acme").await,
+            load_by_api_key(store.as_ref(), &limits, "").await,
             Err(AppError::BadApiKey { .. })
         ));
+        assert!(load_by_id(store.as_ref(), &limits, "acme").await.is_ok());
 
         let mut row = app_row("acme", "secret");
         row.llm_model = String::new();

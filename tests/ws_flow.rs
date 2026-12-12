@@ -453,7 +453,7 @@ async fn start_acp_server_with_db(db_path: PathBuf, apps: Vec<AppRow>) -> String
         Duration::from_secs(3_600),
     )
     .unwrap();
-    seed_apps(server.store.as_ref(), apps).await;
+    seed_apps(server.admin_apps.as_deref().unwrap(), apps).await;
     spawn_acp_server(server).await
 }
 
@@ -468,12 +468,7 @@ async fn start_acp_server_with_limits(store: Arc<SqliteStore>, limits: ServerLim
 }
 
 async fn spawn_acp_server(server: ServerCtx) -> String {
-    let api_router = api::router(api::ApiState {
-        store: server.store.clone(),
-        jwt_secret: server.jwt_secret.clone(),
-        jwt_ttl: server.jwt_ttl,
-        http: reqwest::Client::new(),
-    });
+    let api_router = api::router(api::ApiState::from_ctx(&server, reqwest::Client::new()));
     let app = AcpHttpServer::new(move || build_agent(server.clone()))
         .into_router()
         .merge(api_router);
@@ -2993,4 +2988,173 @@ async fn prompt_response_carries_standard_usage_and_model() {
         })
     })
     .await;
+}
+
+// ---------------------------------------------------------------------------
+// Deployment integration: external app resolver + public-key tokens
+// ---------------------------------------------------------------------------
+
+/// A fixture standing in for the closed-source deployment's `AppResolver`.
+/// It has no local app table and never participates in token issuance.
+#[derive(Clone)]
+struct ExternalApps {
+    row: Arc<Mutex<Option<AppRow>>>,
+    calls: Arc<AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl harness_agent::store::AppResolver for ExternalApps {
+    async fn app_by_id(&self, id: &str) -> harness_agent::store::Result<Option<AppRow>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(self.row.lock().unwrap().clone().filter(|row| row.id == id))
+    }
+}
+
+// Fixed test keypair: only the public half is given to the agent.
+const TEST_PRIVATE_PEM: &[u8] = br#"-----BEGIN PRIVATE KEY-----
+MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQCp2kCc87KX8gAv
+41j9emQrNjx+Bb4h1YLOiP0Wz5BfrEfjUag++w9dfDcZzK7+Q6JRycx7tMPpnHkO
+qgF99wYwyCY6QsknbQAPNb815Kx46WkRVxrVFYwZPILgyYdlozkUXyC1x/5no+yE
+hf7cNftrhkWvCCQG1FAyawdrjcdCoueQpAEoSTU+L13PoDRu62A4uat8TET285PF
+X3sLEPRd43IRpRenA59UrThuFR7LQFxc4JBBf1NQQdb+34VRXjTLOe7OXsfyab6n
+2jF+pGc4HV8DAWAWErId77LwFHWQpasca5LVIm8Gfz4rNqoNaFvYDcaMfcBsNpmM
+xNZDtoOxAgMBAAECggEAF1zob05L/f9xDCU6697GYXU729/BV9kM/Yi1O0qAotBJ
+MRjdyg/xfJvl3lwbo+i8roBR6qAiJIN72UsEGoX8aYBWVcQy9APXsr/jVa/nE1iT
+talkDPRCSYRbwjymLZJGeylcj/R651mSYmYl+LdKJm+ZLSqy/ed9QnobUq11P5J7
+8QE0+t3pYwHULvRP3Z5+9FvZtpZ3EJ+RE9Jwx/nYZPiqejzXhEAfBvMRKOBE/d/C
+jb1hpcMMbxNd0hVnIbuNvRH7c2K9OXwMBmrgHDR9D0LpH5d7FO0BGZFV7Ewjd/pk
+E4O3DGAfVu/jsASm6DwAcu+cAQbxLNKmDW8MJx4s2QKBgQDss7oq9UDouFprU3CM
+pz//JK9jWDcexqjUXbSo0VYGQKPLsVJWGD+KbqRfP1iNt1AVABKlob0FSWrkGypy
+7HZmeMwA9DaFbQjiy2gkI3sSwsiyVBSnon1dCVCGv7NTLo6Z6b9zEt47w3DBOG1t
+i/wxczWAbA6MVOKxx91tyf3CjQKBgQC3s0p6V3iUhAldo7eehiETU6ilIlwDhoj6
+SvSnpN/3OKMwU11I5zlU+mwR/upK2AY/SHkFlaS8dzgL/s65VP84szER816ybxPi
+R70Uqp5BBsopx4sb+jRzEUloqQPsGINZj3w2s9Ihe5BAmpHyO2TZBO00mc/aSXTZ
+82sMO1lOtQKBgFYwu8GYvKIBPyuFnp4Y6LzHZvYN0URrol5yIK64S1LLhtlNIGYp
+PjnyP/hO4Lf54DdFZ4TYeDPMoBefrL1cTWDS67YNNy0unuW2m51NLiuOsfX9l+fS
+y0NteN0YQPwxH8v7ybLlU/b/G7fADFiveI2pHfo9Xq7K2iFSXdb0jmqhAoGBAI1h
+cNW90nDDOg4WfbCE3JnqTiZhzl1sQqoX3DnWPAUiUv5Ter0sMETFwz0KazmVDyHP
+Xk09AZ+HRdx9jI646wCxcPe2zdAYiz4hJlXshoXXeuoyyE6M/6b7y/q/8ePYbecU
+9m2HchcQ6VG/ZMoAijo4f3N3WbBPzp4bqOyuFKrtAoGAYNpkagaV8evIHAL9i9wD
+QsV4Y6UDNLLh97a+2X97AiYS+sdoSpq+C8JgMEIumt5sqSMlAe78b+BtZgzvk0oK
+xJ8NMtdGWoTT/uFW0Yvk1/M6q7YQO8CWb9fPVvVa/2++7AdxFfElK0XldbDjAOWh
+0zwYeCuB4Z4D7+Zml6oloGw=
+-----END PRIVATE KEY-----"#;
+
+const TEST_PUBLIC_PEM: &[u8] = br#"-----BEGIN PUBLIC KEY-----
+MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAqdpAnPOyl/IAL+NY/Xpk
+KzY8fgW+IdWCzoj9Fs+QX6xH41GoPvsPXXw3Gcyu/kOiUcnMe7TD6Zx5DqoBffcG
+MMgmOkLJJ20ADzW/NeSseOlpEVca1RWMGTyC4MmHZaM5FF8gtcf+Z6PshIX+3DX7
+a4ZFrwgkBtRQMmsHa43HQqLnkKQBKEk1Pi9dz6A0butgOLmrfExE9vOTxV97CxD0
+XeNyEaUXpwOfVK04bhUey0BcXOCQQX9TUEHW/t+FUV40yznuzl7H8mm+p9oxfqRn
+OB1fAwFgFhKyHe+y8BR1kKWrHGuS1SJvBn8+KzaqDWhb2A3GjH3AbDaZjMTWQ7aD
+sQIDAQAB
+-----END PUBLIC KEY-----"#;
+
+#[derive(serde::Serialize)]
+struct ExternalClaims {
+    sub: String,
+    app_id: String,
+    iat: i64,
+    exp: i64,
+    iss: &'static str,
+    aud: &'static str,
+}
+
+/// Tokens in this test are minted by the "internal service", not by the agent.
+fn external_token(app_id: &str, subject: &str) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let claims = ExternalClaims {
+        sub: subject.into(),
+        app_id: app_id.into(),
+        iat: now,
+        exp: now + 600,
+        iss: "internal-service",
+        aud: "harness-agent",
+    };
+    jsonwebtoken::encode(
+        &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256),
+        &claims,
+        &jsonwebtoken::EncodingKey::from_rsa_pem(TEST_PRIVATE_PEM).unwrap(),
+    )
+    .unwrap()
+}
+
+#[serial]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn external_resolver_and_public_key_tokens_work_end_to_end() {
+    let (llm_base_url, _mock) = start_mock_llm(vec![Scripted::Text {
+        chunks: vec!["external ok".into()],
+        chunk_delay_ms: 0,
+    }])
+    .await;
+    let resolver = ExternalApps {
+        row: Arc::new(Mutex::new(Some(AppRow {
+            id: "external-app".into(),
+            // No local API key: the deployment's service owns authentication.
+            api_key: String::new(),
+            llm_base_url,
+            llm_model: "mock-model".into(),
+            llm_api_key: "test-key".into(),
+            system_prompt: None,
+            context_model_window: Some(32_768),
+            context_max_output_tokens: 4_096,
+            persistent_session: true,
+        }))),
+        calls: Arc::new(AtomicUsize::new(0)),
+    };
+    let verifier = harness_agent::auth::AsymmetricVerifier::rs256(TEST_PUBLIC_PEM)
+        .unwrap()
+        .with_issuer("internal-service")
+        .with_audience("harness-agent");
+    let server = ServerCtx::with_stores(
+        Arc::new(resolver.clone()),
+        SqliteStore::memory(),
+        ServerLimits::default(),
+    )
+    .with_token_verifier(Arc::new(verifier));
+    let ws_url = spawn_acp_server(server).await;
+
+    let token = external_token("external-app", "subject-1");
+    connect_collecting(&ws_url, |cx, _| {
+        let token = token.clone();
+        Box::pin(async move {
+            cx.send_request(InitializeRequest::new(ProtocolVersion::V1))
+                .block_task()
+                .await
+                .unwrap();
+            cx.send_request(authenticate_request_with_access_token(&token))
+                .block_task()
+                .await
+                .unwrap();
+            let id = cx
+                .send_request(NewSessionRequest::new(std::env::temp_dir()))
+                .block_task()
+                .await
+                .unwrap()
+                .session_id;
+            let res = cx
+                .send_request(PromptRequest::new(id, vec![text_block("hi")]))
+                .block_task()
+                .await
+                .unwrap();
+            assert_eq!(res.stop_reason, StopReason::EndTurn);
+            Ok(())
+        })
+    })
+    .await;
+
+    assert!(resolver.calls.load(Ordering::SeqCst) >= 1);
+
+    // Public-key deployments cannot issue tokens locally.
+    let http_base = ws_url.replacen("ws://", "http://", 1);
+    let response = reqwest::Client::new()
+        .post(format!("{http_base}/api/access_token"))
+        .json(&json!({ "app_key": "anything", "subject": "subject-1" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::NOT_IMPLEMENTED);
 }

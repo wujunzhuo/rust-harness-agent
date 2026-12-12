@@ -41,14 +41,14 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::app::{LoadedApp, load_by_id};
-use crate::auth::{DEV_JWT_SECRET, verify_access_token};
+use crate::auth::{DEV_JWT_SECRET, HmacVerifier, TokenVerifier};
 use crate::config::{AppConfig, ServerLimits};
 use crate::context::{ChatMessage, DEFAULT_MODEL_WINDOW, Role};
 use crate::error::AgentError;
 use crate::execution::{ExecutionBackend, SubprocessBackend};
 use crate::llm::LlmClient;
 use crate::session::{SessionError, SessionRegistry};
-use crate::store::{AppStore, SessionStore, SqliteStore};
+use crate::store::{AppResolver, AppStore, SessionStore, SqliteStore};
 use crate::tool::ToolRegistry;
 use crate::turn;
 
@@ -67,9 +67,11 @@ type AppSemaphoreRegistry = Arc<Mutex<HashMap<String, (usize, Arc<tokio::sync::S
 /// Process-level state shared by every connection's agent component.
 #[derive(Clone)]
 pub struct ServerCtx {
-    /// Persistent app store. The authenticating app is read on every
-    /// `authenticate`, so edits apply to the next connection.
-    pub store: Arc<dyn AppStore>,
+    /// App resolver used on the authenticated path. The app is read on every
+    /// `authenticate`, so config edits apply to the next connection.
+    pub store: Arc<dyn AppResolver>,
+    /// Local app administration; only the standalone demo needs this.
+    pub admin_apps: Option<Arc<dyn AppStore>>,
     /// Process-level session registry keyed by `(app, subject, session)`.
     pub sessions: SessionRegistry,
     /// Server-enforced budgets and limits, applied to every app.
@@ -81,10 +83,14 @@ pub struct ServerCtx {
     /// Discovered model windows, keyed by (base URL, model). Filled lazily so
     /// `/models` is queried once per provider, not once per connection.
     model_windows: Arc<Mutex<HashMap<String, usize>>>,
-    /// Persistent secret used to sign and verify `access_token` JWTs.
-    pub jwt_secret: String,
-    /// Lifetime of issued access tokens.
+    /// Verifies access tokens presented by clients. Production uses a public
+    /// key; the standalone demo uses HMAC with a shared secret.
+    pub verifier: Arc<dyn TokenVerifier>,
+    /// Lifetime of access tokens issued locally by the demo.
     pub jwt_ttl: Duration,
+    /// HMAC secret for local token issuance; `None` under a public-key
+    /// verifier, where tokens come from the tenant service.
+    pub signing_secret: Option<String>,
 }
 
 impl Default for ServerCtx {
@@ -112,13 +118,17 @@ impl ServerCtx {
     where
         T: AppStore + SessionStore + 'static,
     {
-        Self::with_stores(store.clone(), store, limits)
+        Self::with_stores(store.clone(), store.clone(), limits)
+            .with_admin_store(store)
+            .with_signing_secret(DEV_JWT_SECRET)
     }
 
-    /// Use separate app and session stores. Apps are always persistent;
-    /// per-app session engines are selected at authentication time.
+    /// Use separate app and session stores. Per-app session engines are
+    /// selected at authentication time. No local app administration is wired:
+    /// callers that issue tokens themselves can add it with
+    /// [`Self::with_admin_store`].
     pub fn with_stores(
-        store: Arc<dyn AppStore>,
+        store: Arc<dyn AppResolver>,
         sessions: Arc<dyn SessionStore>,
         limits: ServerLimits,
     ) -> Self {
@@ -126,16 +136,19 @@ impl ServerCtx {
             sessions: SessionRegistry::with_store(sessions),
             limits,
             store,
+            admin_apps: None,
+            signing_secret: None,
             execution: Arc::new(SubprocessBackend),
             tool_semaphores: Arc::new(Mutex::new(HashMap::new())),
             model_windows: Arc::new(Mutex::new(HashMap::new())),
-            jwt_secret: DEV_JWT_SECRET.to_string(),
+            verifier: Arc::new(HmacVerifier::new(DEV_JWT_SECRET)),
             jwt_ttl: Duration::from_secs(crate::config::DEFAULT_JWT_TTL_SECS),
         }
     }
 
-    /// Production wiring: one SQLite file for apps and the default session
-    /// engine, plus a shared in-memory store for memory-engine apps.
+    /// Standalone wiring: one SQLite file for apps and the default session
+    /// engine, plus a shared in-memory store for memory-engine apps. Tokens
+    /// are signed and verified with the configured HMAC secret.
     pub fn open(
         db_path: &Path,
         jwt_secret: String,
@@ -144,9 +157,37 @@ impl ServerCtx {
         let store =
             SqliteStore::open(db_path).map_err(|err| SessionError::Storage(err.to_string()))?;
         let mut ctx = Self::with_store(store);
-        ctx.jwt_secret = jwt_secret;
+        ctx.verifier = Arc::new(HmacVerifier::new(jwt_secret.clone()));
+        ctx.signing_secret = Some(jwt_secret);
         ctx.jwt_ttl = jwt_ttl;
         Ok(ctx)
+    }
+
+    /// Use the tenant service's public key to verify access tokens. The
+    /// agent cannot issue tokens with this verifier, so local token issuance
+    /// is disabled.
+    pub fn with_token_verifier(mut self, verifier: Arc<dyn TokenVerifier>) -> Self {
+        self.verifier = verifier;
+        self.signing_secret = None;
+        self
+    }
+
+    /// HMAC secret for the demo's local token issuance.
+    pub fn with_signing_secret(mut self, secret: impl Into<String>) -> Self {
+        self.signing_secret = Some(secret.into());
+        self
+    }
+
+    /// Enable local app administration (demo token exchange / `create-app`).
+    pub fn with_admin_store(mut self, store: Arc<dyn AppStore>) -> Self {
+        self.admin_apps = Some(store);
+        self
+    }
+
+    /// Lifetime of tokens issued locally by the demo.
+    pub fn with_jwt_ttl(mut self, ttl: Duration) -> Self {
+        self.jwt_ttl = ttl;
+        self
     }
 
     pub fn with_execution(mut self, execution: Arc<dyn ExecutionBackend>) -> Self {
@@ -495,7 +536,7 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
                     );
                     return Ok(());
                 }
-                let claims = match verify_access_token(&auth_server.jwt_secret, presented) {
+                let claims = match auth_server.verifier.verify(presented) {
                     Ok(claims) => claims,
                     Err(_) => {
                         let _ = responder.respond_with_error(

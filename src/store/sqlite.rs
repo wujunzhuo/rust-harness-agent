@@ -1,4 +1,4 @@
-//! SQLite implementations of [`AppStore`] and [`SessionStore`].
+//! SQLite implementations of [`AppResolver`], [`AppStore`] and [`SessionStore`].
 //!
 //! One dedicated thread owns the `rusqlite::Connection` and consumes commands
 //! from a bounded FIFO channel. Each operation returns its result through a
@@ -13,7 +13,8 @@ use std::thread::JoinHandle;
 use tokio::sync::{mpsc, oneshot};
 
 use super::{
-    AppRow, AppStore, Result, SessionMeta, SessionStore, Snapshot, StoreError, StoredMessage,
+    AppResolver, AppRow, AppStore, Result, SessionMeta, SessionStore, Snapshot, StoreError,
+    StoredMessage,
 };
 use crate::context::{Role, ToolCallRequest};
 
@@ -179,18 +180,21 @@ impl SqliteStore {
 }
 
 #[async_trait]
-impl AppStore for SqliteStore {
-    async fn app_by_api_key(&self, api_key: &str) -> Result<Option<AppRow>> {
-        self.request(|reply| Command::AppByApiKey {
-            api_key: api_key.into(),
+impl AppResolver for SqliteStore {
+    async fn app_by_id(&self, id: &str) -> Result<Option<AppRow>> {
+        self.request(|reply| Command::AppById {
+            id: id.into(),
             reply,
         })
         .await
     }
+}
 
-    async fn app_by_id(&self, id: &str) -> Result<Option<AppRow>> {
-        self.request(|reply| Command::AppById {
-            id: id.into(),
+#[async_trait]
+impl AppStore for SqliteStore {
+    async fn app_by_api_key(&self, api_key: &str) -> Result<Option<AppRow>> {
+        self.request(|reply| Command::AppByApiKey {
+            api_key: api_key.into(),
             reply,
         })
         .await

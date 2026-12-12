@@ -16,6 +16,7 @@ pub mod execution;
 pub mod llm;
 pub mod llm_token;
 pub mod prompt;
+pub mod server;
 pub mod session;
 pub mod store;
 pub mod tool;

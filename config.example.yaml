@@ -1,19 +1,14 @@
 # harness-agent server configuration. Copy to config.yaml and edit.
-# YAML comments are allowed; unknown fields are rejected at startup.
-# config.yaml is gitignored because it may contain secrets.
 
 # HTTP/WebSocket listen address.
 bindAddr: 127.0.0.1:8080
 
 # SQLite file holding apps, sessions and checkpoints.
-# Parent directories are created automatically. Add an app with
-# `harness-agent create-app`. Delete this file after a schema change.
 dbPath: data/sessions.db
 
-# Persistent HMAC secret used to sign access_token JWTs. Must be at least 32
-# bytes and MUST NOT change across restarts, otherwise issued access tokens
-# become invalid. Generate one with: openssl rand -hex 32
+# Persistent HMAC secret used to sign access_token JWTs.
+# Generate one with: openssl rand -hex 16
 jwtSecret: REPLACE_WITH_A_RANDOM_SECRET_AT_LEAST_32_BYTES_LONG
 
-# Lifetime of an access_token in seconds. Default is 7 days.
+# Lifetime of an access_token in seconds.
 jwtTtlSecs: 604800

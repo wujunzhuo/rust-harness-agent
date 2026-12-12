@@ -1,10 +1,10 @@
 //! Business REST API mounted under `/api/`.
 //!
-//! `POST /api/access_token` is called by the tenant's own server (the Python
-//! demo), which presents the app's API key and the opaque `subject` it has
-//! authenticated. The API key never reaches the browser: the tenant server
-//! exchanges it for a signed JWT access token and returns only that token to
-//! the frontend.
+//! `POST /api/access_token` is demo-only: the standalone Python server presents
+//! the app's API key and the opaque `subject` it has authenticated, and the
+//! agent signs a JWT. Production deployments issue tokens in their own service
+//! and this endpoint is disabled; the agent only verifies public-key tokens.
+//! The API key never reaches the browser in either mode.
 //!
 //! `POST /api/v1/chat/completions` is a transparent, stateless proxy to the
 //! app's OpenAI-compatible provider. The JWT selects the app; the request body
@@ -25,10 +25,11 @@ use axum::routing::{get, post};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::agent::ServerCtx;
 use crate::app::{load_by_api_key, load_by_id};
-use crate::auth::{issue_access_token, verify_access_token};
+use crate::auth::{TokenVerifier, issue_access_token};
 use crate::config::ServerLimits;
-use crate::store::AppStore;
+use crate::store::{AppResolver, AppStore};
 
 /// Maximum length of the opaque subject supplied by the tenant server.
 const MAX_SUBJECT_LEN: usize = 256;
@@ -38,11 +39,33 @@ const LLM_DEADLINE: Duration = Duration::from_secs(15);
 
 #[derive(Clone)]
 pub struct ApiState {
-    pub store: Arc<dyn AppStore>,
-    pub jwt_secret: String,
+    /// App config for already verified tokens. In production this resolves
+    /// apps through the tenant's own service.
+    pub store: Arc<dyn AppResolver>,
+    /// Local app administration, only available in the standalone demo.
+    pub admin_apps: Option<Arc<dyn AppStore>>,
+    /// Verifies access tokens on every REST request.
+    pub verifier: Arc<dyn TokenVerifier>,
+    /// HMAC secret used only by the demo's token exchange.
+    pub signing_secret: Option<String>,
     pub jwt_ttl: Duration,
     /// HTTP client used to reach the app's provider.
     pub http: reqwest::Client,
+}
+
+impl ApiState {
+    /// Build the REST state from a server context, using the same app
+    /// resolver and token verifier as ACP connections.
+    pub fn from_ctx(ctx: &ServerCtx, http: reqwest::Client) -> Self {
+        Self {
+            store: ctx.store.clone(),
+            admin_apps: ctx.admin_apps.clone(),
+            verifier: ctx.verifier.clone(),
+            signing_secret: ctx.signing_secret.clone(),
+            jwt_ttl: ctx.jwt_ttl,
+            http,
+        }
+    }
 }
 
 /// Build the `/api/*` router. Merge it with the ACP router in `main.rs`.
@@ -89,7 +112,7 @@ async fn app_info(State(state): State<ApiState>, headers: HeaderMap) -> Response
         Some(token) => token,
         None => return error(StatusCode::UNAUTHORIZED, "missing_access_token"),
     };
-    let claims = match verify_access_token(&state.jwt_secret, access_token) {
+    let claims = match state.verifier.verify(access_token) {
         Ok(claims) => claims,
         Err(_) => return error(StatusCode::UNAUTHORIZED, "invalid_access_token"),
     };
@@ -118,28 +141,26 @@ async fn app_info(State(state): State<ApiState>, headers: HeaderMap) -> Response
 
 /// Exchange an app API key + subject for a signed access token.
 ///
-/// `app_key` is the tenant secret: it is accepted here server-to-server and is
-/// never stored in a JWT or sent back to the caller.
+/// Demo-only: production deployments issue tokens in their own service and
+/// this endpoint is disabled because the agent holds no signing key.
 async fn access_token(State(state): State<ApiState>, Json(body): Json<IssueRequest>) -> Response {
+    let (admin_apps, signing_secret) = match (&state.admin_apps, &state.signing_secret) {
+        (Some(admin), Some(secret)) => (admin, secret),
+        _ => return error(StatusCode::NOT_IMPLEMENTED, "token_issuance_disabled"),
+    };
     if body.app_key.is_empty() || body.subject.is_empty() || body.subject.len() > MAX_SUBJECT_LEN {
         return error(StatusCode::BAD_REQUEST, "invalid_request");
     }
-    let app = match load_by_api_key(
-        state.store.as_ref(),
-        &ServerLimits::default(),
-        &body.app_key,
-    )
-    .await
-    {
-        Ok(Some(app)) => app,
-        Ok(None) => return error(StatusCode::UNAUTHORIZED, "invalid_app_key"),
-        Err(err) => {
-            tracing::error!(err = %err, "app lookup failed during access_token issue");
-            return error(StatusCode::INTERNAL_SERVER_ERROR, "apps_file_error");
-        }
-    };
-    let issued = match issue_access_token(&state.jwt_secret, state.jwt_ttl, &app.id, &body.subject)
-    {
+    let app =
+        match load_by_api_key(admin_apps.as_ref(), &ServerLimits::default(), &body.app_key).await {
+            Ok(Some(app)) => app,
+            Ok(None) => return error(StatusCode::UNAUTHORIZED, "invalid_app_key"),
+            Err(err) => {
+                tracing::error!(err = %err, "app lookup failed during access_token issue");
+                return error(StatusCode::INTERNAL_SERVER_ERROR, "apps_file_error");
+            }
+        };
+    let issued = match issue_access_token(signing_secret, state.jwt_ttl, &app.id, &body.subject) {
         Ok(issued) => issued,
         Err(err) => {
             tracing::error!(err = %err, "failed to issue access token");
@@ -180,7 +201,7 @@ async fn chat_completion(
         Some(token) => token,
         None => return error(StatusCode::UNAUTHORIZED, "missing_access_token"),
     };
-    let claims = match verify_access_token(&state.jwt_secret, access_token) {
+    let claims = match state.verifier.verify(access_token) {
         Ok(claims) => claims,
         Err(_) => return error(StatusCode::UNAUTHORIZED, "invalid_access_token"),
     };

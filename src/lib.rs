@@ -9,6 +9,7 @@ pub mod agent;
 pub mod api;
 pub mod app;
 pub mod auth;
+#[cfg(feature = "demo")]
 pub mod builtin;
 pub mod config;
 pub mod context;

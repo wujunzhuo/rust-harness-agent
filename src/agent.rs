@@ -57,7 +57,9 @@ use crate::session::SessionRegistry;
 use crate::store::{AppResolver, SessionStore};
 #[cfg(feature = "demo")]
 use crate::store::{AppStore, SqliteStore};
-use crate::tool::ToolRegistry;
+#[cfg(feature = "demo")]
+use crate::tool::BuiltinToolFactory;
+use crate::tool::{EmptyToolFactory, ToolFactory, ToolRegistry};
 use crate::turn;
 
 /// The only auth method advertised in `initialize` and expected in
@@ -87,6 +89,8 @@ pub struct ServerCtx {
     pub limits: ServerLimits,
     /// Backend implementation for shell command tools.
     pub execution: Arc<dyn ExecutionBackend>,
+    /// Factory for each connection's tool set.
+    pub tools: Arc<dyn ToolFactory>,
     /// Shared semaphore registry keyed by app id.
     tool_semaphores: AppSemaphoreRegistry,
     /// Discovered model windows, keyed by (base URL, model). Filled lazily so
@@ -140,6 +144,7 @@ impl ServerCtx {
         )
         .with_admin_store(store)
         .with_signing_secret(DEV_JWT_SECRET)
+        .with_tool_factory(Arc::new(BuiltinToolFactory))
     }
 
     /// Use an external app resolver, a session store and an explicit token
@@ -161,6 +166,7 @@ impl ServerCtx {
             #[cfg(feature = "demo")]
             signing_secret: None,
             execution: Arc::new(SubprocessBackend),
+            tools: Arc::new(EmptyToolFactory),
             tool_semaphores: Arc::new(Mutex::new(HashMap::new())),
             model_windows: Arc::new(Mutex::new(HashMap::new())),
             verifier,
@@ -210,6 +216,13 @@ impl ServerCtx {
 
     pub fn with_execution(mut self, execution: Arc<dyn ExecutionBackend>) -> Self {
         self.execution = execution;
+        self
+    }
+
+    /// Replace the tools advertised to the model. The factory is called once
+    /// per authenticated connection so registries stay isolated.
+    pub fn with_tool_factory(mut self, factory: Arc<dyn ToolFactory>) -> Self {
+        self.tools = factory;
         self
     }
 
@@ -293,6 +306,7 @@ impl BoundApp {
         loaded: &LoadedApp,
         subject_id: &str,
         execution: Arc<dyn ExecutionBackend>,
+        tools: Arc<dyn ToolFactory>,
         tool_semaphore: Arc<tokio::sync::Semaphore>,
         model_window: usize,
     ) -> Self {
@@ -306,7 +320,7 @@ impl BoundApp {
                 llm: LlmClient::new(&config),
                 config: config.clone(),
             },
-            tools: Arc::new(ToolRegistry::with_builtins()),
+            tools: Arc::new(tools.build()),
             execution,
             tool_semaphore,
         }
@@ -620,6 +634,7 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
                     &loaded,
                     &claims.sub,
                     auth_server.execution.clone(),
+                    auth_server.tools.clone(),
                     auth_server.semaphore_for(&loaded),
                     model_window,
                 );

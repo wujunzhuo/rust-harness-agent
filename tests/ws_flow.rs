@@ -3158,3 +3158,141 @@ async fn external_resolver_and_public_key_tokens_work_end_to_end() {
         .unwrap();
     assert_eq!(response.status(), reqwest::StatusCode::NOT_IMPLEMENTED);
 }
+
+// ---------------------------------------------------------------------------
+// Deployment integration: replacing the built-in tool and execution backend
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Default, Clone)]
+struct RecordingBackend {
+    commands: Arc<Mutex<Vec<String>>>,
+}
+
+#[async_trait::async_trait]
+impl harness_agent::execution::ExecutionBackend for RecordingBackend {
+    async fn execute(
+        &self,
+        command: &str,
+        _cancellation: &tokio_util::sync::CancellationToken,
+    ) -> Result<harness_agent::execution::ExecutionOutput, String> {
+        self.commands.lock().unwrap().push(command.to_string());
+        Ok(harness_agent::execution::ExecutionOutput {
+            exit_code: Some(0),
+            stdout: "sandbox-ok".into(),
+            stderr: String::new(),
+        })
+    }
+}
+
+/// A deployment-owned tool: it routes work to the injected backend instead of
+/// using the unsandboxed built-in `bash`.
+#[derive(Debug)]
+struct RuntimeTool;
+
+#[async_trait::async_trait]
+impl harness_agent::tool::Tool for RuntimeTool {
+    fn name(&self) -> &str {
+        "runtime"
+    }
+
+    fn description(&self) -> &str {
+        "Run a job in the deployment's sandbox."
+    }
+
+    fn input_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": { "script": { "type": "string" } },
+            "required": ["script"],
+        })
+    }
+
+    async fn execute(
+        &self,
+        arguments: Value,
+        ctx: &harness_agent::tool::AppContext,
+        cancellation: &tokio_util::sync::CancellationToken,
+    ) -> Result<harness_agent::tool::ToolResult, String> {
+        let script = arguments
+            .get("script")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "missing script".to_string())?;
+        let output = ctx.execution.execute(script, cancellation).await?;
+        Ok(harness_agent::tool::ToolResult::text(format!(
+            "sandbox:{}:{}",
+            output.exit_code.unwrap_or(-1),
+            output.stdout.trim()
+        )))
+    }
+}
+
+#[derive(Debug)]
+struct RuntimeToolFactory;
+
+impl harness_agent::tool::ToolFactory for RuntimeToolFactory {
+    fn build(&self) -> harness_agent::tool::ToolRegistry {
+        let mut registry = harness_agent::tool::ToolRegistry::new();
+        registry.register(Arc::new(RuntimeTool));
+        registry
+    }
+}
+
+#[serial]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn custom_tool_factory_and_execution_backend_replace_builtin_bash() {
+    let (llm_base_url, mock) = start_mock_llm(vec![
+        Scripted::ToolCall {
+            calls: vec![ScriptedCall {
+                id: "call_runtime".into(),
+                name: "runtime".into(),
+                arguments: json!({ "script": "run-in-sandbox" }).to_string(),
+            }],
+            fragment_size: 5,
+        },
+        Scripted::Text {
+            chunks: vec!["done via sandbox".into()],
+            chunk_delay_ms: 0,
+        },
+    ])
+    .await;
+    let store = SqliteStore::memory();
+    seed_apps(
+        store.as_ref(),
+        vec![app_spec("test", TEST_API_KEY, &llm_base_url)],
+    )
+    .await;
+    let backend = RecordingBackend::default();
+    let server = ServerCtx::with_store(store)
+        .with_execution(Arc::new(backend.clone()))
+        .with_tool_factory(Arc::new(RuntimeToolFactory));
+    let ws_url = spawn_acp_server(server).await;
+
+    connect_collecting(&ws_url, |cx, updates| {
+        Box::pin(async move {
+            let session = authenticate_and_new_session(&cx, TEST_API_KEY).await;
+            let response = cx
+                .send_request(PromptRequest::new(session, vec![text_block("use runtime")]))
+                .block_task()
+                .await
+                .unwrap();
+            assert_eq!(response.stop_reason, StopReason::EndTurn);
+            assert_eq!(chunks_text(&updates), "done via sandbox");
+            let started = tool_calls_with_status(&updates, ToolCallStatus::InProgress);
+            assert_eq!(started.len(), 1);
+            assert_eq!(started[0].name.as_deref(), Some("runtime"));
+            Ok(())
+        })
+    })
+    .await;
+
+    assert_eq!(*backend.commands.lock().unwrap(), vec!["run-in-sandbox"]);
+    let requests = mock.requests.lock().unwrap();
+    let tools = requests[0]["tools"]
+        .as_array()
+        .expect("tools are advertised");
+    let names: Vec<&str> = tools
+        .iter()
+        .map(|t| t["function"]["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, vec!["runtime"], "built-in bash is not advertised");
+}

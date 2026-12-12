@@ -20,6 +20,40 @@ use tokio::sync::Semaphore;
 
 use crate::execution::{ExecutionBackend, SubprocessBackend};
 
+/// Creates the tool set for one connection.
+///
+/// A fresh registry must be produced for every call: registries are per
+/// connection and never shared between tenants. Deployments implement this
+/// trait to replace the built-in `bash` tool with their own sandboxed or
+/// remote runtime tools. Execution itself is independent — see
+/// [`ExecutionBackend`].
+pub trait ToolFactory: Send + Sync {
+    fn build(&self) -> ToolRegistry;
+}
+
+/// Default factory with no tools. A deployment must opt in to any capability
+/// it wants to expose to the model.
+#[derive(Debug, Default)]
+pub struct EmptyToolFactory;
+
+impl ToolFactory for EmptyToolFactory {
+    fn build(&self) -> ToolRegistry {
+        ToolRegistry::new()
+    }
+}
+
+/// Factory used by the standalone demo: registers the built-in `bash` tool.
+#[cfg(feature = "demo")]
+#[derive(Debug, Default)]
+pub struct BuiltinToolFactory;
+
+#[cfg(feature = "demo")]
+impl ToolFactory for BuiltinToolFactory {
+    fn build(&self) -> ToolRegistry {
+        ToolRegistry::with_builtins()
+    }
+}
+
 /// Per-app execution context handed to every tool call.
 #[derive(Clone)]
 pub struct AppContext {
@@ -128,7 +162,8 @@ impl ToolRegistry {
     }
 
     /// Registry preloaded with the built-in `bash` tool (see
-    /// [`crate::builtin`]).
+    /// [`crate::builtin`]). Demo only.
+    #[cfg(feature = "demo")]
     pub fn with_builtins() -> Self {
         let mut registry = Self::new();
         registry.register(Arc::new(crate::builtin::BashTool));
@@ -224,6 +259,20 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.contains("message"));
+    }
+
+    #[test]
+    fn empty_factory_has_no_tools() {
+        assert!(EmptyToolFactory.build().openai_specs().is_empty());
+    }
+
+    #[cfg(feature = "demo")]
+    #[test]
+    fn builtin_factory_produces_isolated_registries() {
+        let builtin = BuiltinToolFactory.build();
+        assert!(builtin.get("bash").is_some());
+        let other = BuiltinToolFactory.build();
+        assert!(!std::ptr::eq(&builtin, &other));
     }
 
     #[test]

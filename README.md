@@ -12,6 +12,7 @@
 - 会话按创建顺序展示；app 行的 `persistent_session` 是布尔值，默认 false（临时会话，内存存储、随连接断开清理），置 true 则会话持久化到 SQLite。远程导出/清理由外部任务处理，不在 agent 内实现
 - 工具执行、token 预算、上下文压缩和摘要 checkpoint 都在服务端完成
 - 工具集和执行后端都可替换：`ToolFactory` 按连接生成工具注册表，`ExecutionBackend` 决定命令在哪跑。`with_stores` 默认不注册任何工具；内置 bash 只在 `demo` feature 下编译并由 demo 构造器注册。部署侧用 `with_tool_factory` / `with_execution` 注入自己的沙箱或外部运行时
+- `mcp` 模块用官方 `rmcp` client 把任意 MCP 服务的工具包装成本地工具：部署侧只需提供 `app_id → (endpoint, token)` 的 resolver；`tools/list` 按 endpoint 缓存，调用时透传 `session_id` 并响应取消
 
 ## 接口
 
@@ -51,3 +52,7 @@ python3 web/serve.py --app-key <API key>
 cargo test
 cargo clippy --all-targets
 ```
+
+## License
+
+Apache-2.0（见 `LICENSE`；第三方声明见 `THIRD_PARTY_NOTICES.md`）。

@@ -18,17 +18,29 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 
+use crate::config::AppConfig;
 use crate::execution::{ExecutionBackend, SubprocessBackend};
+
+/// The app a connection is bound to, passed to [`ToolFactory::build`].
+///
+/// Owned fields keep the async factory simple: a factory may await a remote
+/// tool catalog without borrowing the app across an await point.
+#[derive(Debug, Clone)]
+pub struct AppBinding {
+    pub app_id: String,
+    pub subject_id: String,
+    pub config: Arc<AppConfig>,
+}
 
 /// Creates the tool set for one connection.
 ///
 /// A fresh registry must be produced for every call: registries are per
 /// connection and never shared between tenants. Deployments implement this
-/// trait to replace the built-in `bash` tool with their own sandboxed or
-/// remote runtime tools. Execution itself is independent — see
-/// [`ExecutionBackend`].
+/// trait to provide their own tools, including MCP-backed ones (see
+/// [`crate::mcp`]). Execution itself is independent — see [`ExecutionBackend`].
+#[async_trait]
 pub trait ToolFactory: Send + Sync {
-    fn build(&self) -> ToolRegistry;
+    async fn build(&self, app: &AppBinding) -> Result<ToolRegistry, String>;
 }
 
 /// Default factory with no tools. A deployment must opt in to any capability
@@ -36,9 +48,10 @@ pub trait ToolFactory: Send + Sync {
 #[derive(Debug, Default)]
 pub struct EmptyToolFactory;
 
+#[async_trait]
 impl ToolFactory for EmptyToolFactory {
-    fn build(&self) -> ToolRegistry {
-        ToolRegistry::new()
+    async fn build(&self, _app: &AppBinding) -> Result<ToolRegistry, String> {
+        Ok(ToolRegistry::new())
     }
 }
 
@@ -51,6 +64,9 @@ pub struct AppContext {
     pub execution: Arc<dyn ExecutionBackend>,
     /// Process-wide limit for concurrent tool executions belonging to this app.
     pub tool_semaphore: Arc<Semaphore>,
+    /// Session this tool call belongs to. Remote backends use it to scope
+    /// per-session state (e.g. MCP `_meta.session_id`).
+    pub session_id: String,
 }
 
 impl AppContext {
@@ -73,6 +89,7 @@ impl AppContext {
             tools,
             execution,
             tool_semaphore,
+            session_id: String::new(),
         }
     }
 }
@@ -215,6 +232,28 @@ impl Tool for EchoTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::AppConfig;
+    use crate::context::ContextConfig;
+    use std::time::Duration;
+
+    pub(crate) fn test_binding() -> AppBinding {
+        AppBinding {
+            app_id: "app".into(),
+            subject_id: "subject".into(),
+            config: Arc::new(AppConfig {
+                llm_base_url: "http://127.0.0.1:9/v1".into(),
+                llm_api_key: String::new(),
+                llm_model: "m".into(),
+                llm_timeout: Duration::from_secs(120),
+                tool_timeout: Duration::from_secs(120),
+                turn_timeout: Duration::from_secs(600),
+                context: ContextConfig::default(),
+                system_prompt: String::new(),
+                max_tool_iterations: 32,
+                max_concurrent_tool_calls: 4,
+            }),
+        }
+    }
 
     fn echo_app() -> AppContext {
         let mut registry = ToolRegistry::new();
@@ -240,9 +279,10 @@ mod tests {
         assert!(err.contains("message"));
     }
 
-    #[test]
-    fn empty_factory_has_no_tools() {
-        assert!(EmptyToolFactory.build().openai_specs().is_empty());
+    #[tokio::test]
+    async fn empty_factory_has_no_tools() {
+        let registry = EmptyToolFactory.build(&test_binding()).await.unwrap();
+        assert!(registry.openai_specs().is_empty());
     }
 
     #[test]

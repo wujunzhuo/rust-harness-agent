@@ -49,6 +49,10 @@ pub enum AgentError {
     /// The requested app row could not be loaded or failed validation.
     #[error("app configuration error: {0}")]
     AppsFile(String),
+    /// The app's tool set could not be assembled (e.g. its tool provider is
+    /// unreachable).
+    #[error("tool configuration error: {0}")]
+    Tools(String),
     /// Unexpected internal failure (e.g. a detached task ended without a result).
     #[error("internal error: {0}")]
     Internal(String),
@@ -76,6 +80,7 @@ impl AgentError {
             Self::SessionInUse => "session_in_use",
             Self::Unauthenticated { detail } => detail,
             Self::AppsFile(_) => "apps_file_error",
+            Self::Tools(_) => "tools_error",
             Self::Internal(_) => "internal_error",
             Self::Storage(_) => "storage_error",
             Self::ContextOverflow { .. } => "context_overflow",
@@ -92,6 +97,7 @@ impl AgentError {
             | Self::TurnInProgress
             | Self::SessionInUse
             | Self::AppsFile(_)
+            | Self::Tools(_)
             | Self::Internal(_)
             | Self::Storage(_)
             | Self::ContextOverflow { .. } => ErrorCode::INTERNAL_ERROR,
@@ -118,6 +124,7 @@ impl From<AgentError> for AcpError {
                 data["status"] = json!(status);
             }
             AgentError::AppsFile(message)
+            | AgentError::Tools(message)
             | AgentError::Storage(message)
             | AgentError::Internal(message) => {
                 data["message"] = json!(message);

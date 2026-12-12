@@ -3,7 +3,7 @@ name = "harness-agent"
 version = "0.1.0"
 edition = "2024"
 description = "A minimal server-side agent speaking ACP (Agent Client Protocol) v1 over WebSocket"
-license = "MIT"
+license = "Apache-2.0"
 
 [features]
 # The standalone demo's REST API, local app table and HMAC token issuance.
@@ -63,6 +63,13 @@ tiktoken-rs = "0.12"
 jsonwebtoken = { version = "12.0.0", default-features = false, features = [
     "aws_lc_rs",
     "use_pem",
+] }
+# Official MCP SDK. Client + streamable HTTP transport only; rmcp handles the
+# JSON-RPC lifecycle and maps our tools onto any MCP-compliant service.
+rmcp = { version = "3.13", default-features = false, features = [
+    "client",
+    "transport-streamable-http-client-reqwest",
+    "reqwest",
 ] }
 
 [dev-dependencies]

@@ -17,6 +17,7 @@ pub mod error;
 pub mod execution;
 pub mod llm;
 pub mod llm_token;
+pub mod mcp;
 pub mod prompt;
 pub mod server;
 pub mod session;

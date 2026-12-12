@@ -3229,11 +3229,15 @@ impl harness_agent::tool::Tool for RuntimeTool {
 #[derive(Debug)]
 struct RuntimeToolFactory;
 
+#[async_trait::async_trait]
 impl harness_agent::tool::ToolFactory for RuntimeToolFactory {
-    fn build(&self) -> harness_agent::tool::ToolRegistry {
+    async fn build(
+        &self,
+        _app: &harness_agent::tool::AppBinding,
+    ) -> Result<harness_agent::tool::ToolRegistry, String> {
         let mut registry = harness_agent::tool::ToolRegistry::new();
         registry.register(Arc::new(RuntimeTool));
-        registry
+        Ok(registry)
     }
 }
 
@@ -3295,4 +3299,133 @@ async fn custom_tool_factory_and_execution_backend_replace_builtin_bash() {
         .map(|t| t["function"]["name"].as_str().unwrap())
         .collect();
     assert_eq!(names, vec!["runtime"], "built-in bash is not advertised");
+}
+
+// ---------------------------------------------------------------------------
+// Deployment integration: MCP-backed tools through the full ACP turn loop
+// ---------------------------------------------------------------------------
+
+async fn mcp_echo_handler(axum::Json(request): axum::Json<Value>) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let method = request
+        .get("method")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let id = request.get("id").cloned().unwrap_or(Value::Null);
+    if method.starts_with("notifications/") {
+        return axum::http::StatusCode::ACCEPTED.into_response();
+    }
+    let result = match method {
+        "initialize" => json!({
+            "protocolVersion": "2025-11-25",
+            "capabilities": { "tools": {} },
+            "serverInfo": { "name": "mock-mcp", "version": "1.0.0" },
+        }),
+        "tools/list" => json!({ "tools": [{
+            "name": "remote-echo",
+            "description": "Echo the text through the remote MCP service",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "text": { "type": "string" } },
+                "required": ["text"],
+            },
+        }] }),
+        "tools/call" => {
+            let text = request["params"]["arguments"]["text"]
+                .as_str()
+                .unwrap_or_default();
+            json!({ "content": [{ "type": "text", "text": format!("remote:{text}") }] })
+        }
+        _ => {
+            return (
+                axum::http::StatusCode::OK,
+                axum::Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32601, "message": "method not found" },
+                })),
+            )
+                .into_response();
+        }
+    };
+    (
+        axum::http::StatusCode::OK,
+        axum::Json(json!({ "jsonrpc": "2.0", "id": id, "result": result })),
+    )
+        .into_response()
+}
+
+async fn start_mock_mcp() -> String {
+    let app = Router::new().route("/mcp", post(mcp_echo_handler));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    format!("http://{addr}/mcp")
+}
+
+#[serial]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_tools_are_advertised_and_results_fed_back() {
+    let (llm_base_url, mock) = start_mock_llm(vec![
+        Scripted::ToolCall {
+            calls: vec![ScriptedCall {
+                id: "call_mcp".into(),
+                name: "remote-echo".into(),
+                arguments: json!({ "text": "hello mcp" }).to_string(),
+            }],
+            fragment_size: 5,
+        },
+        Scripted::Text {
+            chunks: vec!["done via mcp".into()],
+            chunk_delay_ms: 0,
+        },
+    ])
+    .await;
+    let mcp_url = start_mock_mcp().await;
+    let store = SqliteStore::memory();
+    seed_apps(
+        store.as_ref(),
+        vec![app_spec("test", TEST_API_KEY, &llm_base_url)],
+    )
+    .await;
+    let factory = harness_agent::mcp::McpToolFactory::new(Arc::new(move |_| {
+        Ok(harness_agent::mcp::McpEndpoint {
+            url: mcp_url.clone(),
+            token: "secret".into(),
+        })
+    }));
+    let server = ServerCtx::with_store(store).with_tool_factory(Arc::new(factory));
+    let ws_url = spawn_acp_server(server).await;
+
+    connect_collecting(&ws_url, |cx, updates| {
+        Box::pin(async move {
+            let session = authenticate_and_new_session(&cx, TEST_API_KEY).await;
+            let response = cx
+                .send_request(PromptRequest::new(session, vec![text_block("use mcp")]))
+                .block_task()
+                .await
+                .unwrap();
+            assert_eq!(response.stop_reason, StopReason::EndTurn);
+            assert_eq!(chunks_text(&updates), "done via mcp");
+            Ok(())
+        })
+    })
+    .await;
+
+    let requests = mock.requests.lock().unwrap();
+    let specs = requests[0]["tools"].as_array().expect("tools advertised");
+    assert_eq!(specs.len(), 1);
+    assert_eq!(specs[0]["function"]["name"], json!("remote-echo"));
+    let messages = requests[1]["messages"].as_array().unwrap();
+    let tool_result = messages
+        .iter()
+        .find(|message| message["role"] == "tool")
+        .expect("tool result message");
+    assert_eq!(tool_result["tool_call_id"], json!("call_mcp"));
+    assert!(
+        tool_result["content"]
+            .as_str()
+            .unwrap()
+            .contains("remote:hello mcp")
+    );
 }

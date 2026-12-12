@@ -35,9 +35,10 @@ impl ToolRegistry {
 #[derive(Debug, Default)]
 pub struct BuiltinToolFactory;
 
+#[async_trait::async_trait]
 impl ToolFactory for BuiltinToolFactory {
-    fn build(&self) -> ToolRegistry {
-        ToolRegistry::with_builtins()
+    async fn build(&self, _app: &crate::tool::AppBinding) -> Result<ToolRegistry, String> {
+        Ok(ToolRegistry::with_builtins())
     }
 }
 
@@ -198,11 +199,27 @@ mod tests {
 
     // -- registry -----------------------------------------------------------
 
-    #[test]
-    fn builtin_factory_produces_isolated_registries() {
-        let first = BuiltinToolFactory.build();
+    #[tokio::test]
+    async fn builtin_factory_produces_isolated_registries() {
+        let binding = crate::tool::AppBinding {
+            app_id: "app".into(),
+            subject_id: "subject".into(),
+            config: Arc::new(crate::config::AppConfig {
+                llm_base_url: "http://127.0.0.1:9/v1".into(),
+                llm_api_key: String::new(),
+                llm_model: "m".into(),
+                llm_timeout: std::time::Duration::from_secs(120),
+                tool_timeout: std::time::Duration::from_secs(120),
+                turn_timeout: std::time::Duration::from_secs(600),
+                context: crate::context::ContextConfig::default(),
+                system_prompt: String::new(),
+                max_tool_iterations: 32,
+                max_concurrent_tool_calls: 4,
+            }),
+        };
+        let first = BuiltinToolFactory.build(&binding).await.unwrap();
         assert!(first.get("bash").is_some());
-        let second = BuiltinToolFactory.build();
+        let second = BuiltinToolFactory.build(&binding).await.unwrap();
         assert!(!std::ptr::eq(&first, &second));
     }
 

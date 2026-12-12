@@ -209,28 +209,35 @@ pub struct BoundApp {
 }
 
 impl BoundApp {
-    fn from_loaded(
+    async fn from_loaded(
         loaded: &LoadedApp,
         subject_id: &str,
         execution: Arc<dyn ExecutionBackend>,
         tools: Arc<dyn ToolFactory>,
         tool_semaphore: Arc<tokio::sync::Semaphore>,
         model_window: usize,
-    ) -> Self {
+    ) -> Result<Self, String> {
         let mut resolved = loaded.config.clone();
         resolved.context.model_window = model_window;
         let config = Arc::new(resolved);
-        Self {
+        let registry = tools
+            .build(&crate::tool::AppBinding {
+                app_id: loaded.id.clone(),
+                subject_id: subject_id.to_string(),
+                config: config.clone(),
+            })
+            .await?;
+        Ok(Self {
             app_id: loaded.id.clone(),
             subject_id: subject_id.to_string(),
             state: AppState {
                 llm: LlmClient::new(&config),
-                config: config.clone(),
+                config,
             },
-            tools: Arc::new(tools.build()),
+            tools: Arc::new(registry),
             execution,
             tool_semaphore,
-        }
+        })
     }
 }
 
@@ -525,6 +532,25 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
                 // binding lock so the guard is never held across an await.
                 let model_window = auth_server.model_window_for(&loaded).await;
 
+                // Build before taking the binding lock: assembling tools may
+                // await a remote catalog, and no lock may be held across it.
+                let bound = match BoundApp::from_loaded(
+                    &loaded,
+                    &claims.sub,
+                    auth_server.execution.clone(),
+                    auth_server.tools.clone(),
+                    auth_server.semaphore_for(&loaded),
+                    model_window,
+                )
+                .await
+                {
+                    Ok(bound) => bound,
+                    Err(err) => {
+                        let _ = responder.respond_with_error(AgentError::Tools(err).into());
+                        return Ok(());
+                    }
+                };
+
                 // Check and set under one lock: concurrent authenticate requests
                 // on this connection must not both bind successfully.
                 let mut slot = auth_binding.lock().unwrap();
@@ -537,14 +563,6 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
                     );
                     return Ok(());
                 }
-                let bound = BoundApp::from_loaded(
-                    &loaded,
-                    &claims.sub,
-                    auth_server.execution.clone(),
-                    auth_server.tools.clone(),
-                    auth_server.semaphore_for(&loaded),
-                    model_window,
-                );
 
                 tracing::info!(
                     app = %bound.app_id,

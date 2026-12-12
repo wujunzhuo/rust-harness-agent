@@ -3113,8 +3113,8 @@ async fn external_resolver_and_public_key_tokens_work_end_to_end() {
         Arc::new(resolver.clone()),
         SqliteStore::memory(),
         ServerLimits::default(),
-    )
-    .with_token_verifier(Arc::new(verifier));
+        Arc::new(verifier),
+    );
     let ws_url = spawn_acp_server(server).await;
 
     let token = external_token("external-app", "subject-1");

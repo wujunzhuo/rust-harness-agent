@@ -17,7 +17,9 @@
 //! binding is a mutable slot rather than a parameter.
 
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+#[cfg(feature = "demo")]
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -41,14 +43,20 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::app::{LoadedApp, load_by_id};
-use crate::auth::{DEV_JWT_SECRET, HmacVerifier, TokenVerifier};
+use crate::auth::TokenVerifier;
+#[cfg(feature = "demo")]
+use crate::auth::{DEV_JWT_SECRET, HmacVerifier};
 use crate::config::{AppConfig, ServerLimits};
 use crate::context::{ChatMessage, DEFAULT_MODEL_WINDOW, Role};
 use crate::error::AgentError;
 use crate::execution::{ExecutionBackend, SubprocessBackend};
 use crate::llm::LlmClient;
-use crate::session::{SessionError, SessionRegistry};
-use crate::store::{AppResolver, AppStore, SessionStore, SqliteStore};
+#[cfg(feature = "demo")]
+use crate::session::SessionError;
+use crate::session::SessionRegistry;
+use crate::store::{AppResolver, SessionStore};
+#[cfg(feature = "demo")]
+use crate::store::{AppStore, SqliteStore};
 use crate::tool::ToolRegistry;
 use crate::turn;
 
@@ -71,6 +79,7 @@ pub struct ServerCtx {
     /// `authenticate`, so config edits apply to the next connection.
     pub store: Arc<dyn AppResolver>,
     /// Local app administration; only the standalone demo needs this.
+    #[cfg(feature = "demo")]
     pub admin_apps: Option<Arc<dyn AppStore>>,
     /// Process-level session registry keyed by `(app, subject, session)`.
     pub sessions: SessionRegistry,
@@ -87,12 +96,14 @@ pub struct ServerCtx {
     /// key; the standalone demo uses HMAC with a shared secret.
     pub verifier: Arc<dyn TokenVerifier>,
     /// Lifetime of access tokens issued locally by the demo.
+    #[cfg(feature = "demo")]
     pub jwt_ttl: Duration,
-    /// HMAC secret for local token issuance; `None` under a public-key
-    /// verifier, where tokens come from the tenant service.
+    /// HMAC secret for local token issuance; demo only.
+    #[cfg(feature = "demo")]
     pub signing_secret: Option<String>,
 }
 
+#[cfg(feature = "demo")]
 impl Default for ServerCtx {
     fn default() -> Self {
         Self::new()
@@ -100,12 +111,14 @@ impl Default for ServerCtx {
 }
 
 impl ServerCtx {
+    #[cfg(feature = "demo")]
     pub fn new() -> Self {
         Self::with_store(SqliteStore::memory())
     }
 
-    /// Use one shared backend for apps and sessions (tests / direct wiring).
+    /// Use one shared backend for apps and sessions (demo / direct wiring).
     /// Uses the dev secret so tests can issue tokens without a config file.
+    #[cfg(feature = "demo")]
     pub fn with_store<T>(store: Arc<T>) -> Self
     where
         T: AppStore + SessionStore + 'static,
@@ -114,34 +127,44 @@ impl ServerCtx {
     }
 
     /// Like [`Self::with_store`], with explicit server limits.
+    #[cfg(feature = "demo")]
     pub fn with_store_and_limits<T>(store: Arc<T>, limits: ServerLimits) -> Self
     where
         T: AppStore + SessionStore + 'static,
     {
-        Self::with_stores(store.clone(), store.clone(), limits)
-            .with_admin_store(store)
-            .with_signing_secret(DEV_JWT_SECRET)
+        Self::with_stores(
+            store.clone(),
+            store.clone(),
+            limits,
+            Arc::new(HmacVerifier::new(DEV_JWT_SECRET)),
+        )
+        .with_admin_store(store)
+        .with_signing_secret(DEV_JWT_SECRET)
     }
 
-    /// Use separate app and session stores. Per-app session engines are
-    /// selected at authentication time. No local app administration is wired:
-    /// callers that issue tokens themselves can add it with
-    /// [`Self::with_admin_store`].
+    /// Use an external app resolver, a session store and an explicit token
+    /// verifier. There is deliberately no default verifier: a deployment must
+    /// decide whose tokens it trusts. Per-app session engines are selected at
+    /// authentication time. No local app administration is wired.
     pub fn with_stores(
         store: Arc<dyn AppResolver>,
         sessions: Arc<dyn SessionStore>,
         limits: ServerLimits,
+        verifier: Arc<dyn TokenVerifier>,
     ) -> Self {
         Self {
             sessions: SessionRegistry::with_store(sessions),
             limits,
             store,
+            #[cfg(feature = "demo")]
             admin_apps: None,
+            #[cfg(feature = "demo")]
             signing_secret: None,
             execution: Arc::new(SubprocessBackend),
             tool_semaphores: Arc::new(Mutex::new(HashMap::new())),
             model_windows: Arc::new(Mutex::new(HashMap::new())),
-            verifier: Arc::new(HmacVerifier::new(DEV_JWT_SECRET)),
+            verifier,
+            #[cfg(feature = "demo")]
             jwt_ttl: Duration::from_secs(crate::config::DEFAULT_JWT_TTL_SECS),
         }
     }
@@ -149,6 +172,7 @@ impl ServerCtx {
     /// Standalone wiring: one SQLite file for apps and the default session
     /// engine, plus a shared in-memory store for memory-engine apps. Tokens
     /// are signed and verified with the configured HMAC secret.
+    #[cfg(feature = "demo")]
     pub fn open(
         db_path: &Path,
         jwt_secret: String,
@@ -163,28 +187,22 @@ impl ServerCtx {
         Ok(ctx)
     }
 
-    /// Use the tenant service's public key to verify access tokens. The
-    /// agent cannot issue tokens with this verifier, so local token issuance
-    /// is disabled.
-    pub fn with_token_verifier(mut self, verifier: Arc<dyn TokenVerifier>) -> Self {
-        self.verifier = verifier;
-        self.signing_secret = None;
-        self
-    }
-
     /// HMAC secret for the demo's local token issuance.
+    #[cfg(feature = "demo")]
     pub fn with_signing_secret(mut self, secret: impl Into<String>) -> Self {
         self.signing_secret = Some(secret.into());
         self
     }
 
     /// Enable local app administration (demo token exchange / `create-app`).
+    #[cfg(feature = "demo")]
     pub fn with_admin_store(mut self, store: Arc<dyn AppStore>) -> Self {
         self.admin_apps = Some(store);
         self
     }
 
     /// Lifetime of tokens issued locally by the demo.
+    #[cfg(feature = "demo")]
     pub fn with_jwt_ttl(mut self, ttl: Duration) -> Self {
         self.jwt_ttl = ttl;
         self

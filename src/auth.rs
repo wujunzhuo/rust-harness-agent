@@ -8,19 +8,20 @@
 //! below exist for the standalone demo and tests.
 
 use std::fmt;
+#[cfg(any(feature = "demo", test))]
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use jsonwebtoken::{
-    Algorithm, DecodingKey, EncodingKey, Header, TokenData, Validation, decode, encode,
-};
+use jsonwebtoken::{Algorithm, DecodingKey, TokenData, Validation, decode};
+#[cfg(any(feature = "demo", test))]
+use jsonwebtoken::{EncodingKey, Header, encode};
 use serde::{Deserialize, Serialize};
 
 /// Minimum length of the configured signing secret. Short secrets make an
 /// offline brute force of the HMAC key practical.
 pub const MIN_SECRET_LEN: usize = 32;
 
-/// Secret used by in-memory/test `ServerCtx` instances. Production loads a
-/// persistent secret from `config.yaml` via [`crate::config::ServerConfig`].
+/// Secret used by the standalone demo's in-memory `ServerCtx`.
+#[cfg(feature = "demo")]
 pub const DEV_JWT_SECRET: &str = "harness-agent-dev-only-jwt-secret-0123456789";
 
 /// Claims carried by an access token. `sub` is the opaque tenant-side subject;
@@ -86,6 +87,7 @@ pub fn validate_secret(secret: &str) -> Result<(), AuthError> {
     }
 }
 
+#[cfg(any(feature = "demo", test))]
 fn now_secs() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -93,17 +95,22 @@ fn now_secs() -> i64 {
         .as_secs() as i64
 }
 
+#[cfg(feature = "demo")]
 fn encoding_key(secret: &str) -> Result<EncodingKey, AuthError> {
     validate_secret(secret)?;
     EncodingKey::from_secret(secret.as_bytes()).map_err(|_| AuthError::WeakSecret)
 }
 
+#[cfg(feature = "demo")]
 fn decoding_key(secret: &str) -> Result<DecodingKey, AuthError> {
     validate_secret(secret)?;
     DecodingKey::from_secret(secret.as_bytes()).map_err(|_| AuthError::WeakSecret)
 }
 
-/// Issue a long-lived (default one week) access token for `(app_id, subject)`.
+/// Issue a long-lived access token for `(app_id, subject)`.
+/// Only compiled for the standalone demo; production tokens come from the
+/// tenant service.
+#[cfg(feature = "demo")]
 pub fn issue_access_token(
     secret: &str,
     ttl: Duration,
@@ -130,6 +137,7 @@ pub fn issue_access_token(
     })
 }
 
+#[cfg(feature = "demo")]
 fn verification(secret: &str) -> Result<(DecodingKey, Validation), AuthError> {
     let mut validation = Validation::new(Algorithm::HS256);
     validation.leeway = 0;
@@ -151,7 +159,8 @@ fn map_decode_error(err: &jsonwebtoken::errors::Error) -> AuthError {
     }
 }
 
-/// Verify the signature and `exp` of an access token and return its claims.
+/// Verify an HMAC access token issued by the standalone demo.
+#[cfg(feature = "demo")]
 pub fn verify_access_token(
     secret: &str,
     access_token: &str,
@@ -179,11 +188,13 @@ pub trait TokenVerifier: Send + Sync {
 ///
 /// This is the only verifier that can also issue tokens. Production should
 /// use [`AsymmetricVerifier`] so the agent never holds a signing key.
+#[cfg(feature = "demo")]
 #[derive(Clone)]
 pub struct HmacVerifier {
     secret: String,
 }
 
+#[cfg(feature = "demo")]
 impl HmacVerifier {
     pub fn new(secret: impl Into<String>) -> Self {
         Self {
@@ -202,6 +213,7 @@ impl HmacVerifier {
     }
 }
 
+#[cfg(feature = "demo")]
 impl TokenVerifier for HmacVerifier {
     fn verify(&self, access_token: &str) -> Result<AccessTokenClaims, AuthError> {
         verify_access_token(&self.secret, access_token)

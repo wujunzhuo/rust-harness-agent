@@ -5,6 +5,7 @@
 //!
 
 pub mod agent;
+#[cfg(feature = "demo")]
 pub mod api;
 pub mod app;
 pub mod auth;

@@ -6,7 +6,7 @@
 
 - 三层命名空间：`app`（服务端租户）→ `subject`（租户的终端用户，对 Rust 透明的 opaque 身份）→ `session`（会话）
 - 身份与配置由租户自己的服务掌管：它用私钥签 JWT（sub / app_id / iss / aud），agent 只用公钥验签；每个 app 的 llm key 也只在租户服务端维护，agent 通过 `AppResolver` 按 app_id 读取，不落自己的 app 表
-- 部署时把本项目当库引用：实现一个 `AppResolver`（调租户服务的内部接口），注入 `AsymmetricVerifier` 和 session store，再调 `server::serve()`；`POST /api/access_token` 只用于 standalone demo，生产环境由租户服务自己签 token
+- 部署时把本项目当库引用并用 `default-features = false`：实现一个 `AppResolver`（调租户服务的内部接口），给 `ServerCtx::with_stores` 显式传入 `AsymmetricVerifier` 和 session store，再调 `server::serve()`。这样编译产物里没有 `api` 模块、HMAC 签发和本地 app 表，只有 ACP 和 `/health`；`POST /api/access_token` 只属于 standalone demo
 - standalone demo 仍用本地 SQLite app 表和 `create-app`；浏览器只拿 JWT 连接 ACP
 - 一条 WebSocket 可同时拥有多个 session；同一个 session 仍只允许一条连接占用
 - 会话按创建顺序展示；app 行的 `persistent_session` 是布尔值，默认 false（临时会话，内存存储、随连接断开清理），置 true 则会话持久化到 SQLite。远程导出/清理由外部任务处理，不在 agent 内实现

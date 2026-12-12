@@ -5,6 +5,13 @@ edition = "2024"
 description = "A minimal server-side agent speaking ACP (Agent Client Protocol) v1 over WebSocket"
 license = "MIT"
 
+[features]
+# The standalone demo's REST API, local app table and HMAC token issuance.
+# Deployment shims should build with `default-features = false` so none of it
+# is compiled into their binary.
+default = ["demo"]
+demo = []
+
 [dependencies]
 # Async trait objects for the Tool trait (object-safe async fn).
 async-trait = "0.1"

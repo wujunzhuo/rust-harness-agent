@@ -3,6 +3,10 @@
 //! Keeping this in the library lets a deployment depend on `harness-agent` as
 //! a crate, wire its own [`AppResolver`] and [`TokenVerifier`], and start the
 //! server without copying the router setup or changing this repository.
+//!
+//! The standalone demo's `/api/*` routes live behind the `demo` feature. A
+//! shim built with `default-features = false` gets only ACP and `/health`: no
+//! demo REST endpoints and no local token issuance are compiled into it.
 
 use std::error::Error;
 
@@ -10,12 +14,12 @@ use agent_client_protocol_http::{AcpHttpServer, CorsOptions, ServerOptions};
 use axum::Router;
 
 use crate::agent::{ServerCtx, build_agent};
-use crate::api;
 
-/// Serve ACP and the `/api/*` REST endpoints on `bind_addr` until Ctrl-C,
-/// then drain queued session writes before returning.
+/// Serve ACP on `bind_addr` until Ctrl-C, then drain queued session writes.
+///
+/// With the `demo` feature the `/api/*` REST router is merged in as well.
 pub async fn serve(ctx: ServerCtx, bind_addr: &str) -> Result<(), Box<dyn Error>> {
-    let acp_router = AcpHttpServer::new({
+    let app: Router = AcpHttpServer::new({
         let ctx = ctx.clone();
         move || build_agent(ctx.clone())
     })
@@ -26,7 +30,8 @@ pub async fn serve(ctx: ServerCtx, bind_addr: &str) -> Result<(), Box<dyn Error>
     )
     .into_router();
 
-    let app: Router = acp_router.merge(api::router(api::ApiState::from_ctx(
+    #[cfg(feature = "demo")]
+    let app = app.merge(crate::api::router(crate::api::ApiState::from_ctx(
         &ctx,
         reqwest::Client::new(),
     )));

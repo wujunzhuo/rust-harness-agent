@@ -10,14 +10,26 @@
 //! SQLite store, not a concern of this type.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use serde_json::Value;
+use tokio::time::sleep;
 
 use crate::store::{Result, SessionMeta, SessionStore, Snapshot, StoreError, StoredMessage};
 
 type Key = (String, String, String);
+
+/// Ephemeral sessions expire 12 hours after their last message was written.
+pub const DEFAULT_EPHEMERAL_SESSION_TTL: Duration = Duration::from_secs(12 * 60 * 60);
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
+}
 
 #[derive(Debug, Default)]
 struct MemorySession {
@@ -27,6 +39,8 @@ struct MemorySession {
     deleted_at: Option<i64>,
     /// Monotonic creation order, used by `list_sessions` instead of UUIDv7.
     created_order: u64,
+    /// Last message write (or creation for an empty session), Unix ms.
+    updated_at_ms: i64,
 }
 
 #[derive(Debug, Default)]
@@ -38,9 +52,16 @@ struct MemoryState {
 
 /// Session store whose contents disappear with the process or on owner
 /// disconnect. Cheap to clone: all clones share the same in-memory state.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct MemorySessionStore {
     state: Arc<Mutex<MemoryState>>,
+    ttl: Duration,
+}
+
+impl Default for MemorySessionStore {
+    fn default() -> Self {
+        Self::with_ttl(DEFAULT_EPHEMERAL_SESSION_TTL)
+    }
 }
 
 impl MemorySessionStore {
@@ -48,14 +69,50 @@ impl MemorySessionStore {
         Self::default()
     }
 
+    pub fn with_ttl(ttl: Duration) -> Self {
+        let store = Self {
+            state: Arc::new(Mutex::new(MemoryState::default())),
+            ttl,
+        };
+        // A background sweep frees inactive sessions without waiting for a
+        // request. Skip when constructed outside a Tokio runtime (e.g. tests).
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let sweeper = store.clone();
+            let period = (ttl / 2).max(Duration::from_secs(1));
+            handle.spawn(async move {
+                loop {
+                    sleep(period).await;
+                    drop(sweeper.lock());
+                }
+            });
+        }
+        store
+    }
+
+    /// Lock the state and drop sessions idle longer than the TTL.
+    fn lock(&self) -> MutexGuard<'_, MemoryState> {
+        let mut state = self.state.lock().unwrap();
+        let now = now_ms();
+        let ttl_ms = self.ttl.as_millis() as i64;
+        let expired: Vec<Key> = state
+            .sessions
+            .iter()
+            .filter(|(_, record)| now.saturating_sub(record.updated_at_ms) >= ttl_ms)
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in expired {
+            state.sessions.remove(&key);
+            state.messages.remove(&key);
+        }
+        state
+    }
+
     fn key(app: &str, subject: &str, session: &str) -> Key {
         (app.to_string(), subject.to_string(), session.to_string())
     }
 
-    fn live(state: &Mutex<MemoryState>, key: &Key) -> Result<bool> {
+    fn live(state: &MemoryState, key: &Key) -> Result<bool> {
         Ok(state
-            .lock()
-            .unwrap()
             .sessions
             .get(key)
             .is_some_and(|session| session.deleted_at.is_none()))
@@ -65,7 +122,7 @@ impl MemorySessionStore {
 #[async_trait]
 impl SessionStore for MemorySessionStore {
     async fn create(&self, app: &str, subject: &str, session: &str) -> Result<()> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.lock();
         let key = Self::key(app, subject, session);
         if !state.sessions.contains_key(&key) {
             let created_order = state.next_created_order;
@@ -75,6 +132,7 @@ impl SessionStore for MemorySessionStore {
                 MemorySession {
                     next_seq: 1,
                     created_order,
+                    updated_at_ms: now_ms(),
                     ..MemorySession::default()
                 },
             );
@@ -90,7 +148,7 @@ impl SessionStore for MemorySessionStore {
         session: &str,
         deleted_at_ms: i64,
     ) -> Result<bool> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.lock();
         let key = Self::key(app, subject, session);
         match state.sessions.get_mut(&key) {
             Some(record) if record.deleted_at.is_none() => {
@@ -108,7 +166,7 @@ impl SessionStore for MemorySessionStore {
         after: Option<&str>,
         limit: usize,
     ) -> Result<Vec<SessionMeta>> {
-        let state = self.state.lock().unwrap();
+        let state = self.lock();
         let mut rows: Vec<(u64, String)> = state
             .sessions
             .iter()
@@ -129,7 +187,7 @@ impl SessionStore for MemorySessionStore {
     }
 
     async fn allocate_turn(&self, app: &str, subject: &str, session: &str) -> Result<u64> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.lock();
         let key = Self::key(app, subject, session);
         let record = state
             .sessions
@@ -140,7 +198,7 @@ impl SessionStore for MemorySessionStore {
     }
 
     async fn allocate_seq(&self, app: &str, subject: &str, session: &str) -> Result<u64> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.lock();
         let key = Self::key(app, subject, session);
         let record = state
             .sessions
@@ -159,7 +217,7 @@ impl SessionStore for MemorySessionStore {
         json: &str,
     ) -> Result<()> {
         let value: Value = serde_json::from_str(json)?;
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.lock();
         let key = Self::key(app, subject, session);
         let record = state
             .sessions
@@ -170,7 +228,7 @@ impl SessionStore for MemorySessionStore {
     }
 
     async fn checkpoint(&self, app: &str, subject: &str, session: &str) -> Result<Option<Value>> {
-        let state = self.state.lock().unwrap();
+        let state = self.lock();
         let key = Self::key(app, subject, session);
         Ok(state
             .sessions
@@ -179,7 +237,7 @@ impl SessionStore for MemorySessionStore {
     }
 
     async fn exists(&self, app: &str, subject: &str, session: &str) -> Result<bool> {
-        Self::live(&self.state, &Self::key(app, subject, session))
+        Self::live(&self.lock(), &Self::key(app, subject, session))
     }
 
     async fn append(
@@ -189,9 +247,16 @@ impl SessionStore for MemorySessionStore {
         session: &str,
         message: &StoredMessage,
     ) -> Result<()> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.lock();
         let key = Self::key(app, subject, session);
-        state.messages.entry(key).or_default().push(message.clone());
+        state
+            .messages
+            .entry(key.clone())
+            .or_default()
+            .push(message.clone());
+        if let Some(record) = state.sessions.get_mut(&key) {
+            record.updated_at_ms = now_ms();
+        }
         Ok(())
     }
 
@@ -201,7 +266,7 @@ impl SessionStore for MemorySessionStore {
         subject: &str,
         session: &str,
     ) -> Result<Vec<StoredMessage>> {
-        let state = self.state.lock().unwrap();
+        let state = self.lock();
         let key = Self::key(app, subject, session);
         let mut messages = state.messages.get(&key).cloned().unwrap_or_default();
         messages.sort_by_key(|message| message.seq);
@@ -215,7 +280,7 @@ impl SessionStore for MemorySessionStore {
         session: &str,
         entries: Vec<(i64, u64, u8)>,
     ) -> Result<()> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.lock();
         let key = Self::key(app, subject, session);
         if let Some(messages) = state.messages.get_mut(&key) {
             for (seq, tokens, tokenizer) in entries {
@@ -235,7 +300,7 @@ impl SessionStore for MemorySessionStore {
         session: &str,
         mut messages: Vec<StoredMessage>,
     ) -> Result<bool> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.lock();
         let key = Self::key(app, subject, session);
         let Some(record) = state
             .sessions
@@ -249,12 +314,19 @@ impl SessionStore for MemorySessionStore {
         for (offset, message) in messages.iter_mut().enumerate() {
             message.seq = first_seq + offset as i64;
         }
-        state.messages.entry(key).or_default().extend(messages);
+        state
+            .messages
+            .entry(key.clone())
+            .or_default()
+            .extend(messages);
+        if let Some(record) = state.sessions.get_mut(&key) {
+            record.updated_at_ms = now_ms();
+        }
         Ok(true)
     }
 
     async fn snapshot(&self, app: &str, subject: &str, session: &str) -> Result<Option<Snapshot>> {
-        let state = self.state.lock().unwrap();
+        let state = self.lock();
         let key = Self::key(app, subject, session);
         let Some(record) = state
             .sessions
@@ -272,7 +344,7 @@ impl SessionStore for MemorySessionStore {
     }
 
     async fn remove_session(&self, app: &str, subject: &str, session: &str) -> Result<()> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.lock();
         let key = Self::key(app, subject, session);
         state.sessions.remove(&key);
         state.messages.remove(&key);
@@ -280,7 +352,7 @@ impl SessionStore for MemorySessionStore {
     }
 
     async fn close(&self) -> Result<()> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.lock();
         state.sessions.clear();
         state.messages.clear();
         Ok(())
@@ -390,6 +462,38 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn idle_ephemeral_session_expires() {
+        let store = MemorySessionStore::with_ttl(Duration::from_millis(80));
+        store.create("app", "subject", "s1").await.unwrap();
+        store
+            .append_batch("app", "subject", "s1", vec![message(1, Role::User, "q")])
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(!store.exists("app", "subject", "s1").await.unwrap());
+        assert!(
+            store
+                .snapshot("app", "subject", "s1")
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn message_write_refreshes_ephemeral_ttl() {
+        let store = MemorySessionStore::with_ttl(Duration::from_millis(120));
+        store.create("app", "subject", "s1").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        store
+            .append("app", "subject", "s1", &message(1, Role::User, "q"))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(store.exists("app", "subject", "s1").await.unwrap());
     }
 
     #[tokio::test]

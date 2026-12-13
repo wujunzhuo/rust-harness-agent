@@ -53,7 +53,7 @@ use crate::error::AgentError;
 use crate::execution::{ExecutionBackend, SubprocessBackend};
 use crate::llm::LlmClient;
 use crate::session::SessionRegistry;
-use crate::store::{AppResolver, SessionStore};
+use crate::store::{AppResolver, MemorySessionStore, SessionStore};
 use crate::tool::{EmptyToolFactory, ToolFactory, ToolRegistry};
 use crate::turn;
 
@@ -107,8 +107,27 @@ impl ServerCtx {
         limits: ServerLimits,
         verifier: Arc<dyn TokenVerifier>,
     ) -> Self {
+        Self::with_session_stores(
+            store,
+            sessions,
+            Arc::new(MemorySessionStore::new()),
+            limits,
+            verifier,
+        )
+    }
+
+    /// Like [`Self::with_stores`], but lets a deployment supply the ephemeral
+    /// session store (e.g. to clean up external per-session resources when an
+    /// owner disconnects).
+    pub fn with_session_stores(
+        store: Arc<dyn AppResolver>,
+        sessions: Arc<dyn SessionStore>,
+        memory_sessions: Arc<dyn SessionStore>,
+        limits: ServerLimits,
+        verifier: Arc<dyn TokenVerifier>,
+    ) -> Self {
         Self {
-            sessions: SessionRegistry::with_store(sessions),
+            sessions: SessionRegistry::with_stores(sessions, memory_sessions),
             limits,
             store,
             #[cfg(feature = "demo")]

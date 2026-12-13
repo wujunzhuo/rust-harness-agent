@@ -371,7 +371,7 @@ fn parse_model_window(body: &Value, model: &str) -> Option<usize> {
     let entry = data
         .iter()
         .find(|entry| entry.get("id").and_then(Value::as_str) == Some(model))
-        .or_else(|| (data.len() == 1).then_some(&data[0]))?;
+        .or_else(|| (data.len() == 1).then(|| &data[0]))?;
     let positive = |value: Option<&Value>| {
         value
             .and_then(Value::as_u64)
@@ -1066,6 +1066,7 @@ mod tests {
             parse_model_window(&json!({"data": [{"id": "x", "max_model_len": 0}]}), "x"),
             None
         );
+        assert_eq!(parse_model_window(&json!({"data": []}), "x"), None);
     }
 
     #[tokio::test]

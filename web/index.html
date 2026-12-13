@@ -967,7 +967,7 @@ async function attachToRecentOrCreate() {
 
 async function deleteSession(id) {
   if (!ws || ws.readyState !== 1) return;
-  if (!window.confirm("删除这个会话？该操作只标记删除，消息记录仍保留。")) return;
+  if (!window.confirm("确定删除这个会话？")) return;
   try {
     await request("session/delete", { sessionId: id });
   } catch (e) {

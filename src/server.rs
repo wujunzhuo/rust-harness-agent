@@ -15,11 +15,10 @@ use axum::Router;
 
 use crate::agent::{ServerCtx, build_agent};
 
-/// Serve ACP on `bind_addr` until Ctrl-C, then drain queued session writes.
-///
-/// With the `demo` feature the `/api/*` REST router is merged in as well.
-pub async fn serve(ctx: ServerCtx, bind_addr: &str) -> Result<(), Box<dyn Error>> {
-    let app: Router = AcpHttpServer::new({
+/// Build the ACP router (`/acp`, `/health`) so a deployment can merge its own
+/// routes into the same listener.
+pub fn build_router(ctx: ServerCtx) -> Router {
+    AcpHttpServer::new({
         let ctx = ctx.clone();
         move || build_agent(ctx.clone())
     })
@@ -28,7 +27,14 @@ pub async fn serve(ctx: ServerCtx, bind_addr: &str) -> Result<(), Box<dyn Error>
             .with_cors(CorsOptions::allow_any_origin())
             .with_health_endpoint(true),
     )
-    .into_router();
+    .into_router()
+}
+
+/// Serve ACP on `bind_addr` until Ctrl-C, then drain queued session writes.
+///
+/// With the `demo` feature the `/api/*` REST router is merged in as well.
+pub async fn serve(ctx: ServerCtx, bind_addr: &str) -> Result<(), Box<dyn Error>> {
+    let app: Router = build_router(ctx.clone());
 
     #[cfg(feature = "demo")]
     let app = app.merge(crate::api::router(crate::api::ApiState::from_ctx(

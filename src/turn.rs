@@ -187,11 +187,15 @@ pub async fn run_turn(
         )
         .await?;
     // Per-turn tool context: the app's tool registry and execution backend.
-    let ctx = AppContext::with_execution(
+    let mut ctx = AppContext::with_execution(
         bound.tools.clone(),
         bound.execution.clone(),
         bound.tool_semaphore.clone(),
     );
+    // Remote tools (e.g. MCP) scope per-session state with `_meta.session_id`.
+    // Without this, each backend invents its own session id and the harness
+    // cannot delete that state when the agent session ends.
+    ctx.session_id = session_id.to_string();
     let session_id = SessionId::from(session_id.to_string());
     let tool_specs = ctx.tools.openai_specs();
     // Tool definitions count against the model window too.

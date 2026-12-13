@@ -833,8 +833,9 @@ function handleUpdate(params) {
 async function ensureTitle(sid, firstMessage) {
   if (sessionTitles.has(sid)) return;
   const fallback = firstMessage.replace(/\s+/g, " ").slice(0, 24) || "新会话";
+  // Show a provisional title, but never persist it: a failed LLM call must
+  // be retried on the next load instead of freezing the fallback forever.
   sessionTitles.set(sid, fallback);
-  saveTab();
   renderSessionList();
   try {
     const prompt =
@@ -849,16 +850,19 @@ async function ensureTitle(sid, firstMessage) {
         max_completion_tokens: 64,
       }),
     });
-    if (!res.ok) return;
+    if (!res.ok) throw new Error("chat-completions failed: " + res.status);
     const data = await res.json();
     const title = String(data.choices?.[0]?.message?.content || "")
       .trim().replace(/^["'“”]+|["'“”]+$/g, "").replace(/\s+/g, " ").slice(0, 24);
-    if (title) {
-      sessionTitles.set(sid, title);
-      saveTab();
-      renderSessionList();
-    }
-  } catch (_) { /* keep the local fallback */ }
+    if (!title) throw new Error("empty title");
+    sessionTitles.set(sid, title);
+    saveTab();
+    renderSessionList();
+  } catch (_) {
+    // Drop the provisional title so the next load/prompt retries the LLM.
+    sessionTitles.delete(sid);
+    renderSessionList();
+  }
 }
 
 function maybeTitleFromHistory(s) {

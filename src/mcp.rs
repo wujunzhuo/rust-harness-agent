@@ -230,7 +230,7 @@ struct CachedEndpoint {
 /// Registers an MCP server's tools as local tools for each app.
 pub struct McpToolFactory {
     resolver: Arc<dyn EndpointResolver>,
-    cache: Arc<Mutex<HashMap<(String, String), CachedEndpoint>>>,
+    cache: Arc<Mutex<HashMap<(String, String, Vec<(String, String)>), CachedEndpoint>>>,
     ttl: Duration,
 }
 
@@ -248,7 +248,13 @@ impl McpToolFactory {
     }
 
     async fn cached(&self, endpoint: &McpEndpoint) -> Result<CachedEndpoint, String> {
-        let key = (endpoint.url.clone(), endpoint.token.clone());
+        // Headers can carry per-user identity (on-behalf-of), so they are part
+        // of the cache key: two users must never share an MCP client.
+        let key = (
+            endpoint.url.clone(),
+            endpoint.token.clone(),
+            endpoint.headers.clone(),
+        );
         if let Some(entry) = self.cache.lock().unwrap().get(&key)
             && entry.fetched.elapsed() < self.ttl
         {

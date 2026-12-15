@@ -137,9 +137,12 @@ pub struct LlmClient {
 }
 
 impl LlmClient {
-    /// Model name sent in chat-completions requests.
-    pub fn model(&self) -> &str {
-        &self.config.llm_model
+    /// Model name sent in chat-completions requests. `None` omits the field.
+    pub fn model(&self) -> Option<&str> {
+        self.config
+            .llm_model
+            .as_deref()
+            .filter(|model| !model.is_empty())
     }
 
     /// Discover this model's context window from the provider's `/models`
@@ -160,7 +163,7 @@ impl LlmClient {
         })
         .await
         .ok()??;
-        parse_model_window(&body, &self.config.llm_model)
+        parse_model_window(&body, self.model())
     }
 
     pub fn new(config: &AppConfig) -> Self {
@@ -260,12 +263,7 @@ impl LlmClient {
         tools: &[Value],
         max_completion_tokens: Option<u32>,
     ) -> Result<reqwest::Response, (AgentError, Option<Duration>)> {
-        let body = PromptBody::new(
-            &self.config.llm_model,
-            messages,
-            tools,
-            max_completion_tokens,
-        );
+        let body = PromptBody::new(self.model(), messages, tools, max_completion_tokens);
         let mut request = self
             .http
             .post(self.config.chat_completions_url())
@@ -365,12 +363,15 @@ impl LlmClient {
 
 /// Extract a positive context window from an OpenAI-compatible `/models`
 /// response. vLLM calls it `max_model_len`; compatible proxies may use
-/// `context_length`. The configured model wins; a lone entry is a safe fallback.
-fn parse_model_window(body: &Value, model: &str) -> Option<usize> {
+/// `context_length`. A configured model wins; with no model name, a lone entry
+/// is treated as the provider's default.
+fn parse_model_window(body: &Value, model: Option<&str>) -> Option<usize> {
     let data = body.get("data")?.as_array()?;
-    let entry = data
-        .iter()
-        .find(|entry| entry.get("id").and_then(Value::as_str) == Some(model))
+    let entry = model
+        .and_then(|model| {
+            data.iter()
+                .find(|entry| entry.get("id").and_then(Value::as_str) == Some(model))
+        })
         .or_else(|| (data.len() == 1).then(|| &data[0]))?;
     let positive = |value: Option<&Value>| {
         value
@@ -456,13 +457,20 @@ struct PromptBody {
 
 impl PromptBody {
     fn new(
-        model: &str,
+        model: Option<&str>,
         messages: Arc<Vec<ChatMessage>>,
         tools: &[Value],
         max_completion_tokens: Option<u32>,
     ) -> Self {
-        let model = serde_json::to_string(model).unwrap_or_else(|_| "\"\"".to_string());
-        let head = format!("{{\"model\":{model},\"messages\":[");
+        // Omitting `model` lets the provider choose; Vivgrid also supports
+        // backend-managed model selection this way.
+        let head = match model {
+            Some(model) => {
+                let model = serde_json::to_string(model).unwrap_or_else(|_| "\"\"".to_string());
+                format!("{{\"model\":{model},\"messages\":[")
+            }
+            None => "{\"messages\":[".to_string(),
+        };
         // Ask for the final usage chunk; providers that ignore or reject it
         // simply leave the turn without billed counts.
         let mut tail =
@@ -1004,7 +1012,7 @@ mod tests {
             ChatMessage::assistant("hi"),
         ];
         let tools = vec![json!({"type": "function", "function": {"name": "bash"}})];
-        let mut body = PromptBody::new("mock-model", messages.into(), &tools, Some(64));
+        let mut body = PromptBody::new(Some("mock-model"), messages.into(), &tools, Some(64));
         let mut bytes = Vec::new();
         while let Some(item) = body.next().await {
             bytes.extend_from_slice(&item.expect("body chunk"));
@@ -1016,6 +1024,19 @@ mod tests {
         assert_eq!(value["messages"].as_array().unwrap().len(), 3);
         assert_eq!(value["messages"][1]["content"], json!("hello"));
         assert_eq!(value["tools"][0]["function"]["name"], json!("bash"));
+    }
+
+    #[tokio::test]
+    async fn prompt_body_omits_model_when_provider_selects_it() {
+        let messages: Vec<ChatMessage> = vec![ChatMessage::user("hello")];
+        let mut body = PromptBody::new(None, messages.into(), &[], None);
+        let mut bytes = Vec::new();
+        while let Some(item) = body.next().await {
+            bytes.extend_from_slice(&item.expect("body chunk"));
+        }
+        let value: Value = serde_json::from_slice(&bytes).expect("valid JSON body");
+        assert!(value.get("model").is_none());
+        assert_eq!(value["stream"], json!(true));
     }
 
     #[test]
@@ -1060,13 +1081,27 @@ mod tests {
             {"id": "other", "max_model_len": 1_000},
             {"id": "test-model", "context_length": 4_096},
         ]});
-        assert_eq!(parse_model_window(&body, "test-model"), Some(4_096));
+        assert_eq!(parse_model_window(&body, Some("test-model")), Some(4_096));
         // A zero or missing value is not a usable window.
         assert_eq!(
-            parse_model_window(&json!({"data": [{"id": "x", "max_model_len": 0}]}), "x"),
+            parse_model_window(
+                &json!({"data": [{"id": "x", "max_model_len": 0}]}),
+                Some("x")
+            ),
             None
         );
-        assert_eq!(parse_model_window(&json!({"data": []}), "x"), None);
+        assert_eq!(parse_model_window(&json!({"data": []}), Some("x")), None);
+    }
+
+    #[test]
+    fn model_window_parsing_without_a_name_uses_a_single_entry() {
+        let one = json!({"data": [{"id": "auto", "max_model_len": 8_192}]});
+        assert_eq!(parse_model_window(&one, None), Some(8_192));
+        let many = json!({"data": [
+            {"id": "a", "max_model_len": 1_000},
+            {"id": "b", "max_model_len": 2_000}
+        ]});
+        assert_eq!(parse_model_window(&many, None), None);
     }
 
     #[tokio::test]
@@ -1113,7 +1148,7 @@ mod tests {
         let config = AppConfig {
             llm_base_url: base_url.into(),
             llm_api_key: String::new(),
-            llm_model: "test-model".into(),
+            llm_model: Some("test-model".into()),
             llm_timeout: Duration::from_secs(60),
             tool_timeout: Duration::from_secs(60),
             turn_timeout: Duration::from_secs(300),

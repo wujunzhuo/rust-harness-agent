@@ -168,7 +168,7 @@ pub async fn run_turn(
     // One absolute budget for the whole turn. Each phase (prompt assembly,
     // LLM calls, semaphore queue and tool execution) is capped by it.
     let turn_deadline = Instant::now() + bound.state.config.turn_timeout;
-    let request_model = bound.state.llm.model().to_string();
+    let request_model = bound.state.llm.model().map(str::to_string);
     // Provider-reported usage is per LLM call; a tool loop makes several.
     let mut usage_totals: Option<(u64, u64, u64)> = None;
     let mut reported_model: Option<String> = None;
@@ -183,7 +183,7 @@ pub async fn run_turn(
             session_id,
             turn_id,
             counted(ChatMessage::user(user_text), &counter),
-            Some(request_model.clone()),
+            request_model.clone(),
         )
         .await?;
     // Per-turn tool context: the app's tool registry and execution backend.
@@ -196,6 +196,9 @@ pub async fn run_turn(
     // Without this, each backend invents its own session id and the harness
     // cannot delete that state when the agent session ends.
     ctx.session_id = session_id.to_string();
+    // Tools may need the authenticated end-user id (e.g. to sign scoped
+    // credentials for per-user data access).
+    ctx.subject_id = bound.auth.subject_id.clone();
     let session_id = SessionId::from(session_id.to_string());
     let tool_specs = ctx.tools.openai_specs();
     // Tool definitions count against the model window too.
@@ -411,7 +414,7 @@ pub async fn run_turn(
                     ChatMessage::tool(&call.id, &call.name, format!("error: {message}"))
                 }
             };
-            batch.push((counted(message, &counter), Some(request_model.clone())));
+            batch.push((counted(message, &counter), request_model.clone()));
         }
         sessions
             .append_tool_batch(app_id, subject_id, &session_id.0, turn_id, batch)

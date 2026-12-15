@@ -124,7 +124,7 @@ async fn create_app(config: ServerConfig, args: CreateAppArgs) -> Result<(), Box
             id: app_id.clone(),
             api_key: api_key.clone(),
             llm_base_url: args.base_url,
-            llm_model: args.model,
+            llm_model: Some(args.model),
             llm_api_key: args.llm_api_key,
             system_prompt,
             context_model_window: args.model_window.map(|window| window as i64),

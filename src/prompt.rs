@@ -545,7 +545,7 @@ mod tests {
         let cfg = AppConfig {
             llm_base_url: "http://127.0.0.1:9/v1".into(),
             llm_api_key: String::new(),
-            llm_model: "test-model".into(),
+            llm_model: Some("test-model".into()),
             llm_timeout: Duration::from_secs(5),
             tool_timeout: Duration::from_secs(5),
             turn_timeout: Duration::from_secs(30),

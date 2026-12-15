@@ -191,8 +191,9 @@ pub struct AppConfig {
     /// Bearer token for the LLM API. Empty is allowed; calls then fail with
     /// an auth error mapped to a JSON-RPC error.
     pub llm_api_key: String,
-    /// Model name passed to the provider.
-    pub llm_model: String,
+    /// Model name passed to the provider. `None` omits the field so the
+    /// provider can select its own model.
+    pub llm_model: Option<String>,
     /// Overall deadline for one streaming LLM request.
     pub llm_timeout: Duration,
     /// Per-tool-call deadline: a call exceeding it (including time spent
@@ -302,7 +303,7 @@ jwtTtlSecs: 3600
         let cfg = AppConfig {
             llm_base_url: "https://example.com/v1/".into(),
             llm_api_key: String::new(),
-            llm_model: "test-model".into(),
+            llm_model: Some("test-model".into()),
             llm_timeout: Duration::from_secs(120),
             tool_timeout: Duration::from_secs(120),
             turn_timeout: Duration::from_secs(600),

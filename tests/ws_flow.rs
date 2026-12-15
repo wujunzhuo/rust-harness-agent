@@ -370,7 +370,7 @@ fn app_spec(id: &str, api_key: &str, base_url: &str) -> AppRow {
         id: id.into(),
         api_key: api_key.into(),
         llm_base_url: base_url.into(),
-        llm_model: "mock-model".into(),
+        llm_model: Some("mock-model".into()),
         llm_api_key: "test-key".into(),
         system_prompt: None,
         context_model_window: Some(32_768),
@@ -3004,9 +3004,17 @@ struct ExternalApps {
 
 #[async_trait::async_trait]
 impl harness_agent::store::AppResolver for ExternalApps {
-    async fn app_by_id(&self, id: &str) -> harness_agent::store::Result<Option<AppRow>> {
+    async fn app_by_id(
+        &self,
+        auth: &harness_agent::auth::AuthContext,
+    ) -> harness_agent::store::Result<Option<AppRow>> {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        Ok(self.row.lock().unwrap().clone().filter(|row| row.id == id))
+        Ok(self
+            .row
+            .lock()
+            .unwrap()
+            .clone()
+            .filter(|row| row.id == auth.app_id))
     }
 }
 
@@ -3096,7 +3104,7 @@ async fn external_resolver_and_public_key_tokens_work_end_to_end() {
             // No local API key: the deployment's service owns authentication.
             api_key: String::new(),
             llm_base_url,
-            llm_model: "mock-model".into(),
+            llm_model: Some("mock-model".into()),
             llm_api_key: "test-key".into(),
             system_prompt: None,
             context_model_window: Some(32_768),

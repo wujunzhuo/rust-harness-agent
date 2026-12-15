@@ -46,7 +46,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::app::{LoadedApp, load_by_id};
-use crate::auth::TokenVerifier;
+use crate::auth::{AuthContext, TokenVerifier};
 use crate::config::{AppConfig, ServerLimits};
 use crate::context::{ChatMessage, DEFAULT_MODEL_WINDOW, Role};
 use crate::error::AgentError;
@@ -178,7 +178,11 @@ impl ServerCtx {
         if !app.auto_window {
             return app.config.context.model_window;
         }
-        let key = format!("{}|{}", app.config.llm_base_url, app.config.llm_model);
+        let key = format!(
+            "{}|{}",
+            app.config.llm_base_url,
+            app.config.llm_model.as_deref().unwrap_or("")
+        );
         if let Some(window) = self.model_windows.lock().unwrap().get(&key).copied() {
             return window;
         }
@@ -191,7 +195,7 @@ impl ServerCtx {
             .saturating_add(app.config.context.safety_margin_tokens);
         let Some(window) = discovered.filter(|window| *window > reserved) else {
             tracing::warn!(
-                model = %app.config.llm_model,
+                model = %app.config.llm_model.as_deref().unwrap_or("(provider default)"),
                 "model window discovery failed; using the built-in default"
             );
             return DEFAULT_MODEL_WINDOW;
@@ -217,6 +221,8 @@ pub struct BoundApp {
     pub app_id: String,
     /// Opaque tenant-side identity from the access token's `sub` claim.
     pub subject_id: String,
+    /// Full verified context from the access token.
+    pub auth: AuthContext,
     /// Per-app LLM client + config.
     pub state: AppState,
     /// This connection's tool registry, shared across its sessions.
@@ -230,7 +236,7 @@ pub struct BoundApp {
 impl BoundApp {
     async fn from_loaded(
         loaded: &LoadedApp,
-        subject_id: &str,
+        auth: &AuthContext,
         execution: Arc<dyn ExecutionBackend>,
         tools: Arc<dyn ToolFactory>,
         tool_semaphore: Arc<tokio::sync::Semaphore>,
@@ -242,13 +248,15 @@ impl BoundApp {
         let registry = tools
             .build(&crate::tool::AppBinding {
                 app_id: loaded.id.clone(),
-                subject_id: subject_id.to_string(),
+                subject_id: auth.subject_id.clone(),
                 config: config.clone(),
+                auth: auth.clone(),
             })
             .await?;
         Ok(Self {
             app_id: loaded.id.clone(),
-            subject_id: subject_id.to_string(),
+            subject_id: auth.subject_id.clone(),
+            auth: auth.clone(),
             state: AppState {
                 llm: LlmClient::new(&config),
                 config,
@@ -516,10 +524,11 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
 
                 // Read just this app, so a broken tenant cannot block others.
                 // No cache: edits apply to the next connection without a restart.
+                let auth = AuthContext::from_claims(&claims);
                 let loaded = match load_by_id(
                     auth_server.store.as_ref(),
                     &auth_server.limits,
-                    &claims.app_id,
+                    &auth,
                 )
                 .await
                 {
@@ -555,7 +564,7 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
                 // await a remote catalog, and no lock may be held across it.
                 let bound = match BoundApp::from_loaded(
                     &loaded,
-                    &claims.sub,
+                    &auth,
                     auth_server.execution.clone(),
                     auth_server.tools.clone(),
                     auth_server.semaphore_for(&loaded),

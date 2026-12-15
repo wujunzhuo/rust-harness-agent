@@ -27,7 +27,7 @@ use serde_json::{Value, json};
 
 use crate::agent::ServerCtx;
 use crate::app::{load_by_api_key, load_by_id};
-use crate::auth::{TokenVerifier, issue_access_token};
+use crate::auth::{AuthContext, TokenVerifier, issue_access_token};
 use crate::config::ServerLimits;
 use crate::store::{AppResolver, AppStore};
 
@@ -116,13 +116,8 @@ async fn app_info(State(state): State<ApiState>, headers: HeaderMap) -> Response
         Ok(claims) => claims,
         Err(_) => return error(StatusCode::UNAUTHORIZED, "invalid_access_token"),
     };
-    let app = match load_by_id(
-        state.store.as_ref(),
-        &ServerLimits::default(),
-        &claims.app_id,
-    )
-    .await
-    {
+    let auth = AuthContext::from_claims(&claims);
+    let app = match load_by_id(state.store.as_ref(), &ServerLimits::default(), &auth).await {
         Ok(Some(app)) => app,
         Ok(None) => return error(StatusCode::UNAUTHORIZED, "unknown_app"),
         Err(err) => {
@@ -132,7 +127,7 @@ async fn app_info(State(state): State<ApiState>, headers: HeaderMap) -> Response
     };
     Json(AppInfoResponse {
         app_id: app.id,
-        model: app.config.llm_model.clone(),
+        model: app.config.llm_model.clone().unwrap_or_default(),
         context_model_window: (!app.auto_window).then_some(app.config.context.model_window),
         context_max_output_tokens: app.config.context.max_output_tokens,
     })
@@ -205,13 +200,8 @@ async fn chat_completion(
         Ok(claims) => claims,
         Err(_) => return error(StatusCode::UNAUTHORIZED, "invalid_access_token"),
     };
-    let app = match load_by_id(
-        state.store.as_ref(),
-        &ServerLimits::default(),
-        &claims.app_id,
-    )
-    .await
-    {
+    let auth = AuthContext::from_claims(&claims);
+    let app = match load_by_id(state.store.as_ref(), &ServerLimits::default(), &auth).await {
         Ok(Some(app)) => app,
         Ok(None) => return error(StatusCode::UNAUTHORIZED, "unknown_app"),
         Err(err) => {
@@ -230,8 +220,9 @@ async fn chat_completion(
                     .get("model")
                     .and_then(Value::as_str)
                     .is_none_or(str::is_empty)
+                && let Some(model) = app.config.llm_model.as_deref()
             {
-                object.insert("model".to_string(), json!(app.config.llm_model));
+                object.insert("model".to_string(), json!(model));
             }
             Bytes::from(serde_json::to_vec(&value).unwrap_or_else(|_| body.to_vec()))
         }

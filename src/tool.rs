@@ -15,9 +15,10 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use tokio::sync::Semaphore;
 
+use crate::auth::AuthContext;
 use crate::config::AppConfig;
 use crate::execution::{ExecutionBackend, SubprocessBackend};
 
@@ -30,6 +31,9 @@ pub struct AppBinding {
     pub app_id: String,
     pub subject_id: String,
     pub config: Arc<AppConfig>,
+    /// Full verified context: factories can use token-carried preferences
+    /// without a side channel, e.g. to sign per-user tool credentials.
+    pub auth: AuthContext,
 }
 
 /// Creates the tool set for one connection.
@@ -67,6 +71,11 @@ pub struct AppContext {
     /// Session this tool call belongs to. Remote backends use it to scope
     /// per-session state (e.g. MCP `_meta.session_id`).
     pub session_id: String,
+    /// Verified end-user id from the access token, available to every tool.
+    pub subject_id: String,
+    /// Extra `_meta` merged into MCP `tools/call` requests. Deployment-specific
+    /// keys must be namespaced to avoid colliding with reserved MCP metadata.
+    pub metadata: Map<String, Value>,
 }
 
 impl AppContext {
@@ -90,6 +99,8 @@ impl AppContext {
             execution,
             tool_semaphore,
             session_id: String::new(),
+            subject_id: String::new(),
+            metadata: Map::new(),
         }
     }
 }
@@ -243,7 +254,7 @@ mod tests {
             config: Arc::new(AppConfig {
                 llm_base_url: "http://127.0.0.1:9/v1".into(),
                 llm_api_key: String::new(),
-                llm_model: "m".into(),
+                llm_model: Some("m".into()),
                 llm_timeout: Duration::from_secs(120),
                 tool_timeout: Duration::from_secs(120),
                 turn_timeout: Duration::from_secs(600),
@@ -252,6 +263,12 @@ mod tests {
                 max_tool_iterations: 32,
                 max_concurrent_tool_calls: 4,
             }),
+            auth: AuthContext {
+                app_id: "app".into(),
+                subject_id: "subject".into(),
+                model: None,
+                llm_base_url: None,
+            },
         }
     }
 

@@ -16,6 +16,7 @@ use super::{
     AppResolver, AppRow, AppStore, Result, SessionMeta, SessionStore, Snapshot, StoreError,
     StoredMessage,
 };
+use crate::auth::AuthContext;
 use crate::context::{Role, ToolCallRequest};
 
 impl From<mpsc::error::SendError<Command>> for StoreError {
@@ -181,9 +182,9 @@ impl SqliteStore {
 
 #[async_trait]
 impl AppResolver for SqliteStore {
-    async fn app_by_id(&self, id: &str) -> Result<Option<AppRow>> {
+    async fn app_by_id(&self, auth: &AuthContext) -> Result<Option<AppRow>> {
         self.request(|reply| Command::AppById {
-            id: id.into(),
+            id: auth.app_id.clone(),
             reply,
         })
         .await
@@ -465,7 +466,7 @@ fn run(mut conn: Connection, mut rx: mpsc::Receiver<Command>) {
                             row.id,
                             row.api_key,
                             row.llm_base_url,
-                            row.llm_model,
+                            row.llm_model.unwrap_or_default(),
                             row.llm_api_key,
                             row.system_prompt,
                             row.context_model_window,
@@ -736,11 +737,13 @@ fn read_app_row(conn: &Connection, column: &str, value: &str) -> Result<Option<A
     );
     let mut stmt = conn.prepare(&sql)?;
     stmt.query_row([value], |row| {
+        // The schema keeps the column NOT NULL; an empty string means "no model".
+        let model: String = row.get(3)?;
         Ok(AppRow {
             id: row.get(0)?,
             api_key: row.get(1)?,
             llm_base_url: row.get(2)?,
-            llm_model: row.get(3)?,
+            llm_model: (!model.is_empty()).then_some(model),
             llm_api_key: row.get(4)?,
             system_prompt: row.get(5)?,
             context_model_window: row.get(6)?,
@@ -1168,7 +1171,7 @@ mod tests {
             id: "local".into(),
             api_key: "secret".into(),
             llm_base_url: "http://x/v1".into(),
-            llm_model: "m".into(),
+            llm_model: Some("m".into()),
             llm_api_key: "provider-key".into(),
             system_prompt: None,
             context_model_window: Some(32_768),
@@ -1180,10 +1183,19 @@ mod tests {
             store.insert_app(row.clone()).await.unwrap();
             store.close().await.unwrap();
         }
+        let auth = |app_id: &str| AuthContext {
+            app_id: app_id.into(),
+            subject_id: "subject".into(),
+            model: None,
+            llm_base_url: None,
+        };
         let store = SqliteStore::open(&path).unwrap();
-        assert_eq!(store.app_by_id("local").await.unwrap(), Some(row.clone()));
+        assert_eq!(
+            store.app_by_id(&auth("local")).await.unwrap(),
+            Some(row.clone())
+        );
         assert_eq!(store.app_by_api_key("secret").await.unwrap(), Some(row));
-        assert!(store.app_by_id("missing").await.unwrap().is_none());
+        assert!(store.app_by_id(&auth("missing")).await.unwrap().is_none());
         assert!(store.app_by_api_key("missing").await.unwrap().is_none());
         store.close().await.unwrap();
     }

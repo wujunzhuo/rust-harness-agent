@@ -153,6 +153,14 @@ impl Tool for McpTool {
         };
 
         let mut meta = RequestMetaObject::new();
+        // Deployment-supplied metadata first; reserved keys below win so a
+        // tool cannot spoof the session or subject identity.
+        for (key, value) in &ctx.metadata {
+            meta.insert(key.clone(), value.clone());
+        }
+        if !ctx.subject_id.is_empty() {
+            meta.insert("subject_id".to_string(), json!(ctx.subject_id));
+        }
         if !ctx.session_id.is_empty() {
             meta.insert("session_id".to_string(), json!(ctx.session_id));
         }
@@ -385,7 +393,7 @@ mod tests {
             config: Arc::new(crate::config::AppConfig {
                 llm_base_url: "http://127.0.0.1:9/v1".into(),
                 llm_api_key: String::new(),
-                llm_model: "m".into(),
+                llm_model: Some("m".into()),
                 llm_timeout: Duration::from_secs(5),
                 tool_timeout: Duration::from_secs(2),
                 turn_timeout: Duration::from_secs(10),
@@ -394,6 +402,12 @@ mod tests {
                 max_tool_iterations: 4,
                 max_concurrent_tool_calls: 2,
             }),
+            auth: crate::auth::AuthContext {
+                app_id: "app".into(),
+                subject_id: "subject".into(),
+                model: None,
+                llm_base_url: None,
+            },
         }
     }
 
@@ -404,6 +418,8 @@ mod tests {
             Arc::new(Semaphore::new(2)),
         );
         ctx.session_id = "session-1".into();
+        ctx.subject_id = "subject-1".into();
+        ctx.metadata.insert("acme/context".into(), json!("ctx-1"));
         ctx
     }
 
@@ -471,6 +487,8 @@ mod tests {
             .find(|request| request["method"] == "tools/call")
             .expect("tools/call was sent");
         assert_eq!(call["params"]["_meta"]["session_id"], json!("session-1"));
+        assert_eq!(call["params"]["_meta"]["subject_id"], json!("subject-1"));
+        assert_eq!(call["params"]["_meta"]["acme/context"], json!("ctx-1"));
     }
 
     #[tokio::test]

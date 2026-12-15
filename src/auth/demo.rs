@@ -54,6 +54,8 @@ pub fn issue_access_token(
         app_id: app_id.to_string(),
         iat,
         exp,
+        model: None,
+        llm_base_url: None,
     };
     let access_token =
         encode(&Header::new(Algorithm::HS256), &claims, &key).map_err(|_| AuthError::Sign)?;
@@ -155,6 +157,8 @@ mod tests {
             app_id: "app".into(),
             iat: now - 10,
             exp: now - 1,
+            model: None,
+            llm_base_url: None,
         };
         let token = encode(
             &Header::new(Algorithm::HS256),

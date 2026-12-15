@@ -21,6 +21,7 @@ use async_trait::async_trait;
 use serde_json::Value;
 use thiserror::Error;
 
+use crate::auth::AuthContext;
 use crate::context::{Role, ToolCallRequest};
 
 fn now_ms() -> i64 {
@@ -105,7 +106,8 @@ pub struct AppRow {
     pub id: String,
     pub api_key: String,
     pub llm_base_url: String,
-    pub llm_model: String,
+    /// `None` lets the LLM provider choose its own model.
+    pub llm_model: Option<String>,
     pub llm_api_key: String,
     /// NULL means use the built-in system prompt.
     pub system_prompt: Option<String>,
@@ -162,15 +164,15 @@ pub struct Snapshot {
 
 /// Read-side app lookup used on every authenticated request.
 ///
-/// The only app information the agent needs at runtime is the configuration
-/// for an already verified `app_id`. Keeping this trait to one method lets a
-/// deployment implement it as a thin adapter over its own service without
-/// exposing that service's data structures in this crate.
+/// The resolver receives the full verified [`AuthContext`], not just `app_id`,
+/// so a deployment can use token-carried preferences (model, LLM endpoint)
+/// without a side channel. This stays deployment-specific: the trait does not
+/// expose the deployment's data structures.
 #[async_trait]
 pub trait AppResolver: Send + Sync {
-    /// The app with the given stable id, if any. `None` means unknown or
-    /// disabled; the caller must reject the connection.
-    async fn app_by_id(&self, id: &str) -> Result<Option<AppRow>>;
+    /// Resolve the app for an authenticated connection. `None` means unknown
+    /// or disabled; the caller must reject the connection.
+    async fn app_by_id(&self, auth: &AuthContext) -> Result<Option<AppRow>>;
 }
 
 /// Local app administration for the standalone demo and tests.

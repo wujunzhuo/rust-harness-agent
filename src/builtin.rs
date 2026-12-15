@@ -207,7 +207,7 @@ mod tests {
             config: Arc::new(crate::config::AppConfig {
                 llm_base_url: "http://127.0.0.1:9/v1".into(),
                 llm_api_key: String::new(),
-                llm_model: "m".into(),
+                llm_model: Some("m".into()),
                 llm_timeout: std::time::Duration::from_secs(120),
                 tool_timeout: std::time::Duration::from_secs(120),
                 turn_timeout: std::time::Duration::from_secs(600),
@@ -216,6 +216,12 @@ mod tests {
                 max_tool_iterations: 32,
                 max_concurrent_tool_calls: 4,
             }),
+            auth: crate::auth::AuthContext {
+                app_id: "app".into(),
+                subject_id: "subject".into(),
+                model: None,
+                llm_base_url: None,
+            },
         };
         let first = BuiltinToolFactory.build(&binding).await.unwrap();
         assert!(first.get("bash").is_some());

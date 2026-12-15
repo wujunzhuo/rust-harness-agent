@@ -9,6 +9,7 @@
 //! ACP and REST requests. Validation is per row — one broken app cannot block
 //! any other tenant.
 
+use crate::auth::AuthContext;
 use crate::config::{AppConfig, DEFAULT_SYSTEM_PROMPT, ServerLimits};
 use crate::context::{ContextConfig, DEFAULT_MODEL_WINDOW};
 use crate::store::{AppResolver, AppRow, AppStore};
@@ -61,10 +62,10 @@ pub async fn load_by_api_key(
 pub async fn load_by_id(
     store: &dyn AppResolver,
     limits: &ServerLimits,
-    id: &str,
+    auth: &AuthContext,
 ) -> Result<Option<LoadedApp>, AppError> {
     let Some(row) = store
-        .app_by_id(id)
+        .app_by_id(auth)
         .await
         .map_err(|err| AppError::Storage(err.to_string()))?
     else {
@@ -88,13 +89,8 @@ fn from_row(row: AppRow, limits: &ServerLimits) -> Result<LoadedApp, AppError> {
             message: "llm_base_url must not be empty".into(),
         });
     }
-    if row.llm_model.trim().is_empty() {
-        return Err(AppError::Invalid {
-            app,
-            message: "llm_model must not be empty".into(),
-        });
-    }
-    let (model_window, auto_window) = match row.context_model_window {
+    let llm_model = row.llm_model.filter(|model| !model.trim().is_empty());
+    let (model_window, mut auto_window) = match row.context_model_window {
         Some(raw) => (
             usize::try_from(raw).map_err(|_| AppError::Invalid {
                 app: app.clone(),
@@ -106,6 +102,11 @@ fn from_row(row: AppRow, limits: &ServerLimits) -> Result<LoadedApp, AppError> {
         // the app is bound to a connection.
         None => (DEFAULT_MODEL_WINDOW, true),
     };
+    // Without a model name there is nothing to look up in the provider's
+    // catalog, so treat the window as auto-discovered (or defaulted).
+    if llm_model.is_none() {
+        auto_window = true;
+    }
     let max_output_tokens = i32::try_from(row.context_max_output_tokens)
         .ok()
         .filter(|&tokens| tokens > 0)
@@ -131,7 +132,7 @@ fn from_row(row: AppRow, limits: &ServerLimits) -> Result<LoadedApp, AppError> {
     let config = AppConfig {
         llm_base_url: row.llm_base_url,
         llm_api_key: row.llm_api_key,
-        llm_model: row.llm_model,
+        llm_model,
         llm_timeout: limits.llm_timeout,
         tool_timeout: limits.tool_timeout,
         turn_timeout: limits.turn_timeout,
@@ -177,6 +178,15 @@ pub enum AppError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn auth(id: &str) -> AuthContext {
+        AuthContext {
+            app_id: id.into(),
+            subject_id: "subject-1".into(),
+            model: None,
+            llm_base_url: None,
+        }
+    }
     use crate::context::DEFAULT_MODEL_WINDOW;
     use crate::llm_token::TokenizerKind;
     use crate::store::{AppStore, SqliteStore};
@@ -187,7 +197,7 @@ mod tests {
             id: id.into(),
             api_key: api_key.into(),
             llm_base_url: "http://127.0.0.1:9/v1".into(),
-            llm_model: "m".into(),
+            llm_model: Some("m".into()),
             llm_api_key: "provider-key".into(),
             system_prompt: None,
             context_model_window: Some(DEFAULT_MODEL_WINDOW as i64),
@@ -220,7 +230,7 @@ mod tests {
         assert_eq!(acme.id, "acme");
         assert_eq!(acme.api_key, "secret-a");
         assert_eq!(
-            load_by_id(store.as_ref(), &limits, "beta")
+            load_by_id(store.as_ref(), &limits, &auth("beta"))
                 .await
                 .unwrap()
                 .unwrap()
@@ -234,7 +244,7 @@ mod tests {
                 .is_none()
         );
         assert!(
-            load_by_id(store.as_ref(), &limits, "missing")
+            load_by_id(store.as_ref(), &limits, &auth("missing"))
                 .await
                 .unwrap()
                 .is_none()
@@ -242,7 +252,7 @@ mod tests {
 
         let config = acme.config;
         assert_eq!(config.llm_base_url, "http://127.0.0.1:9/v1");
-        assert_eq!(config.llm_model, "m");
+        assert_eq!(config.llm_model.as_deref(), Some("m"));
         assert_eq!(config.llm_api_key, "provider-key");
         assert_eq!(config.system_prompt, DEFAULT_SYSTEM_PROMPT);
         assert_eq!(config.max_tool_iterations, 32);
@@ -268,7 +278,7 @@ mod tests {
             "acme"
         );
         assert_eq!(
-            load_by_id(store.as_ref(), &limits, "acme")
+            load_by_id(store.as_ref(), &limits, &auth("acme"))
                 .await
                 .unwrap()
                 .unwrap()
@@ -276,7 +286,7 @@ mod tests {
             "acme"
         );
         assert!(matches!(
-            load_by_id(store.as_ref(), &limits, "broken").await,
+            load_by_id(store.as_ref(), &limits, &auth("broken")).await,
             Err(AppError::Invalid { .. })
         ));
         assert!(matches!(
@@ -291,7 +301,7 @@ mod tests {
         row.system_prompt = Some("Be terse.".into());
         row.context_model_window = Some(262_144);
         let store = store_with(vec![row]).await;
-        let app = load_by_id(store.as_ref(), &ServerLimits::default(), "acme")
+        let app = load_by_id(store.as_ref(), &ServerLimits::default(), &auth("acme"))
             .await
             .unwrap()
             .unwrap();
@@ -304,7 +314,7 @@ mod tests {
         let mut row = app_row("acme", "secret");
         row.context_model_window = None;
         let store = store_with(vec![row]).await;
-        let app = load_by_id(store.as_ref(), &ServerLimits::default(), "acme")
+        let app = load_by_id(store.as_ref(), &ServerLimits::default(), &auth("acme"))
             .await
             .unwrap()
             .unwrap();
@@ -317,7 +327,7 @@ mod tests {
         let mut row = app_row("acme", "secret");
         row.persistent_session = false;
         let store = store_with(vec![row]).await;
-        let app = load_by_id(store.as_ref(), &ServerLimits::default(), "acme")
+        let app = load_by_id(store.as_ref(), &ServerLimits::default(), &auth("acme"))
             .await
             .unwrap()
             .unwrap();
@@ -336,21 +346,28 @@ mod tests {
             load_by_api_key(store.as_ref(), &limits, "").await,
             Err(AppError::BadApiKey { .. })
         ));
-        assert!(load_by_id(store.as_ref(), &limits, "acme").await.is_ok());
+        assert!(
+            load_by_id(store.as_ref(), &limits, &auth("acme"))
+                .await
+                .is_ok()
+        );
 
         let mut row = app_row("acme", "secret");
-        row.llm_model = String::new();
+        // An absent model is valid: the provider selects one and the window
+        // becomes auto-discovered.
+        row.llm_model = None;
         let store = store_with(vec![row]).await;
-        assert!(matches!(
-            load_by_id(store.as_ref(), &limits, "acme").await,
-            Err(AppError::Invalid { .. })
-        ));
+        let loaded = load_by_id(store.as_ref(), &limits, &auth("acme"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(loaded.auto_window);
 
         let mut row = app_row("acme", "secret");
         row.context_model_window = Some(1_000);
         let store = store_with(vec![row]).await;
         assert!(matches!(
-            load_by_id(store.as_ref(), &limits, "acme").await,
+            load_by_id(store.as_ref(), &limits, &auth("acme")).await,
             Err(AppError::Invalid { .. })
         ));
     }

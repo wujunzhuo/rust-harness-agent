@@ -30,6 +30,34 @@ pub struct AccessTokenClaims {
     pub app_id: String,
     pub iat: i64,
     pub exp: i64,
+    /// Optional provider model. `None` lets the LLM server choose.
+    #[serde(default)]
+    pub model: Option<String>,
+    /// Optional per-tenant LLM endpoint. `None` uses the deployment default.
+    #[serde(default)]
+    pub llm_base_url: Option<String>,
+}
+
+/// Verified identity and per-connection preferences passed to app resolution,
+/// tool factories and endpoint resolvers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthContext {
+    pub app_id: String,
+    pub subject_id: String,
+    pub model: Option<String>,
+    pub llm_base_url: Option<String>,
+}
+
+impl AuthContext {
+    /// Build the connection context from a verified token.
+    pub fn from_claims(claims: &AccessTokenClaims) -> Self {
+        Self {
+            app_id: claims.app_id.clone(),
+            subject_id: claims.sub.clone(),
+            model: claims.model.clone(),
+            llm_base_url: claims.llm_base_url.clone(),
+        }
+    }
 }
 
 /// A freshly issued access token and its expiry (Unix seconds).
@@ -263,6 +291,8 @@ sQIDAQAB
                 app_id: "app-1".into(),
                 iat: now_secs(),
                 exp: now_secs() + 600,
+                model: Some("viv-fast".into()),
+                llm_base_url: None,
             },
             iss: "internal-service",
             aud: "harness-agent",

@@ -111,10 +111,6 @@ pub struct AppRow {
     pub llm_api_key: String,
     /// NULL means use the built-in system prompt.
     pub system_prompt: Option<String>,
-    /// NULL means discover the model window from the provider's `/models`
-    /// endpoint instead of storing a fixed value.
-    pub context_model_window: Option<i64>,
-    pub context_max_output_tokens: i64,
     /// Whether this app's sessions survive the owning connection. The
     /// platform maps `false` (the default) to an ephemeral store and `true`
     /// to persistent storage.

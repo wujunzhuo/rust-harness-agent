@@ -29,6 +29,7 @@ use crate::agent::ServerCtx;
 use crate::app::{load_by_api_key, load_by_id};
 use crate::auth::{AuthContext, TokenVerifier, issue_access_token};
 use crate::config::ServerLimits;
+use crate::model_limits::DefaultModelLimits;
 use crate::store::{AppResolver, AppStore};
 
 /// Maximum length of the opaque subject supplied by the tenant server.
@@ -117,7 +118,14 @@ async fn app_info(State(state): State<ApiState>, headers: HeaderMap) -> Response
         Err(_) => return error(StatusCode::UNAUTHORIZED, "invalid_access_token"),
     };
     let auth = AuthContext::from_claims(&claims);
-    let app = match load_by_id(state.store.as_ref(), &ServerLimits::default(), &auth).await {
+    let app = match load_by_id(
+        state.store.as_ref(),
+        &ServerLimits::default(),
+        &DefaultModelLimits,
+        &auth,
+    )
+    .await
+    {
         Ok(Some(app)) => app,
         Ok(None) => return error(StatusCode::UNAUTHORIZED, "unknown_app"),
         Err(err) => {
@@ -128,7 +136,7 @@ async fn app_info(State(state): State<ApiState>, headers: HeaderMap) -> Response
     Json(AppInfoResponse {
         app_id: app.id,
         model: app.config.llm_model.clone().unwrap_or_default(),
-        context_model_window: (!app.auto_window).then_some(app.config.context.model_window),
+        context_model_window: Some(app.config.context.model_window),
         context_max_output_tokens: app.config.context.max_output_tokens,
     })
     .into_response()
@@ -146,15 +154,21 @@ async fn access_token(State(state): State<ApiState>, Json(body): Json<IssueReque
     if body.app_key.is_empty() || body.subject.is_empty() || body.subject.len() > MAX_SUBJECT_LEN {
         return error(StatusCode::BAD_REQUEST, "invalid_request");
     }
-    let app =
-        match load_by_api_key(admin_apps.as_ref(), &ServerLimits::default(), &body.app_key).await {
-            Ok(Some(app)) => app,
-            Ok(None) => return error(StatusCode::UNAUTHORIZED, "invalid_app_key"),
-            Err(err) => {
-                tracing::error!(err = %err, "app lookup failed during access_token issue");
-                return error(StatusCode::INTERNAL_SERVER_ERROR, "apps_file_error");
-            }
-        };
+    let app = match load_by_api_key(
+        admin_apps.as_ref(),
+        &ServerLimits::default(),
+        &DefaultModelLimits,
+        &body.app_key,
+    )
+    .await
+    {
+        Ok(Some(app)) => app,
+        Ok(None) => return error(StatusCode::UNAUTHORIZED, "invalid_app_key"),
+        Err(err) => {
+            tracing::error!(err = %err, "app lookup failed during access_token issue");
+            return error(StatusCode::INTERNAL_SERVER_ERROR, "apps_file_error");
+        }
+    };
     let issued = match issue_access_token(signing_secret, state.jwt_ttl, &app.id, &body.subject) {
         Ok(issued) => issued,
         Err(err) => {
@@ -201,7 +215,14 @@ async fn chat_completion(
         Err(_) => return error(StatusCode::UNAUTHORIZED, "invalid_access_token"),
     };
     let auth = AuthContext::from_claims(&claims);
-    let app = match load_by_id(state.store.as_ref(), &ServerLimits::default(), &auth).await {
+    let app = match load_by_id(
+        state.store.as_ref(),
+        &ServerLimits::default(),
+        &DefaultModelLimits,
+        &auth,
+    )
+    .await
+    {
         Ok(Some(app)) => app,
         Ok(None) => return error(StatusCode::UNAUTHORIZED, "unknown_app"),
         Err(err) => {

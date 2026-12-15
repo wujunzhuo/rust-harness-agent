@@ -11,7 +11,8 @@
 
 use crate::auth::AuthContext;
 use crate::config::{AppConfig, DEFAULT_SYSTEM_PROMPT, ServerLimits};
-use crate::context::{ContextConfig, DEFAULT_MODEL_WINDOW};
+use crate::context::ContextConfig;
+use crate::model_limits::ModelLimits;
 use crate::store::{AppResolver, AppRow, AppStore};
 
 /// A validated app, ready to serve.
@@ -26,8 +27,6 @@ pub struct LoadedApp {
     /// window, `context.model_window` is a temporary default and the caller
     /// should discover the real value from the provider.
     pub config: AppConfig,
-    /// True when `context_model_window` was NULL in the database.
-    pub auto_window: bool,
     /// Whether this app's sessions should outlive the connection.
     pub persistent_session: bool,
 }
@@ -39,6 +38,7 @@ pub struct LoadedApp {
 pub async fn load_by_api_key(
     store: &dyn AppStore,
     limits: &ServerLimits,
+    model_limits: &dyn ModelLimits,
     api_key: &str,
 ) -> Result<Option<LoadedApp>, AppError> {
     let Some(row) = store
@@ -53,7 +53,7 @@ pub async fn load_by_api_key(
     if row.api_key.is_empty() {
         return Err(AppError::BadApiKey { app: row.id });
     }
-    Ok(Some(from_row(row, limits)?))
+    Ok(Some(from_row(row, limits, model_limits)?))
 }
 
 /// Read the app named by a verified access token.
@@ -62,6 +62,7 @@ pub async fn load_by_api_key(
 pub async fn load_by_id(
     store: &dyn AppResolver,
     limits: &ServerLimits,
+    model_limits: &dyn ModelLimits,
     auth: &AuthContext,
 ) -> Result<Option<LoadedApp>, AppError> {
     let Some(row) = store
@@ -71,11 +72,15 @@ pub async fn load_by_id(
     else {
         return Ok(None);
     };
-    Ok(Some(from_row(row, limits)?))
+    Ok(Some(from_row(row, limits, model_limits)?))
 }
 
 /// Validate and build one app. Failures are scoped to this single row.
-fn from_row(row: AppRow, limits: &ServerLimits) -> Result<LoadedApp, AppError> {
+fn from_row(
+    row: AppRow,
+    limits: &ServerLimits,
+    model_limits: &dyn ModelLimits,
+) -> Result<LoadedApp, AppError> {
     let app = row.id;
     if app.is_empty() {
         return Err(AppError::Invalid {
@@ -90,42 +95,14 @@ fn from_row(row: AppRow, limits: &ServerLimits) -> Result<LoadedApp, AppError> {
         });
     }
     let llm_model = row.llm_model.filter(|model| !model.trim().is_empty());
-    let (model_window, mut auto_window) = match row.context_model_window {
-        Some(raw) => (
-            usize::try_from(raw).map_err(|_| AppError::Invalid {
-                app: app.clone(),
-                message: "context_model_window must be positive".into(),
-            })?,
-            false,
-        ),
-        // A placeholder: the real window is fetched from the provider before
-        // the app is bound to a connection.
-        None => (DEFAULT_MODEL_WINDOW, true),
-    };
-    // Without a model name there is nothing to look up in the provider's
-    // catalog, so treat the window as auto-discovered (or defaulted).
-    if llm_model.is_none() {
-        auto_window = true;
-    }
-    let max_output_tokens = i32::try_from(row.context_max_output_tokens)
-        .ok()
-        .filter(|&tokens| tokens > 0)
-        .ok_or_else(|| AppError::Invalid {
-            app: app.clone(),
-            message: format!(
-                "context_max_output_tokens must be between 1 and {}",
-                i32::MAX
-            ),
-        })? as usize;
+    let (model_window, max_output_tokens) = model_limits.limits(llm_model.as_deref());
     let reserved = max_output_tokens.saturating_add(limits.safety_margin_tokens);
-    // With auto-discovery the placeholder is not the real window; the
-    // discovered value is checked against `reserved` when the app is bound.
-    if !auto_window && reserved >= model_window {
+    if reserved >= model_window {
         return Err(AppError::Invalid {
             app,
             message: format!(
-                "context_model_window ({model_window}) must exceed \
-                 context_max_output_tokens + safety margin ({reserved})"
+                "model context window ({model_window}) must exceed \
+                 max output tokens + safety margin ({reserved})"
             ),
         });
     }
@@ -159,7 +136,6 @@ fn from_row(row: AppRow, limits: &ServerLimits) -> Result<LoadedApp, AppError> {
         id: app,
         api_key: row.api_key,
         config,
-        auto_window,
         persistent_session: row.persistent_session,
     })
 }
@@ -189,6 +165,7 @@ mod tests {
     }
     use crate::context::DEFAULT_MODEL_WINDOW;
     use crate::llm_token::TokenizerKind;
+    use crate::model_limits::DefaultModelLimits;
     use crate::store::{AppStore, SqliteStore};
     use std::sync::Arc;
 
@@ -200,8 +177,6 @@ mod tests {
             llm_model: Some("m".into()),
             llm_api_key: "provider-key".into(),
             system_prompt: None,
-            context_model_window: Some(DEFAULT_MODEL_WINDOW as i64),
-            context_max_output_tokens: crate::context::DEFAULT_MAX_OUTPUT_TOKENS as i64,
             persistent_session: true,
         }
     }
@@ -223,14 +198,14 @@ mod tests {
         .await;
         let limits = ServerLimits::default();
 
-        let acme = load_by_api_key(store.as_ref(), &limits, "secret-a")
+        let acme = load_by_api_key(store.as_ref(), &limits, &DefaultModelLimits, "secret-a")
             .await
             .unwrap()
             .unwrap();
         assert_eq!(acme.id, "acme");
         assert_eq!(acme.api_key, "secret-a");
         assert_eq!(
-            load_by_id(store.as_ref(), &limits, &auth("beta"))
+            load_by_id(store.as_ref(), &limits, &DefaultModelLimits, &auth("beta"))
                 .await
                 .unwrap()
                 .unwrap()
@@ -238,16 +213,21 @@ mod tests {
             "beta"
         );
         assert!(
-            load_by_api_key(store.as_ref(), &limits, "secret-c")
+            load_by_api_key(store.as_ref(), &limits, &DefaultModelLimits, "secret-c")
                 .await
                 .unwrap()
                 .is_none()
         );
         assert!(
-            load_by_id(store.as_ref(), &limits, &auth("missing"))
-                .await
-                .unwrap()
-                .is_none()
+            load_by_id(
+                store.as_ref(),
+                &limits,
+                &DefaultModelLimits,
+                &auth("missing")
+            )
+            .await
+            .unwrap()
+            .is_none()
         );
 
         let config = acme.config;
@@ -270,7 +250,7 @@ mod tests {
         let limits = ServerLimits::default();
 
         assert_eq!(
-            load_by_api_key(store.as_ref(), &limits, "secret")
+            load_by_api_key(store.as_ref(), &limits, &DefaultModelLimits, "secret")
                 .await
                 .unwrap()
                 .unwrap()
@@ -278,7 +258,7 @@ mod tests {
             "acme"
         );
         assert_eq!(
-            load_by_id(store.as_ref(), &limits, &auth("acme"))
+            load_by_id(store.as_ref(), &limits, &DefaultModelLimits, &auth("acme"))
                 .await
                 .unwrap()
                 .unwrap()
@@ -286,40 +266,36 @@ mod tests {
             "acme"
         );
         assert!(matches!(
-            load_by_id(store.as_ref(), &limits, &auth("broken")).await,
+            load_by_id(
+                store.as_ref(),
+                &limits,
+                &DefaultModelLimits,
+                &auth("broken")
+            )
+            .await,
             Err(AppError::Invalid { .. })
         ));
         assert!(matches!(
-            load_by_api_key(store.as_ref(), &limits, "broken-key").await,
+            load_by_api_key(store.as_ref(), &limits, &DefaultModelLimits, "broken-key").await,
             Err(AppError::Invalid { .. })
         ));
     }
 
     #[tokio::test]
-    async fn custom_system_prompt_and_window_are_kept() {
+    async fn custom_system_prompt_is_kept() {
         let mut row = app_row("acme", "secret");
         row.system_prompt = Some("Be terse.".into());
-        row.context_model_window = Some(262_144);
         let store = store_with(vec![row]).await;
-        let app = load_by_id(store.as_ref(), &ServerLimits::default(), &auth("acme"))
-            .await
-            .unwrap()
-            .unwrap();
+        let app = load_by_id(
+            store.as_ref(),
+            &ServerLimits::default(),
+            &DefaultModelLimits,
+            &auth("acme"),
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert_eq!(app.config.system_prompt, "Be terse.");
-        assert_eq!(app.config.context.model_window, 262_144);
-    }
-
-    #[tokio::test]
-    async fn missing_window_uses_a_placeholder_and_is_marked_for_discovery() {
-        let mut row = app_row("acme", "secret");
-        row.context_model_window = None;
-        let store = store_with(vec![row]).await;
-        let app = load_by_id(store.as_ref(), &ServerLimits::default(), &auth("acme"))
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(app.auto_window);
-        assert_eq!(app.config.context.model_window, DEFAULT_MODEL_WINDOW);
     }
 
     #[tokio::test]
@@ -327,10 +303,15 @@ mod tests {
         let mut row = app_row("acme", "secret");
         row.persistent_session = false;
         let store = store_with(vec![row]).await;
-        let app = load_by_id(store.as_ref(), &ServerLimits::default(), &auth("acme"))
-            .await
-            .unwrap()
-            .unwrap();
+        let app = load_by_id(
+            store.as_ref(),
+            &ServerLimits::default(),
+            &DefaultModelLimits,
+            &auth("acme"),
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert!(!app.persistent_session);
     }
 
@@ -343,11 +324,11 @@ mod tests {
         // API keys are only relevant on the demo's exchange path. An external
         // resolver may leave the field empty when loading by id.
         assert!(matches!(
-            load_by_api_key(store.as_ref(), &limits, "").await,
+            load_by_api_key(store.as_ref(), &limits, &DefaultModelLimits, "").await,
             Err(AppError::BadApiKey { .. })
         ));
         assert!(
-            load_by_id(store.as_ref(), &limits, &auth("acme"))
+            load_by_id(store.as_ref(), &limits, &DefaultModelLimits, &auth("acme"))
                 .await
                 .is_ok()
         );
@@ -357,19 +338,35 @@ mod tests {
         // becomes auto-discovered.
         row.llm_model = None;
         let store = store_with(vec![row]).await;
-        let loaded = load_by_id(store.as_ref(), &limits, &auth("acme"))
+        let loaded = load_by_id(store.as_ref(), &limits, &DefaultModelLimits, &auth("acme"))
             .await
             .unwrap()
             .unwrap();
-        assert!(loaded.auto_window);
+        assert_eq!(loaded.config.context.model_window, DEFAULT_MODEL_WINDOW);
+    }
 
-        let mut row = app_row("acme", "secret");
-        row.context_model_window = Some(1_000);
-        let store = store_with(vec![row]).await;
-        assert!(matches!(
-            load_by_id(store.as_ref(), &limits, &auth("acme")).await,
-            Err(AppError::Invalid { .. })
-        ));
+    struct FixedLimits;
+
+    impl ModelLimits for FixedLimits {
+        fn limits(&self, _model: Option<&str>) -> (usize, usize) {
+            (65_536, 4_096)
+        }
+    }
+
+    #[tokio::test]
+    async fn injected_model_limits_are_used() {
+        let store = store_with(vec![app_row("acme", "secret")]).await;
+        let app = load_by_id(
+            store.as_ref(),
+            &ServerLimits::default(),
+            &FixedLimits,
+            &auth("acme"),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(app.config.context.model_window, 65_536);
+        assert_eq!(app.config.context.max_output_tokens, 4_096);
     }
 
     #[tokio::test]

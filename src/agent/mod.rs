@@ -24,7 +24,6 @@ mod demo;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
@@ -48,10 +47,11 @@ use uuid::Uuid;
 use crate::app::{LoadedApp, load_by_id};
 use crate::auth::{AuthContext, TokenVerifier};
 use crate::config::{AppConfig, ServerLimits};
-use crate::context::{ChatMessage, DEFAULT_MODEL_WINDOW, Role};
+use crate::context::{ChatMessage, Role};
 use crate::error::AgentError;
 use crate::execution::{ExecutionBackend, SubprocessBackend};
 use crate::llm::LlmClient;
+use crate::model_limits::{DefaultModelLimits, ModelLimits};
 use crate::session::SessionRegistry;
 use crate::store::{AppResolver, MemorySessionStore, SessionStore};
 use crate::tool::{EmptyToolFactory, ToolFactory, ToolRegistry};
@@ -85,9 +85,9 @@ pub struct ServerCtx {
     pub tools: Arc<dyn ToolFactory>,
     /// Shared semaphore registry keyed by app id.
     tool_semaphores: AppSemaphoreRegistry,
-    /// Discovered model windows, keyed by (base URL, model). Filled lazily so
-    /// `/models` is queried once per provider, not once per connection.
-    model_windows: Arc<Mutex<HashMap<String, usize>>>,
+    /// Context/output limits per model. Deployments can inject a lookup table;
+    /// the default is a conservative 128K/4K.
+    pub model_limits: Arc<dyn ModelLimits>,
     /// Verifies access tokens presented by clients. Production uses a public
     /// key; the standalone demo uses HMAC with a shared secret.
     pub verifier: Arc<dyn TokenVerifier>,
@@ -135,7 +135,7 @@ impl ServerCtx {
             execution: Arc::new(SubprocessBackend),
             tools: Arc::new(EmptyToolFactory),
             tool_semaphores: Arc::new(Mutex::new(HashMap::new())),
-            model_windows: Arc::new(Mutex::new(HashMap::new())),
+            model_limits: Arc::new(DefaultModelLimits),
             verifier,
         }
     }
@@ -149,6 +149,13 @@ impl ServerCtx {
     /// per authenticated connection so registries stay isolated.
     pub fn with_tool_factory(mut self, factory: Arc<dyn ToolFactory>) -> Self {
         self.tools = factory;
+        self
+    }
+
+    /// Inject per-model context/output limits. Without this, every model gets
+    /// the conservative default (128K context, 4K output).
+    pub fn with_model_limits(mut self, limits: Arc<dyn ModelLimits>) -> Self {
+        self.model_limits = limits;
         self
     }
 
@@ -169,39 +176,6 @@ impl ServerCtx {
                 semaphore
             }
         }
-    }
-
-    /// Effective context window for a freshly loaded app. Rows without a
-    /// stored window are discovered from the provider and cached; a failed
-    /// discovery falls back to the built-in default and is retried later.
-    async fn model_window_for(&self, app: &LoadedApp) -> usize {
-        if !app.auto_window {
-            return app.config.context.model_window;
-        }
-        let key = format!(
-            "{}|{}",
-            app.config.llm_base_url,
-            app.config.llm_model.as_deref().unwrap_or("")
-        );
-        if let Some(window) = self.model_windows.lock().unwrap().get(&key).copied() {
-            return window;
-        }
-        let client = LlmClient::new(&app.config);
-        let discovered = client.discover_model_window(Duration::from_secs(3)).await;
-        let reserved = app
-            .config
-            .context
-            .max_output_tokens
-            .saturating_add(app.config.context.safety_margin_tokens);
-        let Some(window) = discovered.filter(|window| *window > reserved) else {
-            tracing::warn!(
-                model = %app.config.llm_model.as_deref().unwrap_or("(provider default)"),
-                "model window discovery failed; using the built-in default"
-            );
-            return DEFAULT_MODEL_WINDOW;
-        };
-        self.model_windows.lock().unwrap().insert(key, window);
-        window
     }
 }
 
@@ -240,11 +214,8 @@ impl BoundApp {
         execution: Arc<dyn ExecutionBackend>,
         tools: Arc<dyn ToolFactory>,
         tool_semaphore: Arc<tokio::sync::Semaphore>,
-        model_window: usize,
     ) -> Result<Self, String> {
-        let mut resolved = loaded.config.clone();
-        resolved.context.model_window = model_window;
-        let config = Arc::new(resolved);
+        let config = Arc::new(loaded.config.clone());
         let registry = tools
             .build(&crate::tool::AppBinding {
                 app_id: loaded.id.clone(),
@@ -528,6 +499,7 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
                 let loaded = match load_by_id(
                     auth_server.store.as_ref(),
                     &auth_server.limits,
+                    auth_server.model_limits.as_ref(),
                     &auth,
                 )
                 .await
@@ -556,10 +528,6 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
                     .sessions
                     .set_persistent_session(&loaded.id, loaded.persistent_session);
 
-                // Discovery may await the provider; do it before taking the
-                // binding lock so the guard is never held across an await.
-                let model_window = auth_server.model_window_for(&loaded).await;
-
                 // Build before taking the binding lock: assembling tools may
                 // await a remote catalog, and no lock may be held across it.
                 let bound = match BoundApp::from_loaded(
@@ -568,7 +536,6 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
                     auth_server.execution.clone(),
                     auth_server.tools.clone(),
                     auth_server.semaphore_for(&loaded),
-                    model_window,
                 )
                 .await
                 {

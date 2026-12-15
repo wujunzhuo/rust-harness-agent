@@ -221,11 +221,6 @@ impl AppConfig {
             self.llm_base_url.trim_end_matches('/')
         )
     }
-
-    /// OpenAI-compatible model-list endpoint, used to discover `max_model_len`.
-    pub fn models_url(&self) -> String {
-        format!("{}/models", self.llm_base_url.trim_end_matches('/'))
-    }
 }
 
 #[cfg(test)]
@@ -316,6 +311,5 @@ jwtTtlSecs: 3600
             cfg.chat_completions_url(),
             "https://example.com/v1/chat/completions"
         );
-        assert_eq!(cfg.models_url(), "https://example.com/v1/models");
     }
 }

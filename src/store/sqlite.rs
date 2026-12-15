@@ -409,8 +409,6 @@ fn init_schema(conn: &Connection) -> Result<()> {
              llm_model TEXT NOT NULL,
              llm_api_key TEXT NOT NULL,
              system_prompt TEXT,
-             context_model_window INTEGER,
-             context_max_output_tokens INTEGER NOT NULL,
              persistent_session INTEGER NOT NULL DEFAULT 0
          );
          CREATE TABLE IF NOT EXISTS session (
@@ -459,9 +457,8 @@ fn run(mut conn: Connection, mut rx: mpsc::Receiver<Command>) {
                 let result = conn
                     .execute(
                         "INSERT INTO app(id, api_key, llm_base_url, llm_model, llm_api_key,
-                                          system_prompt, context_model_window,
-                                          context_max_output_tokens, persistent_session)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                                         system_prompt, persistent_session)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                         params![
                             row.id,
                             row.api_key,
@@ -469,8 +466,6 @@ fn run(mut conn: Connection, mut rx: mpsc::Receiver<Command>) {
                             row.llm_model.unwrap_or_default(),
                             row.llm_api_key,
                             row.system_prompt,
-                            row.context_model_window,
-                            row.context_max_output_tokens,
                             row.persistent_session,
                         ],
                     )
@@ -732,7 +727,7 @@ fn run(mut conn: Connection, mut rx: mpsc::Receiver<Command>) {
 fn read_app_row(conn: &Connection, column: &str, value: &str) -> Result<Option<AppRow>> {
     let sql = format!(
         "SELECT id, api_key, llm_base_url, llm_model, llm_api_key,
-                system_prompt, context_model_window, context_max_output_tokens, persistent_session
+                 system_prompt, persistent_session
          FROM app WHERE {column} = ?1"
     );
     let mut stmt = conn.prepare(&sql)?;
@@ -746,9 +741,7 @@ fn read_app_row(conn: &Connection, column: &str, value: &str) -> Result<Option<A
             llm_model: (!model.is_empty()).then_some(model),
             llm_api_key: row.get(4)?,
             system_prompt: row.get(5)?,
-            context_model_window: row.get(6)?,
-            context_max_output_tokens: row.get(7)?,
-            persistent_session: row.get(8)?,
+            persistent_session: row.get(6)?,
         })
     })
     .optional()
@@ -1174,8 +1167,6 @@ mod tests {
             llm_model: Some("m".into()),
             llm_api_key: "provider-key".into(),
             system_prompt: None,
-            context_model_window: Some(32_768),
-            context_max_output_tokens: 4_096,
             persistent_session: true,
         };
         {

@@ -111,8 +111,16 @@ struct MockLlm {
     auth_headers: Arc<Mutex<Vec<Option<String>>>>,
     /// Scripted responses, consumed one per request.
     script: Arc<Mutex<VecDeque<Scripted>>>,
-    /// Number of `GET /v1/models` requests received.
-    model_requests: Arc<AtomicUsize>,
+}
+
+/// Small limits for context-compression tests.
+#[derive(Clone)]
+struct TinyModelLimits;
+
+impl harness_agent::model_limits::ModelLimits for TinyModelLimits {
+    fn limits(&self, _model: Option<&str>) -> (usize, usize) {
+        (4_096, 768)
+    }
 }
 
 async fn chat_completions(
@@ -373,8 +381,6 @@ fn app_spec(id: &str, api_key: &str, base_url: &str) -> AppRow {
         llm_model: Some("mock-model".into()),
         llm_api_key: "test-key".into(),
         system_prompt: None,
-        context_model_window: Some(32_768),
-        context_max_output_tokens: 4_096,
         persistent_session: true,
     }
 }
@@ -420,11 +426,9 @@ async fn start_mock_llm(script: Vec<Scripted>) -> (String, MockLlm) {
         requests: Arc::new(Mutex::new(Vec::new())),
         auth_headers: Arc::new(Mutex::new(Vec::new())),
         script: Arc::new(Mutex::new(script.into())),
-        model_requests: Arc::new(AtomicUsize::new(0)),
     };
     let app = Router::new()
         .route("/v1/chat/completions", post(chat_completions))
-        .route("/v1/models", axum::routing::get(models))
         .with_state(mock.clone());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -432,17 +436,6 @@ async fn start_mock_llm(script: Vec<Scripted>) -> (String, MockLlm) {
         axum::serve(listener, app).await.unwrap();
     });
     (format!("http://{addr}/v1"), mock)
-}
-
-/// Model-list endpoint used for context-window discovery in tests.
-async fn models(State(mock): State<MockLlm>) -> Response {
-    mock.model_requests.fetch_add(1, Ordering::SeqCst);
-    Response::builder()
-        .header("content-type", "application/json")
-        .body(Body::from(
-            r#"{"object":"list","data":[{"id":"mock-model","max_model_len":8192}]}"#,
-        ))
-        .unwrap()
 }
 
 /// ACP server with a specific SQLite store, for restart-recovery tests.
@@ -1717,9 +1710,7 @@ async fn context_compression_retries_a_truncated_summary_and_reuses_the_checkpoi
         },
     ])
     .await;
-    let mut spec = app_spec("test", TEST_API_KEY, &llm_base_url);
-    spec.context_model_window = Some(4_096);
-    spec.context_max_output_tokens = 768;
+    let spec = app_spec("test", TEST_API_KEY, &llm_base_url);
     let store = SqliteStore::memory();
     seed_apps(store.as_ref(), vec![spec]).await;
     let limits = ServerLimits {
@@ -1731,7 +1722,9 @@ async fn context_compression_retries_a_truncated_summary_and_reuses_the_checkpoi
         summary_max_tokens: 100,
         ..ServerLimits::default()
     };
-    let ws_url = start_acp_server_with_limits(store.clone(), limits).await;
+    let server = ServerCtx::with_store_and_limits(store.clone(), limits)
+        .with_model_limits(Arc::new(TinyModelLimits));
+    let ws_url = spawn_acp_server(server).await;
     let env = TestEnv { ws_url, mock };
 
     connect_collecting(&env.ws_url, |cx, _updates| {
@@ -2437,59 +2430,6 @@ async fn session_load_replays_tool_calls_and_their_results() {
 
 #[serial]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn missing_model_window_is_discovered_from_models_endpoint() {
-    let (llm_base_url, mock) = start_mock_llm(vec![Scripted::Text {
-        chunks: vec!["ok".into()],
-        chunk_delay_ms: 0,
-    }])
-    .await;
-    let store = SqliteStore::memory();
-    let mut app = app_spec("test", TEST_API_KEY, &llm_base_url);
-    // No stored window: it must be discovered from /v1/models at authenticate.
-    app.context_model_window = None;
-    seed_apps(store.as_ref(), vec![app]).await;
-    let ws_url = start_acp_server(store).await;
-
-    connect_collecting(&ws_url, |cx, _updates| {
-        Box::pin(async move {
-            initialize_and_authenticate(&cx, TEST_API_KEY).await;
-            let session = cx
-                .send_request(NewSessionRequest::new(std::env::temp_dir()))
-                .block_task()
-                .await
-                .unwrap();
-            // The mock reports 8192 tokens. A 9000-token turn would fit the
-            // 128K fallback but must overflow with the discovered window.
-            let error = cx
-                .send_request(PromptRequest::new(
-                    session.session_id,
-                    vec![text_block(&"word ".repeat(9_000))],
-                ))
-                .block_task()
-                .await
-                .unwrap_err();
-            let data = error.data.as_ref().expect("error carries data");
-            assert_eq!(data["reason"], json!("context_overflow"));
-            Ok(())
-        })
-    })
-    .await;
-
-    assert_eq!(mock.model_requests.load(Ordering::SeqCst), 1);
-
-    // A second connection reuses the cached discovery result.
-    connect_collecting(&ws_url, |cx, _updates| {
-        Box::pin(async move {
-            initialize_and_authenticate(&cx, TEST_API_KEY).await;
-            Ok(())
-        })
-    })
-    .await;
-    assert_eq!(mock.model_requests.load(Ordering::SeqCst), 1);
-}
-
-#[serial]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn session_load_is_rejected_while_another_connection_holds_it() {
     let env = start_test_env(vec![Scripted::Text {
         chunks: vec!["answer".into()],
@@ -2752,31 +2692,8 @@ async fn app_info_endpoint_returns_app_table_settings() {
     let body: Value = response.json().await.unwrap();
     assert_eq!(body["app_id"], json!("test"));
     assert_eq!(body["model"], json!("mock-model"));
-    assert_eq!(body["context_model_window"], json!(32_768));
+    assert_eq!(body["context_model_window"], json!(131_072));
     assert_eq!(body["context_max_output_tokens"], json!(4_096));
-}
-
-#[serial]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn app_info_reports_an_auto_window_as_null() {
-    let (llm_base_url, _mock) = start_mock_llm(vec![]).await;
-    let store = SqliteStore::memory();
-    let mut app = app_spec("test", TEST_API_KEY, &llm_base_url);
-    app.context_model_window = None;
-    seed_apps(store.as_ref(), vec![app]).await;
-    let ws_url = start_acp_server(store).await;
-    let http_base = ws_url.replacen("ws://", "http://", 1);
-
-    let response = reqwest::Client::new()
-        .get(format!("{http_base}/api/app"))
-        .bearer_auth(access_token_for(TEST_API_KEY))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), reqwest::StatusCode::OK);
-    let body: Value = response.json().await.unwrap();
-    assert_eq!(body["model"], json!("mock-model"));
-    assert!(body["context_model_window"].is_null());
 }
 
 #[serial]
@@ -3107,8 +3024,6 @@ async fn external_resolver_and_public_key_tokens_work_end_to_end() {
             llm_model: Some("mock-model".into()),
             llm_api_key: "test-key".into(),
             system_prompt: None,
-            context_model_window: Some(32_768),
-            context_max_output_tokens: 4_096,
             persistent_session: true,
         }))),
         calls: Arc::new(AtomicUsize::new(0)),

@@ -52,13 +52,6 @@ struct CreateAppArgs {
     /// Read the system prompt from a file; otherwise use the built-in prompt.
     #[arg(long)]
     system_prompt_file: Option<PathBuf>,
-    /// Model context window in tokens. Omit to discover it from the provider's
-    /// `/models` endpoint (falls back to the built-in default).
-    #[arg(long)]
-    model_window: Option<usize>,
-    /// Tokens reserved for the reply.
-    #[arg(long, default_value_t = harness_agent::context::DEFAULT_MAX_OUTPUT_TOKENS)]
-    max_output_tokens: usize,
     /// Keep this app's sessions across disconnects and restarts.
     /// Without it, sessions are ephemeral and die with the connection.
     #[arg(long)]
@@ -88,20 +81,6 @@ async fn create_app(config: ServerConfig, args: CreateAppArgs) -> Result<(), Box
     if args.model.trim().is_empty() || args.base_url.trim().is_empty() {
         return Err("model and base URL must not be empty".into());
     }
-    if args.max_output_tokens == 0 || i32::try_from(args.max_output_tokens).is_err() {
-        return Err(format!("max output tokens must be between 1 and {}", i32::MAX).into());
-    }
-    if let Some(model_window) = args.model_window {
-        let reserved = args
-            .max_output_tokens
-            .saturating_add(harness_agent::context::DEFAULT_SAFETY_MARGIN_TOKENS);
-        if reserved >= model_window {
-            return Err(format!(
-                "model window ({model_window}) must exceed max output tokens + safety margin ({reserved})"
-            )
-            .into());
-        }
-    }
     let system_prompt = match args.system_prompt_file {
         Some(path) => Some(std::fs::read_to_string(path)?),
         None => None,
@@ -127,8 +106,6 @@ async fn create_app(config: ServerConfig, args: CreateAppArgs) -> Result<(), Box
             llm_model: Some(args.model),
             llm_api_key: args.llm_api_key,
             system_prompt,
-            context_model_window: args.model_window.map(|window| window as i64),
-            context_max_output_tokens: args.max_output_tokens as i64,
             persistent_session: args.persistent_session,
         })
         .await?;
@@ -178,8 +155,6 @@ mod tests {
             Some(Commands::CreateApp(args)) => {
                 assert_eq!(args.model, "viv-fast");
                 assert_eq!(args.base_url, DEFAULT_BASE_URL);
-                // No stored window: discover it from the provider.
-                assert_eq!(args.model_window, None);
                 assert!(!args.persistent_session);
             }
             other => panic!("expected create-app: {other:?}"),
@@ -190,13 +165,6 @@ mod tests {
         assert!(matches!(
             cli.command,
             Some(Commands::CreateApp(args)) if args.model == "other-model"
-        ));
-
-        let cli = Cli::try_parse_from(["harness-agent", "create-app", "--model-window", "65536"])
-            .unwrap();
-        assert!(matches!(
-            cli.command,
-            Some(Commands::CreateApp(args)) if args.model_window == Some(65_536)
         ));
 
         let cli =

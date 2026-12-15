@@ -192,7 +192,7 @@ pub trait SessionStore: Send + Sync {
     async fn create(&self, app: &str, subject: &str, session: &str) -> Result<()>;
 
     /// Soft-delete a session. Returns whether a live row was marked.
-    async fn soft_delete_session(
+    async fn delete_session(
         &self,
         app: &str,
         subject: &str,
@@ -279,4 +279,292 @@ pub trait SessionStore: Send + Sync {
 
     /// Drain queued writes and release resources.
     async fn close(&self) -> Result<()>;
+}
+
+/// Delegation helper for wrappers that want to override only a few
+/// [`SessionStore`] methods (e.g. sandbox cleanup on delete).
+///
+/// Implement `inner_store()` plus the methods you need to customize; every
+/// other method forwards to the inner store through the blanket [`SessionStore`]
+/// implementation below. This is Rust's answer to "inherit MemorySessionStore":
+/// composition plus a trait, with no per-method boilerplate in the wrapper.
+///
+/// When overriding a method that still needs the inner behavior, call
+/// `self.inner_store().method(...)` directly. Calling the delegate method
+/// itself would dispatch back into the override and recurse.
+#[async_trait]
+pub trait SessionStoreDelegate: Send + Sync {
+    /// The store that handles all non-overridden methods.
+    fn inner_store(&self) -> &dyn SessionStore;
+
+    async fn create(&self, app: &str, subject: &str, session: &str) -> Result<()> {
+        self.inner_store().create(app, subject, session).await
+    }
+
+    async fn delete_session(
+        &self,
+        app: &str,
+        subject: &str,
+        session: &str,
+        deleted_at_ms: i64,
+    ) -> Result<bool> {
+        self.inner_store()
+            .delete_session(app, subject, session, deleted_at_ms)
+            .await
+    }
+
+    async fn list_sessions(
+        &self,
+        app: &str,
+        subject: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<SessionMeta>> {
+        self.inner_store()
+            .list_sessions(app, subject, after, limit)
+            .await
+    }
+
+    async fn allocate_turn(&self, app: &str, subject: &str, session: &str) -> Result<u64> {
+        self.inner_store()
+            .allocate_turn(app, subject, session)
+            .await
+    }
+
+    async fn allocate_seq(&self, app: &str, subject: &str, session: &str) -> Result<u64> {
+        self.inner_store().allocate_seq(app, subject, session).await
+    }
+
+    async fn set_checkpoint(
+        &self,
+        app: &str,
+        subject: &str,
+        session: &str,
+        json: &str,
+    ) -> Result<()> {
+        self.inner_store()
+            .set_checkpoint(app, subject, session, json)
+            .await
+    }
+
+    async fn checkpoint(&self, app: &str, subject: &str, session: &str) -> Result<Option<Value>> {
+        self.inner_store().checkpoint(app, subject, session).await
+    }
+
+    async fn exists(&self, app: &str, subject: &str, session: &str) -> Result<bool> {
+        self.inner_store().exists(app, subject, session).await
+    }
+
+    async fn append(
+        &self,
+        app: &str,
+        subject: &str,
+        session: &str,
+        message: &StoredMessage,
+    ) -> Result<()> {
+        self.inner_store()
+            .append(app, subject, session, message)
+            .await
+    }
+
+    async fn list_by_session(
+        &self,
+        app: &str,
+        subject: &str,
+        session: &str,
+    ) -> Result<Vec<StoredMessage>> {
+        self.inner_store()
+            .list_by_session(app, subject, session)
+            .await
+    }
+
+    async fn update_token_counts(
+        &self,
+        app: &str,
+        subject: &str,
+        session: &str,
+        entries: Vec<(i64, u64, u8)>,
+    ) -> Result<()> {
+        self.inner_store()
+            .update_token_counts(app, subject, session, entries)
+            .await
+    }
+
+    async fn append_batch(
+        &self,
+        app: &str,
+        subject: &str,
+        session: &str,
+        messages: Vec<StoredMessage>,
+    ) -> Result<bool> {
+        self.inner_store()
+            .append_batch(app, subject, session, messages)
+            .await
+    }
+
+    async fn snapshot(&self, app: &str, subject: &str, session: &str) -> Result<Option<Snapshot>> {
+        self.inner_store().snapshot(app, subject, session).await
+    }
+
+    async fn remove_session(&self, app: &str, subject: &str, session: &str) -> Result<()> {
+        self.inner_store()
+            .remove_session(app, subject, session)
+            .await
+    }
+
+    async fn close(&self) -> Result<()> {
+        self.inner_store().close().await
+    }
+}
+
+#[async_trait]
+impl<T: SessionStoreDelegate> SessionStore for T {
+    async fn create(&self, app: &str, subject: &str, session: &str) -> Result<()> {
+        SessionStoreDelegate::create(self, app, subject, session).await
+    }
+
+    async fn delete_session(
+        &self,
+        app: &str,
+        subject: &str,
+        session: &str,
+        deleted_at_ms: i64,
+    ) -> Result<bool> {
+        SessionStoreDelegate::delete_session(self, app, subject, session, deleted_at_ms).await
+    }
+
+    async fn list_sessions(
+        &self,
+        app: &str,
+        subject: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<SessionMeta>> {
+        SessionStoreDelegate::list_sessions(self, app, subject, after, limit).await
+    }
+
+    async fn allocate_turn(&self, app: &str, subject: &str, session: &str) -> Result<u64> {
+        SessionStoreDelegate::allocate_turn(self, app, subject, session).await
+    }
+
+    async fn allocate_seq(&self, app: &str, subject: &str, session: &str) -> Result<u64> {
+        SessionStoreDelegate::allocate_seq(self, app, subject, session).await
+    }
+
+    async fn set_checkpoint(
+        &self,
+        app: &str,
+        subject: &str,
+        session: &str,
+        json: &str,
+    ) -> Result<()> {
+        SessionStoreDelegate::set_checkpoint(self, app, subject, session, json).await
+    }
+
+    async fn checkpoint(&self, app: &str, subject: &str, session: &str) -> Result<Option<Value>> {
+        SessionStoreDelegate::checkpoint(self, app, subject, session).await
+    }
+
+    async fn exists(&self, app: &str, subject: &str, session: &str) -> Result<bool> {
+        SessionStoreDelegate::exists(self, app, subject, session).await
+    }
+
+    async fn append(
+        &self,
+        app: &str,
+        subject: &str,
+        session: &str,
+        message: &StoredMessage,
+    ) -> Result<()> {
+        SessionStoreDelegate::append(self, app, subject, session, message).await
+    }
+
+    async fn list_by_session(
+        &self,
+        app: &str,
+        subject: &str,
+        session: &str,
+    ) -> Result<Vec<StoredMessage>> {
+        SessionStoreDelegate::list_by_session(self, app, subject, session).await
+    }
+
+    async fn update_token_counts(
+        &self,
+        app: &str,
+        subject: &str,
+        session: &str,
+        entries: Vec<(i64, u64, u8)>,
+    ) -> Result<()> {
+        SessionStoreDelegate::update_token_counts(self, app, subject, session, entries).await
+    }
+
+    async fn append_batch(
+        &self,
+        app: &str,
+        subject: &str,
+        session: &str,
+        messages: Vec<StoredMessage>,
+    ) -> Result<bool> {
+        SessionStoreDelegate::append_batch(self, app, subject, session, messages).await
+    }
+
+    async fn snapshot(&self, app: &str, subject: &str, session: &str) -> Result<Option<Snapshot>> {
+        SessionStoreDelegate::snapshot(self, app, subject, session).await
+    }
+
+    async fn remove_session(&self, app: &str, subject: &str, session: &str) -> Result<()> {
+        SessionStoreDelegate::remove_session(self, app, subject, session).await
+    }
+
+    async fn close(&self) -> Result<()> {
+        SessionStoreDelegate::close(self).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingWrapper {
+        inner: MemorySessionStore,
+        removes: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl SessionStoreDelegate for CountingWrapper {
+        fn inner_store(&self) -> &dyn SessionStore {
+            &self.inner
+        }
+
+        async fn remove_session(&self, app: &str, subject: &str, session: &str) -> Result<()> {
+            self.removes.fetch_add(1, Ordering::SeqCst);
+            // Call the inner store directly; calling the delegate method here
+            // would recurse into this override.
+            self.inner_store()
+                .remove_session(app, subject, session)
+                .await
+        }
+    }
+
+    #[tokio::test]
+    async fn delegate_forwards_unoverridden_methods_and_runs_overrides() {
+        let removes = Arc::new(AtomicUsize::new(0));
+        let wrapper = CountingWrapper {
+            inner: MemorySessionStore::new(),
+            removes: removes.clone(),
+        };
+        let store: &dyn SessionStore = &wrapper;
+
+        store.create("app", "subject", "session").await.unwrap();
+        assert!(store.exists("app", "subject", "session").await.unwrap());
+        store
+            .remove_session("app", "subject", "session")
+            .await
+            .unwrap();
+
+        assert_eq!(removes.load(Ordering::SeqCst), 1);
+        assert!(!store.exists("app", "subject", "session").await.unwrap());
+    }
 }

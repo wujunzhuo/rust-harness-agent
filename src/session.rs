@@ -384,7 +384,7 @@ impl SessionRegistry {
         }
         let deleted = self
             .store_for(app_id)
-            .soft_delete_session(app_id, subject_id, session_id, now_millis())
+            .delete_session(app_id, subject_id, session_id, now_millis())
             .await
             .map_err(|err| SessionError::Storage(err.to_string()))?;
         if deleted {

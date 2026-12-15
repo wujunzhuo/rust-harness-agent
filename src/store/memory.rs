@@ -141,7 +141,7 @@ impl SessionStore for MemorySessionStore {
         Ok(())
     }
 
-    async fn soft_delete_session(
+    async fn delete_session(
         &self,
         app: &str,
         subject: &str,
@@ -439,7 +439,7 @@ mod tests {
 
         assert!(
             store
-                .soft_delete_session("app", "subject", "s2", 1)
+                .delete_session("app", "subject", "s2", 1)
                 .await
                 .unwrap()
         );

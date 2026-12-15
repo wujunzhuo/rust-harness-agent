@@ -219,7 +219,7 @@ impl SessionStore for SqliteStore {
         .await
     }
 
-    async fn soft_delete_session(
+    async fn delete_session(
         &self,
         app: &str,
         subject: &str,
@@ -973,12 +973,7 @@ mod tests {
                 .all(|message| message.tokens.is_none())
         );
         assert_eq!(snapshot.checkpoint, Some(serde_json::json!({})));
-        assert!(
-            store
-                .soft_delete_session(APP, SUBJECT, "s1", 1)
-                .await
-                .unwrap()
-        );
+        assert!(store.delete_session(APP, SUBJECT, "s1", 1).await.unwrap());
         assert!(store.snapshot(APP, SUBJECT, "s1").await.unwrap().is_none());
         store.close().await.unwrap();
     }
@@ -1075,14 +1070,14 @@ mod tests {
         assert!(store.exists(APP, SUBJECT, "s1").await.unwrap());
         assert!(
             store
-                .soft_delete_session(APP, SUBJECT, "s1", 2_000)
+                .delete_session(APP, SUBJECT, "s1", 2_000)
                 .await
                 .unwrap()
         );
         assert!(!store.exists(APP, SUBJECT, "s1").await.unwrap());
         assert!(
             !store
-                .soft_delete_session(APP, SUBJECT, "s1", 3_000)
+                .delete_session(APP, SUBJECT, "s1", 3_000)
                 .await
                 .unwrap()
         );

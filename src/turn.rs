@@ -196,6 +196,9 @@ pub async fn run_turn(
     // Without this, each backend invents its own session id and the harness
     // cannot delete that state when the agent session ends.
     ctx.session_id = session_id.to_string();
+    // Deployment-specific `_meta` is computed from the verified auth context
+    // at authenticate time; the model cannot supply or alter these values.
+    ctx.metadata = bound.metadata.clone();
     // Tools may need the authenticated end-user id (e.g. to sign scoped
     // credentials for per-user data access).
     ctx.subject_id = bound.auth.subject_id.clone();

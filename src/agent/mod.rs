@@ -40,7 +40,7 @@ use agent_client_protocol::v1::schema::{
 use agent_client_protocol::{
     Agent, Client, ConnectTo, on_receive_notification, on_receive_request,
 };
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -69,6 +69,11 @@ const LIST_SESSIONS_PAGE_SIZE: usize = 100;
 /// Per-app shared tool concurrency limiter.
 type AppSemaphoreRegistry = Arc<Mutex<HashMap<String, (usize, Arc<tokio::sync::Semaphore>)>>>;
 
+/// Builds deployment-specific MCP `_meta` for one authenticated connection.
+/// Keys must be namespaced (e.g. `acme/context`) because reserved keys such as
+/// `subject_id` and `session_id` are written by the engine itself.
+pub type ToolMetadataProvider = Arc<dyn Fn(&AuthContext) -> Map<String, Value> + Send + Sync>;
+
 /// Process-level state shared by every connection's agent component.
 #[derive(Clone)]
 pub struct ServerCtx {
@@ -83,6 +88,9 @@ pub struct ServerCtx {
     pub execution: Arc<dyn ExecutionBackend>,
     /// Factory for each connection's tool set.
     pub tools: Arc<dyn ToolFactory>,
+    /// Deployment-specific MCP metadata, built once per connection from the
+    /// verified auth context. Defaults to empty.
+    pub tool_metadata: ToolMetadataProvider,
     /// Shared semaphore registry keyed by app id.
     tool_semaphores: AppSemaphoreRegistry,
     /// Context/output limits per model. Deployments can inject a lookup table;
@@ -134,6 +142,7 @@ impl ServerCtx {
             demo: demo::DemoState::new(),
             execution: Arc::new(SubprocessBackend),
             tools: Arc::new(EmptyToolFactory),
+            tool_metadata: Arc::new(|_| Map::new()),
             tool_semaphores: Arc::new(Mutex::new(HashMap::new())),
             model_limits: Arc::new(DefaultModelLimits),
             verifier,
@@ -149,6 +158,14 @@ impl ServerCtx {
     /// per authenticated connection so registries stay isolated.
     pub fn with_tool_factory(mut self, factory: Arc<dyn ToolFactory>) -> Self {
         self.tools = factory;
+        self
+    }
+
+    /// Add deployment-specific `_meta` to every MCP tool call made by this
+    /// connection. Called once at `authenticate` with the verified context, so
+    /// the model cannot supply or alter these values.
+    pub fn with_tool_metadata(mut self, provider: ToolMetadataProvider) -> Self {
+        self.tool_metadata = provider;
         self
     }
 
@@ -191,6 +208,8 @@ pub struct AppState {
 /// The app and subject a connection is bound to, resolved at `authenticate`.
 #[derive(Clone)]
 pub struct BoundApp {
+    /// Deployment-specific MCP `_meta` for this connection.
+    pub metadata: Map<String, Value>,
     /// Tenant id; namespaces this connection's sessions.
     pub app_id: String,
     /// Opaque tenant-side identity from the access token's `sub` claim.
@@ -214,6 +233,7 @@ impl BoundApp {
         execution: Arc<dyn ExecutionBackend>,
         tools: Arc<dyn ToolFactory>,
         tool_semaphore: Arc<tokio::sync::Semaphore>,
+        metadata: Map<String, Value>,
     ) -> Result<Self, String> {
         let config = Arc::new(loaded.config.clone());
         let registry = tools
@@ -225,6 +245,7 @@ impl BoundApp {
             })
             .await?;
         Ok(Self {
+            metadata,
             app_id: loaded.id.clone(),
             subject_id: auth.subject_id.clone(),
             auth: auth.clone(),
@@ -536,6 +557,7 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
                     auth_server.execution.clone(),
                     auth_server.tools.clone(),
                     auth_server.semaphore_for(&loaded),
+                    (auth_server.tool_metadata)(&auth),
                 )
                 .await
                 {

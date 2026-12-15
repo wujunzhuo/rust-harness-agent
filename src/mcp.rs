@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use axum::http::{HeaderName, HeaderValue};
 use rmcp::{
     ClientLifecycleMode, ClientServiceExt,
     model::{
@@ -32,6 +33,10 @@ pub struct McpEndpoint {
     pub url: String,
     /// Raw bearer token. `rmcp` adds the `Bearer ` prefix itself.
     pub token: String,
+    /// Extra HTTP headers sent with every MCP request, e.g. a trusted
+    /// on-behalf-of header for a server-to-server credential. Names and values
+    /// are validated when the client connects; invalid ones fail the endpoint.
+    pub headers: Vec<(String, String)>,
 }
 
 /// Resolves the MCP endpoint for an app. Deployments implement this by
@@ -84,8 +89,17 @@ struct McpClient {
 
 impl McpClient {
     async fn connect(endpoint: &McpEndpoint) -> Result<Self, String> {
+        let mut custom_headers = HashMap::new();
+        for (name, value) in &endpoint.headers {
+            let name = HeaderName::from_bytes(name.as_bytes())
+                .map_err(|err| format!("invalid MCP header name {name}: {err}"))?;
+            let value = HeaderValue::from_str(value)
+                .map_err(|err| format!("invalid MCP header value for {name}: {err}"))?;
+            custom_headers.insert(name, value);
+        }
         let config = StreamableHttpClientTransportConfig::with_uri(endpoint.url.clone())
-            .auth_header(endpoint.token.clone());
+            .auth_header(endpoint.token.clone())
+            .custom_headers(custom_headers);
         let transport = StreamableHttpClientTransport::from_config(config);
         let service = ClientConfig::new(
             ClientCapabilities::default(),
@@ -273,6 +287,24 @@ impl ToolFactory for McpToolFactory {
 mod tests {
     use super::*;
     use axum::Json;
+
+    #[tokio::test]
+    async fn invalid_custom_header_fails_before_connecting() {
+        let endpoint = McpEndpoint {
+            url: "http://127.0.0.1:1/mcp".into(),
+            token: "token".into(),
+            headers: vec![("bad header".into(), "value".into())],
+        };
+        let err = match McpClient::connect(&endpoint).await {
+            Ok(_) => panic!("invalid header name should fail before connecting"),
+            Err(err) => err,
+        };
+        assert!(
+            err.contains("invalid MCP header name"),
+            "unexpected error: {err}"
+        );
+    }
+
     use axum::extract::State;
     use axum::http::HeaderMap;
     use axum::response::{IntoResponse, Response};
@@ -436,6 +468,7 @@ mod tests {
                 Ok(McpEndpoint {
                     url: self.url.clone(),
                     token: "secret".into(),
+                    headers: vec![],
                 })
             } else {
                 Err(format!("unknown app {}", app.app_id))
@@ -459,6 +492,7 @@ mod tests {
                 Ok(McpEndpoint {
                     url: url.clone(),
                     token: "secret".into(),
+                    headers: vec![],
                 })
             }),
             Duration::from_secs(60),
@@ -499,6 +533,7 @@ mod tests {
                 Ok(McpEndpoint {
                     url: url.clone(),
                     token: "secret".into(),
+                    headers: vec![],
                 })
             }),
             Duration::from_secs(60),
@@ -534,6 +569,7 @@ mod tests {
                 Ok(McpEndpoint {
                     url: url.clone(),
                     token: "secret".into(),
+                    headers: vec![],
                 })
             }),
             Duration::from_secs(60),

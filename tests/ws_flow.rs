@@ -3316,6 +3316,7 @@ async fn mcp_tools_are_advertised_and_results_fed_back() {
             Ok(harness_agent::mcp::McpEndpoint {
                 url: mcp_url.clone(),
                 token: "secret".into(),
+                headers: vec![],
             })
         },
     ));

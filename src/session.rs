@@ -247,7 +247,13 @@ impl SessionRegistry {
             .map_err(SessionError::from)?;
         let stored = stored_message(turn_id, msg, model);
         store
-            .append_message(app_id, subject_id, session_id, Some(version), &stored)
+            .append_message(
+                app_id,
+                subject_id,
+                session_id,
+                Some(version.version),
+                &stored,
+            )
             .await
             .map_err(SessionError::from)?;
         Ok(())
@@ -266,7 +272,8 @@ impl SessionRegistry {
         let mut version = store
             .version(app_id, subject_id, session_id)
             .await
-            .map_err(SessionError::from)?;
+            .map_err(SessionError::from)?
+            .version;
         for (msg, model) in messages {
             version = store
                 .append_message(
@@ -319,56 +326,26 @@ impl SessionRegistry {
         session_id: &str,
     ) -> Option<(Vec<ChatMessage>, Option<SummaryCheckpoint>)> {
         let store = self.store_for(app_id);
-        let latest = store.version(app_id, subject_id, session_id).await.ok()?;
-
-        // Find the newest checkpoint by scanning bounded windows backwards from
-        // the tail. Compaction writes checkpoints periodically, so the usual
-        // case is one small read. A session with no checkpoint costs one window
-        // per CHECKPOINT_SCAN_WINDOW events instead of one unbounded full-log
-        // read on every turn.
-        const CHECKPOINT_SCAN_WINDOW: u64 = 256;
-        let mut end = latest;
-        let mut checkpoint_event: Option<StoredMessage> = None;
-        loop {
-            let start = end.saturating_sub(CHECKPOINT_SCAN_WINDOW);
-            let window = store
-                .load_message_history(
-                    app_id,
-                    subject_id,
-                    session_id,
-                    Some(start),
-                    (end - start) as usize,
-                )
-                .await
-                .ok()?;
-            if let Some(event) = window
-                .iter()
-                .rev()
-                .find(|event| event.kind == MessageKind::Checkpoint)
-            {
-                checkpoint_event = Some(event.clone());
-                break;
-            }
-            if start == 0 {
-                break;
-            }
-            end = start;
-        }
-
-        let checkpoint = checkpoint_event
-            .as_ref()
-            .and_then(|event| serde_json::from_str::<SummaryCheckpoint>(&event.data.content).ok());
-        // Everything up to the checkpoint is already covered by its summary.
+        let versions = store.version(app_id, subject_id, session_id).await.ok()?;
+        // `version()` also reports the newest checkpoint, so no backward scan
+        // is needed. Read from the checkpoint itself: it carries the summary of
+        // everything before it, and its own event is skipped by decode_messages.
+        let after = versions.checkpoint.saturating_sub(1);
         let history = store
             .load_message_history(
                 app_id,
                 subject_id,
                 session_id,
-                checkpoint_event.as_ref().map(|event| event.seq),
+                (after > 0).then_some(after),
                 usize::MAX,
             )
             .await
             .ok()?;
+        let checkpoint = history
+            .iter()
+            .rev()
+            .find(|event| event.kind == MessageKind::Checkpoint)
+            .and_then(|event| serde_json::from_str::<SummaryCheckpoint>(&event.data.content).ok());
         let mut messages = decode_messages(history)?;
 
         let key = key(app_id, subject_id, session_id);
@@ -421,7 +398,13 @@ impl SessionRegistry {
             },
         };
         store
-            .append_message(app_id, subject_id, session_id, Some(version), &event)
+            .append_message(
+                app_id,
+                subject_id,
+                session_id,
+                Some(version.version),
+                &event,
+            )
             .await
             .map_err(SessionError::from)?;
         Ok(())
@@ -832,7 +815,7 @@ mod tests {
             app: &str,
             subject: &str,
             session: &str,
-        ) -> crate::store::Result<u64> {
+        ) -> crate::store::Result<crate::store::StoreVersion> {
             self.inner.version(app, subject, session).await
         }
         async fn append_message(
@@ -909,11 +892,10 @@ mod tests {
 
         let reads = store.reads.lock().unwrap();
         // One bounded window finds the checkpoint; the final read seeks past it.
-        assert!(
-            reads.len() <= 2,
-            "unexpected number of history reads: {reads:?}"
-        );
-        assert!(reads.last().unwrap().is_some_and(|seq| seq >= 300));
+        // version() reports the checkpoint, so exactly one history read is
+        // needed, starting at the checkpoint event itself.
+        assert_eq!(reads.len(), 1, "unexpected history reads: {reads:?}");
+        assert_eq!(reads[0], Some(300));
     }
 
     #[tokio::test]

@@ -8,7 +8,9 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use tokio::sync::{mpsc, oneshot};
 
-use super::{Result, SessionMeta, SessionStore, StoreError, StoredMessage};
+use super::{
+    MessageKind, Result, SessionMeta, SessionStore, StoreError, StoreVersion, StoredMessage,
+};
 use crate::app_store::{AppResolver, AppRow, AppStore, SqliteAppStore};
 use crate::auth::AuthContext;
 
@@ -48,7 +50,7 @@ enum Command {
         app: String,
         subject: String,
         session: String,
-        reply: oneshot::Sender<Result<u64>>,
+        reply: oneshot::Sender<Result<StoreVersion>>,
     },
     Append {
         app: String,
@@ -171,7 +173,7 @@ impl SessionStore for SqliteStore {
         .await
     }
 
-    async fn version(&self, app: &str, subject: &str, session: &str) -> Result<u64> {
+    async fn version(&self, app: &str, subject: &str, session: &str) -> Result<StoreVersion> {
         self.request(|reply| Command::Version {
             app: app.into(),
             subject: subject.into(),
@@ -239,6 +241,7 @@ fn init_schema(conn: &Connection) -> Result<()> {
              subject_id TEXT NOT NULL,
              session_id TEXT NOT NULL,
              deleted INTEGER NOT NULL DEFAULT 0,
+             checkpoint_seq INTEGER NOT NULL DEFAULT 0,
              created_order INTEGER NOT NULL,
              PRIMARY KEY (app_id, subject_id, session_id)
          );
@@ -351,14 +354,15 @@ fn run(mut conn: Connection, mut rx: mpsc::Receiver<Command>) {
                     let tx = conn.transaction()?;
                     let current = session_version(&tx, &app, &subject, &session)?;
                     if let Some(expected) = expected
-                        && current != expected
+                        && current.version != expected
                     {
                         return Err(StoreError::Conflict {
                             expected,
-                            found: current,
+                            found: current.version,
                         });
                     }
-                    let seq = current + 1;
+                    let seq = current.version + 1;
+                    let is_checkpoint = message.kind == MessageKind::Checkpoint;
                     let mut stored = message;
                     stored.seq = seq;
                     tx.execute(
@@ -372,6 +376,13 @@ fn run(mut conn: Connection, mut rx: mpsc::Receiver<Command>) {
                             serde_json::to_string(&stored)?,
                         ],
                     )?;
+                    if is_checkpoint {
+                        tx.execute(
+                            "UPDATE session_meta SET checkpoint_seq = ?4
+                             WHERE app_id = ?1 AND subject_id = ?2 AND session_id = ?3",
+                            params![app, subject, session, seq as i64],
+                        )?;
+                    }
                     tx.commit()?;
                     Ok(seq)
                 })();
@@ -415,16 +426,24 @@ fn run(mut conn: Connection, mut rx: mpsc::Receiver<Command>) {
     }
 }
 
-fn session_version(conn: &Connection, app: &str, subject: &str, session: &str) -> Result<u64> {
-    let deleted: Option<i64> = conn
+fn session_version(
+    conn: &Connection,
+    app: &str,
+    subject: &str,
+    session: &str,
+) -> Result<StoreVersion> {
+    let meta: Option<(i64, i64)> = conn
         .query_row(
-            "SELECT deleted FROM session_meta
+            "SELECT deleted, checkpoint_seq FROM session_meta
              WHERE app_id = ?1 AND subject_id = ?2 AND session_id = ?3",
             params![app, subject, session],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
-    if deleted.is_none() || deleted == Some(1) {
+    let Some((deleted, checkpoint)) = meta else {
+        return Err(StoreError::NotFound(session.to_string()));
+    };
+    if deleted == 1 {
         return Err(StoreError::NotFound(session.to_string()));
     }
     let version: i64 = conn.query_row(
@@ -433,7 +452,10 @@ fn session_version(conn: &Connection, app: &str, subject: &str, session: &str) -
         params![app, subject, session],
         |row| row.get(0),
     )?;
-    Ok(version.max(0) as u64)
+    Ok(StoreVersion {
+        version: version.max(0) as u64,
+        checkpoint: checkpoint.max(0) as u64,
+    })
 }
 
 #[cfg(test)]
@@ -471,10 +493,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn version_reports_newest_checkpoint_seq() {
+        let store = SqliteStore::memory();
+        store.create_session("app", "subject", "s1").await.unwrap();
+        store
+            .append_message(
+                "app",
+                "subject",
+                "s1",
+                None,
+                &message(MessageKind::User, "a"),
+            )
+            .await
+            .unwrap();
+        store
+            .append_message(
+                "app",
+                "subject",
+                "s1",
+                None,
+                &message(MessageKind::Checkpoint, "{}"),
+            )
+            .await
+            .unwrap();
+        store
+            .append_message(
+                "app",
+                "subject",
+                "s1",
+                None,
+                &message(MessageKind::User, "b"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            store.version("app", "subject", "s1").await.unwrap(),
+            StoreVersion {
+                version: 3,
+                checkpoint: 2
+            }
+        );
+    }
+
+    #[tokio::test]
     async fn append_history_and_cas() {
         let store = SqliteStore::memory();
         store.create_session("app", "subject", "s1").await.unwrap();
-        assert_eq!(store.version("app", "subject", "s1").await.unwrap(), 0);
+        assert_eq!(
+            store.version("app", "subject", "s1").await.unwrap(),
+            StoreVersion {
+                version: 0,
+                checkpoint: 0
+            }
+        );
         assert_eq!(
             store
                 .append_message(

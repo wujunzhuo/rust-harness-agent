@@ -64,6 +64,16 @@ pub use sqlite::SqliteStore;
 
 pub type Result<T> = std::result::Result<T, StoreError>;
 
+/// Version information for one session: the maximum event seq and the seq of
+/// the newest compaction checkpoint (zero when the session has none).
+/// Returned together so a turn can seek directly to the checkpoint instead of
+/// scanning the event log backwards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StoreVersion {
+    pub version: u64,
+    pub checkpoint: u64,
+}
+
 #[derive(Debug, Error)]
 pub enum StoreError {
     #[error("cannot open session database: {0}")]
@@ -211,8 +221,11 @@ pub trait SessionStore: Send + Sync {
         Ok(())
     }
 
-    /// Current maximum event seq; zero for an empty session.
-    async fn version(&self, app: &str, subject: &str, session: &str) -> Result<u64>;
+    /// Maximum event seq and the seq of the newest checkpoint (both zero when
+    /// absent). Backends must update the checkpoint seq when a
+    /// `compaction/checkpoint` event is appended; a turn then reads history
+    /// from that seq instead of scanning the whole log.
+    async fn version(&self, app: &str, subject: &str, session: &str) -> Result<StoreVersion>;
 
     /// Append one event. `expected_version = Some(v)` is a compare-and-swap.
     /// Returns the newly assigned seq.
@@ -268,7 +281,7 @@ pub trait SessionStoreDelegate: Send + Sync {
         self.inner_store().close().await
     }
 
-    async fn version(&self, app: &str, subject: &str, session: &str) -> Result<u64> {
+    async fn version(&self, app: &str, subject: &str, session: &str) -> Result<StoreVersion> {
         self.inner_store().version(app, subject, session).await
     }
 
@@ -323,7 +336,7 @@ impl<T: SessionStoreDelegate> SessionStore for T {
         SessionStoreDelegate::close(self).await
     }
 
-    async fn version(&self, app: &str, subject: &str, session: &str) -> Result<u64> {
+    async fn version(&self, app: &str, subject: &str, session: &str) -> Result<StoreVersion> {
         SessionStoreDelegate::version(self, app, subject, session).await
     }
 
@@ -389,7 +402,13 @@ mod tests {
             .create_session("app", "subject", "session")
             .await
             .unwrap();
-        assert_eq!(store.version("app", "subject", "session").await.unwrap(), 0);
+        assert_eq!(
+            store.version("app", "subject", "session").await.unwrap(),
+            StoreVersion {
+                version: 0,
+                checkpoint: 0
+            }
+        );
         assert!(
             store
                 .delete_session("app", "subject", "session")

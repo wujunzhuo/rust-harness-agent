@@ -11,7 +11,10 @@ use std::time::Duration;
 use async_trait::async_trait;
 use tokio::time::sleep;
 
-use crate::store::{Result, SessionMeta, SessionStore, StoreError, StoredMessage, now_millis};
+use crate::store::{
+    MessageKind, Result, SessionMeta, SessionStore, StoreError, StoreVersion, StoredMessage,
+    now_millis,
+};
 
 type Key = (String, String, String);
 
@@ -21,6 +24,7 @@ pub const DEFAULT_EPHEMERAL_SESSION_TTL: Duration = Duration::from_secs(12 * 60 
 #[derive(Debug)]
 struct MemorySession {
     version: u64,
+    checkpoint: u64,
     deleted: bool,
     created_order: u64,
     updated_at_ms: i64,
@@ -112,11 +116,13 @@ impl SessionStore for MemorySessionStore {
                 if record.deleted {
                     record.deleted = false;
                     record.version = 0;
+                    record.checkpoint = 0;
                     record.updated_at_ms = now_millis();
                 }
             })
             .or_insert(MemorySession {
                 version: 0,
+                checkpoint: 0,
                 deleted: false,
                 created_order,
                 updated_at_ms: now_millis(),
@@ -168,11 +174,15 @@ impl SessionStore for MemorySessionStore {
         }
     }
 
-    async fn version(&self, app: &str, subject: &str, session: &str) -> Result<u64> {
+    async fn version(&self, app: &str, subject: &str, session: &str) -> Result<StoreVersion> {
         let state = self.lock();
         let key = Self::key(app, subject, session);
         Self::live(&state, &key)?;
-        Ok(state.sessions[&key].version)
+        let record = &state.sessions[&key];
+        Ok(StoreVersion {
+            version: record.version,
+            checkpoint: record.checkpoint,
+        })
     }
 
     async fn append_message(
@@ -196,6 +206,9 @@ impl SessionStore for MemorySessionStore {
             });
         }
         record.version += 1;
+        if message.kind == MessageKind::Checkpoint {
+            record.checkpoint = record.version;
+        }
         record.updated_at_ms = now_millis();
         let version = record.version;
         let mut stored = message.clone();
@@ -257,10 +270,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn version_reports_newest_checkpoint_seq() {
+        let store = MemorySessionStore::new();
+        store.create_session("app", "subject", "s1").await.unwrap();
+        store
+            .append_message("app", "subject", "s1", None, &message("a"))
+            .await
+            .unwrap();
+        let mut checkpoint = message("{}");
+        checkpoint.kind = MessageKind::Checkpoint;
+        store
+            .append_message("app", "subject", "s1", None, &checkpoint)
+            .await
+            .unwrap();
+        store
+            .append_message("app", "subject", "s1", None, &message("b"))
+            .await
+            .unwrap();
+        assert_eq!(
+            store.version("app", "subject", "s1").await.unwrap(),
+            StoreVersion {
+                version: 3,
+                checkpoint: 2
+            }
+        );
+    }
+
+    #[tokio::test]
     async fn append_is_monotonic_and_cas_enforced() {
         let store = MemorySessionStore::new();
         store.create_session("app", "subject", "s1").await.unwrap();
-        assert_eq!(store.version("app", "subject", "s1").await.unwrap(), 0);
+        assert_eq!(
+            store.version("app", "subject", "s1").await.unwrap(),
+            StoreVersion {
+                version: 0,
+                checkpoint: 0
+            }
+        );
         assert_eq!(
             store
                 .append_message("app", "subject", "s1", Some(0), &message("a"))

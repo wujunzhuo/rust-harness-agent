@@ -5,7 +5,7 @@
 //! - `POST   /sessions?app=&subject=&session=`
 //! - `GET    /sessions?app=&subject=&after=&limit=` → `[SessionMeta]`
 //! - `DELETE /sessions?app=&subject=&session=` → `{ "deleted": bool }`
-//! - `GET    /version?app=&subject=&session=` → `{ "version": u64 }`
+//! - `GET    /version?app=&subject=&session=` → `{ "version": u64, "checkpoint": u64 }`
 //! - `POST   /messages?app=&subject=&session=&expected_version=` → `{ "version": u64 }`
 //! - `GET    /messages?app=&subject=&session=&after_seq=&limit=` → `[StoredMessage]`
 
@@ -13,7 +13,7 @@ use async_trait::async_trait;
 use reqwest::{Client, Method, Url};
 use serde::Deserialize;
 
-use super::{Result, SessionMeta, SessionStore, StoreError, StoredMessage};
+use super::{Result, SessionMeta, SessionStore, StoreError, StoreVersion, StoredMessage};
 
 #[derive(Clone, Debug)]
 pub struct HttpSessionStore {
@@ -25,6 +25,9 @@ pub struct HttpSessionStore {
 #[derive(Deserialize)]
 struct VersionReply {
     version: u64,
+    /// Seq of the newest checkpoint event; zero when there is none.
+    #[serde(default)]
+    checkpoint: u64,
 }
 
 #[derive(Deserialize)]
@@ -142,7 +145,7 @@ impl SessionStore for HttpSessionStore {
         }
     }
 
-    async fn version(&self, app: &str, subject: &str, session: &str) -> Result<u64> {
+    async fn version(&self, app: &str, subject: &str, session: &str) -> Result<StoreVersion> {
         let response = self
             .request(Method::GET, "/version", &Self::ids(app, subject, session))
             .send()
@@ -152,7 +155,10 @@ impl SessionStore for HttpSessionStore {
             response
                 .json::<VersionReply>()
                 .await
-                .map(|reply| reply.version)
+                .map(|reply| StoreVersion {
+                    version: reply.version,
+                    checkpoint: reply.checkpoint,
+                })
                 .map_err(|err| StoreError::Http(err.to_string()))
         } else {
             Err(Self::error(response).await)
@@ -248,13 +254,14 @@ mod tests {
     }
 
     async fn version(Query(k): Query<Key>, State(db): State<Db>) -> impl IntoResponse {
-        let version = db
-            .read()
-            .await
-            .get(&key(&k))
-            .map(|messages| messages.last().map_or(0, |m| m.seq))
-            .unwrap_or(0);
-        axum::Json(json!({ "version": version }))
+        let messages = db.read().await.get(&key(&k)).cloned().unwrap_or_default();
+        let version = messages.last().map_or(0, |m| m.seq);
+        let checkpoint = messages
+            .iter()
+            .rev()
+            .find(|m| m.kind == crate::store::MessageKind::Checkpoint)
+            .map_or(0, |m| m.seq);
+        axum::Json(json!({ "version": version, "checkpoint": checkpoint }))
     }
 
     #[derive(Deserialize)]
@@ -326,7 +333,13 @@ mod tests {
 
         let store = HttpSessionStore::new(base, Some("token".into()));
         store.create_session("app", "subject", "s1").await.unwrap();
-        assert_eq!(store.version("app", "subject", "s1").await.unwrap(), 0);
+        assert_eq!(
+            store.version("app", "subject", "s1").await.unwrap(),
+            StoreVersion {
+                version: 0,
+                checkpoint: 0
+            }
+        );
 
         let mut message = StoredMessage {
             seq: 0,

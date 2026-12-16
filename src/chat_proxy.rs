@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 
 use crate::agent::ServerCtx;
 use crate::app::load_by_id;
-use crate::app_store::AppResolver;
+use crate::app_store::AgentProfileResolver;
 use crate::auth::{AuthContext, TokenVerifier};
 use crate::config::ServerLimits;
 use crate::http_error::{app_error, error};
@@ -29,7 +29,7 @@ const LLM_DEADLINE: Duration = Duration::from_secs(15);
 
 #[derive(Clone)]
 pub struct ChatProxyState {
-    pub store: Arc<dyn AppResolver>,
+    pub store: Arc<dyn AgentProfileResolver>,
     pub verifier: Arc<dyn TokenVerifier>,
     pub http: reqwest::Client,
 }

@@ -1,7 +1,7 @@
 //! Assemble and run the HTTP/WebSocket server from a [`ServerCtx`].
 //!
 //! Keeping this in the library lets a deployment depend on `harness-agent` as
-//! a crate, wire its own [`AppResolver`] and [`TokenVerifier`], and start the
+//! a crate, wire its own [`AgentProfileResolver`] and [`TokenVerifier`], and start the
 //! server without copying the router setup or changing this repository.
 //!
 //! The standalone demo's `/api/*` routes live behind the `demo` feature. A

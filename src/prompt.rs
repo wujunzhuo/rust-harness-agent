@@ -60,7 +60,7 @@ async fn fill_token_counts(
     counter: LlmTokenCounter,
     messages: &mut [ChatMessage],
     sessions: &SessionRegistry,
-    app_id: &str,
+    agent_id: &str,
     subject_id: &str,
     session_id: &str,
 ) {
@@ -103,7 +103,7 @@ async fn fill_token_counts(
     }
     if !writeback.is_empty() {
         let _ = sessions
-            .cache_token_counts(app_id, subject_id, session_id, writeback)
+            .cache_token_counts(agent_id, subject_id, session_id, writeback)
             .await;
     }
 }
@@ -117,7 +117,7 @@ pub async fn build_prompt(
     llm: &LlmClient,
     llm_timeout: Duration,
     sessions: &SessionRegistry,
-    app_id: &str,
+    agent_id: &str,
     subject_id: &str,
     session_id: &str,
     token: &CancellationToken,
@@ -140,7 +140,7 @@ pub async fn build_prompt(
     let budget = cfg.token_budget.unwrap_or(hard_budget).min(hard_budget);
 
     let (mut history, checkpoint) = sessions
-        .snapshot(app_id, subject_id, session_id)
+        .snapshot(agent_id, subject_id, session_id)
         .await
         .ok_or_else(|| AgentError::SessionNotFound(session_id.to_string()))?;
     let covered = checkpoint
@@ -174,7 +174,7 @@ pub async fn build_prompt(
         counter,
         &mut history[covered..],
         sessions,
-        app_id,
+        agent_id,
         subject_id,
         session_id,
     )
@@ -206,7 +206,7 @@ pub async fn build_prompt(
         counter,
         &mut elided,
         sessions,
-        app_id,
+        agent_id,
         subject_id,
         session_id,
     )
@@ -276,7 +276,7 @@ pub async fn build_prompt(
         counter,
         &mut history_messages,
         sessions,
-        app_id,
+        agent_id,
         subject_id,
         session_id,
     )
@@ -299,7 +299,7 @@ pub async fn build_prompt(
                 counter,
                 &mut history_messages,
                 sessions,
-                app_id,
+                agent_id,
                 subject_id,
                 session_id,
             )
@@ -334,7 +334,7 @@ pub async fn build_prompt(
             turn_id: covered_turn_id,
         };
         if let Err(err) = sessions
-            .set_checkpoint(app_id, subject_id, session_id, checkpoint)
+            .set_checkpoint(agent_id, subject_id, session_id, checkpoint)
             .await
         {
             warn!(err = %err, "failed to store summary checkpoint");
@@ -538,11 +538,11 @@ fn render_message(out: &mut String, msg: &ChatMessage) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::AppConfig;
+    use crate::config::AgentConfig;
     use crate::llm_token::TokenizerKind;
 
     fn test_llm() -> LlmClient {
-        let cfg = AppConfig {
+        let cfg = AgentConfig {
             llm_base_url: "http://127.0.0.1:9/v1".into(),
             llm_api_key: String::new(),
             llm_model: Some("test-model".into()),

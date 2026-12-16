@@ -202,9 +202,9 @@ mod tests {
     #[tokio::test]
     async fn builtin_factory_produces_isolated_registries() {
         let binding = crate::tool::AppBinding {
-            app_id: "app".into(),
+            agent_id: "app".into(),
             subject_id: "subject".into(),
-            config: Arc::new(crate::config::AppConfig {
+            config: Arc::new(crate::config::AgentConfig {
                 llm_base_url: "http://127.0.0.1:9/v1".into(),
                 llm_api_key: String::new(),
                 llm_model: Some("m".into()),
@@ -217,7 +217,7 @@ mod tests {
                 max_concurrent_tool_calls: 4,
             }),
             auth: crate::auth::AuthContext {
-                app_id: "app".into(),
+                agent_id: "app".into(),
                 subject_id: "subject".into(),
                 model: None,
                 llm_base_url: None,

@@ -2,7 +2,7 @@
 //!
 //! The Rust service never knows what a `subject` is: it is an opaque identity
 //! chosen by the tenant's own server and carried in the JWT's standard `sub`
-//! claim. Rust only verifies the token and uses `sub` / `app_id` as namespace
+//! claim. Rust only verifies the token and uses `sub` / `agent_id` as namespace
 //! keys. Production uses [`AsymmetricVerifier`] with the tenant's public key,
 //! so the agent holds no signing key. HMAC issuance lives in the gated `demo`
 //! submodule.
@@ -23,11 +23,11 @@ pub use demo::{DEV_JWT_SECRET, HmacVerifier, issue_access_token, verify_access_t
 pub const MIN_SECRET_LEN: usize = 32;
 
 /// Claims carried by an access token. `sub` is the opaque tenant-side subject;
-/// `app_id` selects the app configuration. Both are validated on verification.
+/// `agent_id` selects the app configuration. Both are validated on verification.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccessTokenClaims {
     pub sub: String,
-    pub app_id: String,
+    pub agent_id: String,
     pub iat: i64,
     pub exp: i64,
     /// Optional provider model. `None` lets the LLM server choose.
@@ -42,7 +42,7 @@ pub struct AccessTokenClaims {
 /// tool factories and endpoint resolvers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthContext {
-    pub app_id: String,
+    pub agent_id: String,
     pub subject_id: String,
     pub model: Option<String>,
     pub llm_base_url: Option<String>,
@@ -52,7 +52,7 @@ impl AuthContext {
     /// Build the connection context from a verified token.
     pub fn from_claims(claims: &AccessTokenClaims) -> Self {
         Self {
-            app_id: claims.app_id.clone(),
+            agent_id: claims.agent_id.clone(),
             subject_id: claims.sub.clone(),
             model: claims.model.clone(),
             llm_base_url: claims.llm_base_url.clone(),
@@ -130,7 +130,7 @@ fn map_decode_error(err: &jsonwebtoken::errors::Error) -> AuthError {
 /// Verifies the `access_token` presented on ACP and REST connections.
 ///
 /// The agent never decides who a tenant's users are: it only verifies the
-/// token and uses `app_id` / `sub` as namespace keys. Production deployments
+/// token and uses `agent_id` / `sub` as namespace keys. Production deployments
 /// use [`AsymmetricVerifier`] with the tenant service's public key; the
 /// standalone demo and tests use [`HmacVerifier`].
 pub trait TokenVerifier: Send + Sync {
@@ -199,7 +199,7 @@ impl TokenVerifier for AsymmetricVerifier {
         }
         let TokenData { claims, .. }: TokenData<AccessTokenClaims> =
             decode(access_token, &self.key, &validation).map_err(|err| map_decode_error(&err))?;
-        if claims.sub.is_empty() || claims.app_id.is_empty() {
+        if claims.sub.is_empty() || claims.agent_id.is_empty() {
             return Err(AuthError::MissingClaim);
         }
         Ok(claims)
@@ -288,7 +288,7 @@ sQIDAQAB
         let claims = ClaimsWithAudience {
             base: AccessTokenClaims {
                 sub: "subject-1".into(),
-                app_id: "app-1".into(),
+                agent_id: "app-1".into(),
                 iat: now_secs(),
                 exp: now_secs() + 600,
                 model: Some("viv-fast".into()),
@@ -300,7 +300,7 @@ sQIDAQAB
         let token = signed_rs256(&claims);
         let verified = verifier.verify(&token).unwrap();
         assert_eq!(verified.sub, "subject-1");
-        assert_eq!(verified.app_id, "app-1");
+        assert_eq!(verified.agent_id, "app-1");
 
         // A token signed with the demo's HMAC secret is not accepted here:
         // the public-key verifier only trusts the tenant service's key.

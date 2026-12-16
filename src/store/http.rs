@@ -2,12 +2,12 @@
 //! service. Each trait method maps to one REST call; the wire format uses
 //! plain JSON, so the backend needs no engine internals.
 //!
-//! - `POST   /sessions?app=&subject=&session=`
-//! - `GET    /sessions?app=&subject=&after=&limit=` → `[SessionMeta]`
-//! - `DELETE /sessions?app=&subject=&session=` → `{ "deleted": bool }`
-//! - `GET    /version?app=&subject=&session=` → `{ "version": u64, "checkpoint": u64 }`
-//! - `POST   /messages?app=&subject=&session=&expected_version=` → `{ "version": u64 }`
-//! - `GET    /messages?app=&subject=&session=&after_seq=&limit=` → `[StoredMessage]`
+//! - `POST   /sessions?agent=&subject=&session=`
+//! - `GET    /sessions?agent=&subject=&after=&limit=` → `[SessionMeta]`
+//! - `DELETE /sessions?agent=&subject=&session=` → `{ "deleted": bool }`
+//! - `GET    /version?agent=&subject=&session=` → `{ "version": u64, "checkpoint": u64 }`
+//! - `POST   /messages?agent=&subject=&session=&expected_version=` → `{ "version": u64 }`
+//! - `GET    /messages?agent=&subject=&session=&after_seq=&limit=` → `[StoredMessage]`
 
 use async_trait::async_trait;
 use reqwest::{Client, Method, Url};
@@ -64,9 +64,9 @@ impl HttpSessionStore {
         request
     }
 
-    fn ids(app: &str, subject: &str, session: &str) -> [(String, String); 3] {
+    fn ids(agent: &str, subject: &str, session: &str) -> [(String, String); 3] {
         [
-            ("app".into(), app.to_string()),
+            ("agent".into(), agent.to_string()),
             ("subject".into(), subject.to_string()),
             ("session".into(), session.to_string()),
         ]
@@ -81,9 +81,13 @@ impl HttpSessionStore {
 
 #[async_trait]
 impl SessionStore for HttpSessionStore {
-    async fn create_session(&self, app: &str, subject: &str, session: &str) -> Result<()> {
+    async fn create_session(&self, agent: &str, subject: &str, session: &str) -> Result<()> {
         let response = self
-            .request(Method::POST, "/sessions", &Self::ids(app, subject, session))
+            .request(
+                Method::POST,
+                "/sessions",
+                &Self::ids(agent, subject, session),
+            )
             .send()
             .await
             .map_err(|err| StoreError::Http(err.to_string()))?;
@@ -96,13 +100,13 @@ impl SessionStore for HttpSessionStore {
 
     async fn list_sessions(
         &self,
-        app: &str,
+        agent: &str,
         subject: &str,
         after: Option<&str>,
         limit: usize,
     ) -> Result<Vec<SessionMeta>> {
         let mut query = vec![
-            ("app".into(), app.to_string()),
+            ("agent".into(), agent.to_string()),
             ("subject".into(), subject.to_string()),
             ("limit".into(), limit.to_string()),
         ];
@@ -124,12 +128,12 @@ impl SessionStore for HttpSessionStore {
         }
     }
 
-    async fn delete_session(&self, app: &str, subject: &str, session: &str) -> Result<bool> {
+    async fn delete_session(&self, agent: &str, subject: &str, session: &str) -> Result<bool> {
         let response = self
             .request(
                 Method::DELETE,
                 "/sessions",
-                &Self::ids(app, subject, session),
+                &Self::ids(agent, subject, session),
             )
             .send()
             .await
@@ -145,9 +149,9 @@ impl SessionStore for HttpSessionStore {
         }
     }
 
-    async fn version(&self, app: &str, subject: &str, session: &str) -> Result<StoreVersion> {
+    async fn version(&self, agent: &str, subject: &str, session: &str) -> Result<StoreVersion> {
         let response = self
-            .request(Method::GET, "/version", &Self::ids(app, subject, session))
+            .request(Method::GET, "/version", &Self::ids(agent, subject, session))
             .send()
             .await
             .map_err(|err| StoreError::Http(err.to_string()))?;
@@ -167,13 +171,13 @@ impl SessionStore for HttpSessionStore {
 
     async fn append_message(
         &self,
-        app: &str,
+        agent: &str,
         subject: &str,
         session: &str,
         expected_version: Option<u64>,
         message: &StoredMessage,
     ) -> Result<u64> {
-        let mut query = Self::ids(app, subject, session).to_vec();
+        let mut query = Self::ids(agent, subject, session).to_vec();
         if let Some(expected) = expected_version {
             query.push(("expected_version".into(), expected.to_string()));
         }
@@ -196,13 +200,13 @@ impl SessionStore for HttpSessionStore {
 
     async fn load_message_history(
         &self,
-        app: &str,
+        agent: &str,
         subject: &str,
         session: &str,
         after_seq: Option<u64>,
         limit: usize,
     ) -> Result<Vec<StoredMessage>> {
-        let mut query = Self::ids(app, subject, session).to_vec();
+        let mut query = Self::ids(agent, subject, session).to_vec();
         query.push(("limit".into(), limit.to_string()));
         if let Some(after) = after_seq {
             query.push(("after_seq".into(), after.to_string()));
@@ -238,7 +242,7 @@ mod tests {
 
     #[derive(Deserialize)]
     struct Key {
-        app: String,
+        agent: String,
         subject: String,
         session: String,
     }
@@ -246,7 +250,7 @@ mod tests {
     type Db = Arc<RwLock<HashMap<(String, String, String), Vec<StoredMessage>>>>;
 
     fn key(k: &Key) -> (String, String, String) {
-        (k.app.clone(), k.subject.clone(), k.session.clone())
+        (k.agent.clone(), k.subject.clone(), k.session.clone())
     }
 
     async fn create(Query(k): Query<Key>, State(db): State<Db>) {
@@ -266,7 +270,7 @@ mod tests {
 
     #[derive(Deserialize)]
     struct AppendQuery {
-        app: String,
+        agent: String,
         subject: String,
         session: String,
         expected_version: Option<u64>,
@@ -278,7 +282,7 @@ mod tests {
         axum::Json(mut message): axum::Json<StoredMessage>,
     ) -> impl IntoResponse {
         let mut db = db.write().await;
-        let messages = db.entry((q.app, q.subject, q.session)).or_default();
+        let messages = db.entry((q.agent, q.subject, q.session)).or_default();
         let current = messages.last().map_or(0, |m| m.seq);
         if let Some(expected) = q.expected_version
             && expected != current
@@ -297,7 +301,7 @@ mod tests {
 
     #[derive(Deserialize)]
     struct HistoryQuery {
-        app: String,
+        agent: String,
         subject: String,
         session: String,
         after_seq: Option<u64>,
@@ -308,7 +312,7 @@ mod tests {
         let messages = db
             .read()
             .await
-            .get(&(q.app, q.subject, q.session))
+            .get(&(q.agent, q.subject, q.session))
             .cloned()
             .unwrap_or_default();
         let result: Vec<StoredMessage> = messages
@@ -322,19 +326,22 @@ mod tests {
     #[tokio::test]
     async fn rest_store_round_trips_append_only_history() {
         let db: Db = Arc::new(RwLock::new(HashMap::new()));
-        let app = Router::new()
+        let agent = Router::new()
             .route("/sessions", post(create))
             .route("/version", get(version))
             .route("/messages", post(append).get(history))
             .with_state(db);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        tokio::spawn(async move { axum::serve(listener, agent).await.unwrap() });
 
         let store = HttpSessionStore::new(base, Some("token".into()));
-        store.create_session("app", "subject", "s1").await.unwrap();
+        store
+            .create_session("agent", "subject", "s1")
+            .await
+            .unwrap();
         assert_eq!(
-            store.version("app", "subject", "s1").await.unwrap(),
+            store.version("agent", "subject", "s1").await.unwrap(),
             StoreVersion {
                 version: 0,
                 checkpoint: 0
@@ -360,20 +367,20 @@ mod tests {
         };
         assert_eq!(
             store
-                .append_message("app", "subject", "s1", Some(0), &message)
+                .append_message("agent", "subject", "s1", Some(0), &message)
                 .await
                 .unwrap(),
             1
         );
         assert!(matches!(
             store
-                .append_message("app", "subject", "s1", Some(0), &message)
+                .append_message("agent", "subject", "s1", Some(0), &message)
                 .await,
             Err(StoreError::Http(_))
         ));
         message.seq = 2;
         let history = store
-            .load_message_history("app", "subject", "s1", None, 10)
+            .load_message_history("agent", "subject", "s1", None, 10)
             .await
             .unwrap();
         assert_eq!(history.len(), 1);

@@ -153,7 +153,7 @@ enum StreamEnd {
 ///
 /// All per-app state (LLM client, config, tool registry) travels in `bound`,
 /// resolved from the config file when the connection authenticated; sessions
-/// are addressed by `(bound.app_id, bound.subject_id, session_id)`. The per-turn [`AppContext`]
+/// are addressed by `(bound.agent_id, bound.subject_id, session_id)`. The per-turn [`AppContext`]
 /// (session temp dir + tool registry) is built here from the session.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_turn(
@@ -167,7 +167,7 @@ pub async fn run_turn(
     turn_id: u64,
     token: CancellationToken,
 ) -> Result<TurnResult, AgentError> {
-    let app_id = bound.app_id.as_str();
+    let agent_id = bound.agent_id.as_str();
     // One absolute budget for the whole turn. Each phase (prompt assembly,
     // LLM calls, semaphore queue and tool execution) is capped by it.
     let turn_deadline = Instant::now() + bound.state.config.turn_timeout;
@@ -181,7 +181,7 @@ pub async fn run_turn(
     // prompt assembly never has to re-encode large tool outputs.
     sessions
         .append_with_model(
-            app_id,
+            agent_id,
             subject_id,
             session_id,
             turn_id,
@@ -232,7 +232,7 @@ pub async fn run_turn(
                     .llm_timeout
                     .min(turn_deadline.saturating_duration_since(Instant::now())),
                 sessions,
-                app_id,
+                agent_id,
                 subject_id,
                 &session_id.0,
                 &token,
@@ -366,7 +366,7 @@ pub async fn run_turn(
         if tool_calls.is_empty() {
             sessions
                 .append_with_model(
-                    app_id,
+                    agent_id,
                     subject_id,
                     &session_id.0,
                     turn_id,
@@ -424,7 +424,7 @@ pub async fn run_turn(
             batch.push((counted(message, &counter), request_model.clone()));
         }
         sessions
-            .append_tool_batch(app_id, subject_id, &session_id.0, turn_id, batch)
+            .append_tool_batch(agent_id, subject_id, &session_id.0, turn_id, batch)
             .await?;
         if token.is_cancelled() {
             return Ok(TurnOutcome::Cancelled.into());

@@ -426,9 +426,9 @@ mod tests {
 
     fn binding() -> AppBinding {
         AppBinding {
-            app_id: "app".into(),
+            agent_id: "app".into(),
             subject_id: "subject".into(),
-            config: Arc::new(crate::config::AppConfig {
+            config: Arc::new(crate::config::AgentConfig {
                 llm_base_url: "http://127.0.0.1:9/v1".into(),
                 llm_api_key: String::new(),
                 llm_model: Some("m".into()),
@@ -441,7 +441,7 @@ mod tests {
                 max_concurrent_tool_calls: 2,
             }),
             auth: crate::auth::AuthContext {
-                app_id: "app".into(),
+                agent_id: "app".into(),
                 subject_id: "subject".into(),
                 model: None,
                 llm_base_url: None,
@@ -470,14 +470,14 @@ mod tests {
         async fn resolve(&self, app: &AppBinding) -> Result<McpEndpoint, String> {
             // A real deployment awaits its internal HTTP lookup here.
             tokio::time::sleep(Duration::from_millis(1)).await;
-            if app.app_id == "app" {
+            if app.agent_id == "app" {
                 Ok(McpEndpoint {
                     url: self.url.clone(),
                     token: "secret".into(),
                     headers: vec![],
                 })
             } else {
-                Err(format!("unknown app {}", app.app_id))
+                Err(format!("unknown app {}", app.agent_id))
             }
         }
     }

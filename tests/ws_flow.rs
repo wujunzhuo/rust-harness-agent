@@ -37,7 +37,7 @@ use serial_test::serial;
 
 use harness_agent::agent::{ServerCtx, build_agent};
 use harness_agent::api;
-use harness_agent::app_store::{AppRow, AppStore};
+use harness_agent::app_store::{AgentProfile, AgentProfileStore};
 use harness_agent::auth::{DEV_JWT_SECRET, issue_access_token, verify_access_token};
 use harness_agent::config::ServerLimits;
 use harness_agent::store::{SessionStore, SqliteStore};
@@ -370,13 +370,13 @@ struct TestEnv {
     mock: MockLlm,
 }
 
-/// The test app's shared secret (see [`app_spec`]).
+/// The test app's shared secret (see [`profile_spec`]).
 const TEST_API_KEY: &str = "test-api-key";
 
 /// One app row pointing at a mock LLM.
-fn app_spec(id: &str, api_key: &str, base_url: &str) -> AppRow {
-    AppRow {
-        id: id.into(),
+fn profile_spec(id: &str, api_key: &str, base_url: &str) -> AgentProfile {
+    AgentProfile {
+        agent_id: id.into(),
         api_key: api_key.into(),
         llm_base_url: base_url.into(),
         llm_model: Some("mock-model".into()),
@@ -387,9 +387,9 @@ fn app_spec(id: &str, api_key: &str, base_url: &str) -> AppRow {
 }
 
 /// Insert app rows into a store.
-async fn seed_apps(store: &dyn AppStore, apps: Vec<AppRow>) {
+async fn seed_apps(store: &dyn AgentProfileStore, apps: Vec<AgentProfile>) {
     for app in apps {
-        store.insert_app(app).await.expect("seed app");
+        store.insert_profile(app).await.expect("seed app");
     }
 }
 
@@ -398,7 +398,7 @@ async fn start_test_env(script: Vec<Scripted>) -> TestEnv {
     let store = SqliteStore::memory();
     seed_apps(
         store.as_ref(),
-        vec![app_spec("test", TEST_API_KEY, &llm_base_url)],
+        vec![profile_spec("test", TEST_API_KEY, &llm_base_url)],
     )
     .await;
     let ws_url = start_acp_server(store).await;
@@ -411,7 +411,7 @@ async fn start_test_env_with_timeout(script: Vec<Scripted>, timeout_secs: u64) -
     let store = SqliteStore::memory();
     seed_apps(
         store.as_ref(),
-        vec![app_spec("test", TEST_API_KEY, &llm_base_url)],
+        vec![profile_spec("test", TEST_API_KEY, &llm_base_url)],
     )
     .await;
     let limits = ServerLimits {
@@ -440,7 +440,7 @@ async fn start_mock_llm(script: Vec<Scripted>) -> (String, MockLlm) {
 }
 
 /// ACP server with a specific SQLite store, for restart-recovery tests.
-async fn start_acp_server_with_db(db_path: PathBuf, apps: Vec<AppRow>) -> String {
+async fn start_acp_server_with_db(db_path: PathBuf, apps: Vec<AgentProfile>) -> String {
     let server = ServerCtx::open(
         &db_path,
         DEV_JWT_SECRET.to_string(),
@@ -771,7 +771,7 @@ fn tool_call_updates(updates: &Updates, tool_call_id: &str) -> Vec<ToolCallUpdat
 /// Test-only shortcut: issue an access token directly with the dev secret.
 /// Browser clients obtain theirs from `/api/access_token` instead.
 fn access_token_for(api_key: &str) -> String {
-    let app_id = match api_key {
+    let agent_id = match api_key {
         TEST_API_KEY => "test",
         "key-a" => "app-a",
         "key-b" => "app-b",
@@ -780,7 +780,7 @@ fn access_token_for(api_key: &str) -> String {
     issue_access_token(
         DEV_JWT_SECRET,
         Duration::from_secs(3_600),
-        app_id,
+        agent_id,
         "test-subject",
     )
     .unwrap()
@@ -1047,7 +1047,7 @@ async fn cancelling_parallel_tools_preserves_a_complete_batch_for_the_next_promp
     let store = SqliteStore::memory();
     seed_apps(
         store.as_ref(),
-        vec![app_spec("test", TEST_API_KEY, &llm_base_url)],
+        vec![profile_spec("test", TEST_API_KEY, &llm_base_url)],
     )
     .await;
     let ws_url = start_acp_server(store.clone()).await;
@@ -1446,7 +1446,7 @@ async fn turn_deadline_caps_a_slow_streaming_reply() {
     let store = SqliteStore::memory();
     seed_apps(
         store.as_ref(),
-        vec![app_spec("test", TEST_API_KEY, &llm_base_url)],
+        vec![profile_spec("test", TEST_API_KEY, &llm_base_url)],
     )
     .await;
     let limits = ServerLimits {
@@ -1719,7 +1719,7 @@ async fn context_compression_retries_a_truncated_summary_and_reuses_the_checkpoi
         },
     ])
     .await;
-    let spec = app_spec("test", TEST_API_KEY, &llm_base_url);
+    let spec = profile_spec("test", TEST_API_KEY, &llm_base_url);
     let store = SqliteStore::memory();
     seed_apps(store.as_ref(), vec![spec]).await;
     let limits = ServerLimits {
@@ -1989,8 +1989,8 @@ async fn sessions_are_isolated_between_apps() {
     }])
     .await;
     let apps = vec![
-        app_spec("app-a", "key-a", &base_url_a),
-        app_spec("app-b", "key-b", &base_url_b),
+        profile_spec("app-a", "key-a", &base_url_a),
+        profile_spec("app-b", "key-b", &base_url_b),
     ];
     let store = SqliteStore::memory();
     seed_apps(store.as_ref(), apps).await;
@@ -2145,7 +2145,7 @@ async fn session_history_survives_a_server_restart() {
         },
     ])
     .await;
-    let apps = vec![app_spec("test", TEST_API_KEY, &llm_base_url)];
+    let apps = vec![profile_spec("test", TEST_API_KEY, &llm_base_url)];
     let db_dir = tempfile::tempdir().unwrap();
     let db_path = db_dir.path().join("sessions.db");
     let saved_id: Arc<Mutex<Option<SessionId>>> = Arc::new(Mutex::new(None));
@@ -2297,7 +2297,7 @@ async fn session_list_paginates_by_session_id_cursor() {
     let store = SqliteStore::memory();
     seed_apps(
         store.as_ref(),
-        vec![app_spec("test", TEST_API_KEY, "http://127.0.0.1:9/v1")],
+        vec![profile_spec("test", TEST_API_KEY, "http://127.0.0.1:9/v1")],
     )
     .await;
     for id in [
@@ -2605,7 +2605,7 @@ async fn session_delete_rejects_a_running_turn_until_it_finishes() {
 
 #[serial]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_broken_app_row_does_not_block_other_tenants() {
+async fn a_broken_profile_row_does_not_block_other_tenants() {
     // Write a malformed row straight into SQLite: `create-app` would reject it,
     // but an operator or a bad migration can still produce one. Looking up an
     // unrelated, valid app must not validate the whole table.
@@ -2613,12 +2613,12 @@ async fn a_broken_app_row_does_not_block_other_tenants() {
     let store = SqliteStore::memory();
     seed_apps(
         store.as_ref(),
-        vec![app_spec("test", TEST_API_KEY, &llm_base_url)],
+        vec![profile_spec("test", TEST_API_KEY, &llm_base_url)],
     )
     .await;
-    let mut broken = app_spec("broken", "broken-key", &llm_base_url);
+    let mut broken = profile_spec("broken", "broken-key", &llm_base_url);
     broken.llm_base_url = String::new();
-    store.insert_app(broken).await.unwrap();
+    store.insert_profile(broken).await.unwrap();
     let ws_url = start_acp_server(store).await;
     let http_base = ws_url.replacen("ws://", "http://", 1);
     let client = reqwest::Client::new();
@@ -2678,7 +2678,7 @@ async fn access_token_endpoint_exchanges_the_app_key_for_a_jwt() {
     assert!(body["expires_at"].as_i64().unwrap() > 0);
     assert!(body.get("app_key").is_none());
     let claims = verify_access_token(DEV_JWT_SECRET, access_token).unwrap();
-    assert_eq!(claims.app_id, "test");
+    assert_eq!(claims.agent_id, "test");
     assert_eq!(claims.sub, "browser-1");
 
     // A wrong app key gets a 401 and no token.
@@ -2715,7 +2715,7 @@ async fn app_info_endpoint_returns_app_table_settings() {
         .unwrap();
     assert_eq!(response.status(), reqwest::StatusCode::OK);
     let body: Value = response.json().await.unwrap();
-    assert_eq!(body["app_id"], json!("test"));
+    assert_eq!(body["agent_id"], json!("test"));
     assert_eq!(body["model"], json!("mock-model"));
     assert_eq!(body["context_model_window"], json!(131_072));
     assert_eq!(body["context_max_output_tokens"], json!(4_096));
@@ -2730,7 +2730,7 @@ async fn ephemeral_sessions_are_dropped_when_the_owner_disconnects() {
     }])
     .await;
     let store = SqliteStore::memory();
-    let mut app = app_spec("test", TEST_API_KEY, &llm_base_url);
+    let mut app = profile_spec("test", TEST_API_KEY, &llm_base_url);
     app.persistent_session = false;
     seed_apps(store.as_ref(), vec![app]).await;
     let ws_url = start_acp_server(store).await;
@@ -2936,27 +2936,27 @@ async fn prompt_response_carries_standard_usage_and_model() {
 // Deployment integration: external app resolver + public-key tokens
 // ---------------------------------------------------------------------------
 
-/// A fixture standing in for the closed-source deployment's `AppResolver`.
+/// A fixture standing in for the closed-source deployment's `AgentProfileResolver`.
 /// It has no local app table and never participates in token issuance.
 #[derive(Clone)]
 struct ExternalApps {
-    row: Arc<Mutex<Option<AppRow>>>,
+    row: Arc<Mutex<Option<AgentProfile>>>,
     calls: Arc<AtomicUsize>,
 }
 
 #[async_trait::async_trait]
-impl harness_agent::app_store::AppResolver for ExternalApps {
-    async fn app_by_id(
+impl harness_agent::app_store::AgentProfileResolver for ExternalApps {
+    async fn profile_by_id(
         &self,
         auth: &harness_agent::auth::AuthContext,
-    ) -> harness_agent::store::Result<Option<AppRow>> {
+    ) -> harness_agent::store::Result<Option<AgentProfile>> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         Ok(self
             .row
             .lock()
             .unwrap()
             .clone()
-            .filter(|row| row.id == auth.app_id))
+            .filter(|row| row.agent_id == auth.agent_id))
     }
 }
 
@@ -3003,7 +3003,7 @@ sQIDAQAB
 #[derive(serde::Serialize)]
 struct ExternalClaims {
     sub: String,
-    app_id: String,
+    agent_id: String,
     iat: i64,
     exp: i64,
     iss: &'static str,
@@ -3011,14 +3011,14 @@ struct ExternalClaims {
 }
 
 /// Tokens in this test are minted by the "internal service", not by the agent.
-fn external_token(app_id: &str, subject: &str) -> String {
+fn external_token(agent_id: &str, subject: &str) -> String {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs() as i64;
     let claims = ExternalClaims {
         sub: subject.into(),
-        app_id: app_id.into(),
+        agent_id: agent_id.into(),
         iat: now,
         exp: now + 600,
         iss: "internal-service",
@@ -3041,8 +3041,8 @@ async fn external_resolver_and_public_key_tokens_work_end_to_end() {
     }])
     .await;
     let resolver = ExternalApps {
-        row: Arc::new(Mutex::new(Some(AppRow {
-            id: "external-app".into(),
+        row: Arc::new(Mutex::new(Some(AgentProfile {
+            agent_id: "external-app".into(),
             // No local API key: the deployment's service owns authentication.
             api_key: String::new(),
             llm_base_url,
@@ -3210,7 +3210,7 @@ async fn custom_tool_factory_and_execution_backend_replace_builtin_bash() {
     let store = SqliteStore::memory();
     seed_apps(
         store.as_ref(),
-        vec![app_spec("test", TEST_API_KEY, &llm_base_url)],
+        vec![profile_spec("test", TEST_API_KEY, &llm_base_url)],
     )
     .await;
     let backend = RecordingBackend::default();
@@ -3333,7 +3333,7 @@ async fn mcp_tools_are_advertised_and_results_fed_back() {
     let store = SqliteStore::memory();
     seed_apps(
         store.as_ref(),
-        vec![app_spec("test", TEST_API_KEY, &llm_base_url)],
+        vec![profile_spec("test", TEST_API_KEY, &llm_base_url)],
     )
     .await;
     let factory = harness_agent::mcp::McpToolFactory::new(Arc::new(

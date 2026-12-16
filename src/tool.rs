@@ -19,7 +19,7 @@ use serde_json::{Map, Value, json};
 use tokio::sync::Semaphore;
 
 use crate::auth::AuthContext;
-use crate::config::AppConfig;
+use crate::config::AgentConfig;
 use crate::execution::{ExecutionBackend, SubprocessBackend};
 
 /// The app a connection is bound to, passed to [`ToolFactory::build`].
@@ -28,9 +28,9 @@ use crate::execution::{ExecutionBackend, SubprocessBackend};
 /// tool catalog without borrowing the app across an await point.
 #[derive(Debug, Clone)]
 pub struct AppBinding {
-    pub app_id: String,
+    pub agent_id: String,
     pub subject_id: String,
-    pub config: Arc<AppConfig>,
+    pub config: Arc<AgentConfig>,
     /// Full verified context: factories can use token-carried preferences
     /// without a side channel, e.g. to sign per-user tool credentials.
     pub auth: AuthContext,
@@ -243,15 +243,15 @@ impl Tool for EchoTool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::AppConfig;
+    use crate::config::AgentConfig;
     use crate::context::ContextConfig;
     use std::time::Duration;
 
     pub(crate) fn test_binding() -> AppBinding {
         AppBinding {
-            app_id: "app".into(),
+            agent_id: "app".into(),
             subject_id: "subject".into(),
-            config: Arc::new(AppConfig {
+            config: Arc::new(AgentConfig {
                 llm_base_url: "http://127.0.0.1:9/v1".into(),
                 llm_api_key: String::new(),
                 llm_model: Some("m".into()),
@@ -264,7 +264,7 @@ mod tests {
                 max_concurrent_tool_calls: 4,
             }),
             auth: AuthContext {
-                app_id: "app".into(),
+                agent_id: "app".into(),
                 subject_id: "subject".into(),
                 model: None,
                 llm_base_url: None,

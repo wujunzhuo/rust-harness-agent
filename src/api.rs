@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::agent::ServerCtx;
 use crate::app::{load_by_api_key, load_by_id};
-use crate::app_store::{AppResolver, AppStore};
+use crate::app_store::{AgentProfileResolver, AgentProfileStore};
 use crate::auth::{AuthContext, TokenVerifier, issue_access_token};
 use crate::config::ServerLimits;
 use crate::http_error::{app_error, error};
@@ -37,9 +37,9 @@ const MAX_SUBJECT_LEN: usize = 256;
 pub struct ApiState {
     /// App config for already verified tokens. In production this resolves
     /// apps through the tenant's own service.
-    pub store: Arc<dyn AppResolver>,
+    pub store: Arc<dyn AgentProfileResolver>,
     /// Local app administration, only available in the standalone demo.
-    pub admin_apps: Option<Arc<dyn AppStore>>,
+    pub admin_apps: Option<Arc<dyn AgentProfileStore>>,
     /// Verifies access tokens on every REST request.
     pub verifier: Arc<dyn TokenVerifier>,
     /// HMAC secret used only by the demo's token exchange.
@@ -88,7 +88,7 @@ struct IssueResponse {
 /// *request* settings, not the model a provider may report on a response.
 #[derive(Debug, Serialize)]
 struct AppInfoResponse {
-    app_id: String,
+    agent_id: String,
     model: String,
     /// `null` when the row stores no window and the agent discovers it at
     /// connection time.
@@ -121,7 +121,7 @@ pub async fn app_info(State(state): State<ApiState>, headers: HeaderMap) -> Resp
         Err(err) => return app_error(&err, "app_info"),
     };
     Json(AppInfoResponse {
-        app_id: app.id,
+        agent_id: app.agent_id,
         model: app.config.llm_model.clone().unwrap_or_default(),
         context_model_window: Some(app.config.context.model_window),
         context_max_output_tokens: app.config.context.max_output_tokens,
@@ -153,13 +153,14 @@ async fn access_token(State(state): State<ApiState>, Json(body): Json<IssueReque
         Ok(None) => return error(StatusCode::UNAUTHORIZED, "invalid_app_key"),
         Err(err) => return app_error(&err, "access_token"),
     };
-    let issued = match issue_access_token(signing_secret, state.jwt_ttl, &app.id, &body.subject) {
-        Ok(issued) => issued,
-        Err(err) => {
-            tracing::error!(err = %err, "failed to issue access token");
-            return error(StatusCode::INTERNAL_SERVER_ERROR, "signing_error");
-        }
-    };
+    let issued =
+        match issue_access_token(signing_secret, state.jwt_ttl, &app.agent_id, &body.subject) {
+            Ok(issued) => issued,
+            Err(err) => {
+                tracing::error!(err = %err, "failed to issue access token");
+                return error(StatusCode::INTERNAL_SERVER_ERROR, "signing_error");
+            }
+        };
     (
         StatusCode::OK,
         Json(IssueResponse {

@@ -8,13 +8,13 @@
 //! Every request is self-contained: it creates a temporary ACP connection,
 //! claims the session, runs one turn and closes. No cross-request state is
 //! required, which suits serverless deployments. The session belongs to the
-//! JWT's `(app_id, sub)`; a foreign `X-Session-Id` is rejected.
+//! JWT's `(agent_id, sub)`; a foreign `X-Session-Id` is rejected.
 //!
 //! Error semantics (JSON `{ "error": reason }`, reasons match the ACP
 //! taxonomy in `error.rs`):
 //! - `400 invalid_request` / `empty_prompt` / `unsupported_protocol`: bad input
 //! - `401 missing_access_token` / `invalid_access_token` / `unknown_app`
-//! - `404 session_not_found`: the id does not exist for this `(app_id, sub)`
+//! - `404 session_not_found`: the id does not exist for this `(agent_id, sub)`
 //! - `409 session_in_use` / `turn_in_progress`: concurrent use of a session
 //! - `500 apps_file_error` / `storage_error` / `tools_error`: server-side faults
 //!
@@ -188,14 +188,14 @@ async fn close(State(state): State<TurnHttpState>, headers: HeaderMap) -> Respon
     if let Err(err) = state
         .ctx
         .sessions
-        .release_session(&auth.app_id, &auth.subject_id, &session_id)
+        .release_session(&auth.agent_id, &auth.subject_id, &session_id)
         .await
     {
         return session_error(&err);
     }
     if let Some(hook) = &state.ctx.session_close_hook
         && let Err(err) = hook(
-            auth.app_id.clone(),
+            auth.agent_id.clone(),
             auth.subject_id.clone(),
             session_id.clone(),
         )
@@ -240,7 +240,7 @@ async fn turn(State(state): State<TurnHttpState>, headers: HeaderMap, body: Byte
         None => return error(StatusCode::UNAUTHORIZED, "missing_access_token"),
     };
     let auth = AuthContext::from_claims(&claims);
-    let app_id = auth.app_id.clone();
+    let agent_id = auth.agent_id.clone();
     let subject = auth.subject_id.clone();
 
     let mut loaded = match load_by_id(
@@ -270,7 +270,7 @@ async fn turn(State(state): State<TurnHttpState>, headers: HeaderMap, body: Byte
 
     let session_id = match headers.get(SESSION_HEADER).and_then(|v| v.to_str().ok()) {
         Some(id) if !id.is_empty() => id.to_string(),
-        _ => match state.ctx.sessions.create(&app_id, &subject).await {
+        _ => match state.ctx.sessions.create(&agent_id, &subject).await {
             Ok(id) => id,
             Err(err) => return session_error(&err),
         },
@@ -278,7 +278,7 @@ async fn turn(State(state): State<TurnHttpState>, headers: HeaderMap, body: Byte
     if let Err(err) = state
         .ctx
         .sessions
-        .claim_session(&app_id, &subject, &session_id, &subject)
+        .claim_session(&agent_id, &subject, &session_id, &subject)
         .await
     {
         return session_error(&err);
@@ -286,7 +286,7 @@ async fn turn(State(state): State<TurnHttpState>, headers: HeaderMap, body: Byte
     let turn_handle = match state
         .ctx
         .sessions
-        .begin_turn(&app_id, &subject, &session_id)
+        .begin_turn(&agent_id, &subject, &session_id)
         .await
     {
         Ok(handle) => handle,
@@ -316,7 +316,7 @@ async fn turn(State(state): State<TurnHttpState>, headers: HeaderMap, body: Byte
     });
 
     let run_ctx = state.ctx.clone();
-    let run_app = app_id.clone();
+    let run_app = agent_id.clone();
     let run_sub = subject.clone();
     let run_sid = session_id.clone();
     let run_prompt = body.prompt.clone();

@@ -89,8 +89,8 @@ impl MemorySessionStore {
         state
     }
 
-    fn key(app: &str, subject: &str, session: &str) -> Key {
-        (app.to_string(), subject.to_string(), session.to_string())
+    fn key(agent: &str, subject: &str, session: &str) -> Key {
+        (agent.to_string(), subject.to_string(), session.to_string())
     }
 
     fn live(state: &MemoryState, key: &Key) -> Result<()> {
@@ -104,9 +104,9 @@ impl MemorySessionStore {
 
 #[async_trait]
 impl SessionStore for MemorySessionStore {
-    async fn create_session(&self, app: &str, subject: &str, session: &str) -> Result<()> {
+    async fn create_session(&self, agent: &str, subject: &str, session: &str) -> Result<()> {
         let mut state = self.lock();
-        let key = Self::key(app, subject, session);
+        let key = Self::key(agent, subject, session);
         let created_order = state.next_created_order;
         state.next_created_order += 1;
         state
@@ -133,7 +133,7 @@ impl SessionStore for MemorySessionStore {
 
     async fn list_sessions(
         &self,
-        app: &str,
+        agent: &str,
         subject: &str,
         after: Option<&str>,
         limit: usize,
@@ -142,7 +142,7 @@ impl SessionStore for MemorySessionStore {
         let mut entries: Vec<(u64, String)> = state
             .sessions
             .iter()
-            .filter(|((a, s, _), record)| a == app && s == subject && !record.deleted)
+            .filter(|((a, s, _), record)| a == agent && s == subject && !record.deleted)
             .map(|((_, _, id), record)| (record.created_order, id.clone()))
             .collect();
         entries.sort_unstable_by(|a, b| b.0.cmp(&a.0));
@@ -162,9 +162,9 @@ impl SessionStore for MemorySessionStore {
             .collect())
     }
 
-    async fn delete_session(&self, app: &str, subject: &str, session: &str) -> Result<bool> {
+    async fn delete_session(&self, agent: &str, subject: &str, session: &str) -> Result<bool> {
         let mut state = self.lock();
-        let key = Self::key(app, subject, session);
+        let key = Self::key(agent, subject, session);
         match state.sessions.get_mut(&key) {
             Some(record) if !record.deleted => {
                 record.deleted = true;
@@ -174,9 +174,9 @@ impl SessionStore for MemorySessionStore {
         }
     }
 
-    async fn version(&self, app: &str, subject: &str, session: &str) -> Result<StoreVersion> {
+    async fn version(&self, agent: &str, subject: &str, session: &str) -> Result<StoreVersion> {
         let state = self.lock();
-        let key = Self::key(app, subject, session);
+        let key = Self::key(agent, subject, session);
         Self::live(&state, &key)?;
         let record = &state.sessions[&key];
         Ok(StoreVersion {
@@ -187,14 +187,14 @@ impl SessionStore for MemorySessionStore {
 
     async fn append_message(
         &self,
-        app: &str,
+        agent: &str,
         subject: &str,
         session: &str,
         expected_version: Option<u64>,
         message: &StoredMessage,
     ) -> Result<u64> {
         let mut state = self.lock();
-        let key = Self::key(app, subject, session);
+        let key = Self::key(agent, subject, session);
         Self::live(&state, &key)?;
         let record = state.sessions.get_mut(&key).unwrap();
         if let Some(expected) = expected_version
@@ -219,14 +219,14 @@ impl SessionStore for MemorySessionStore {
 
     async fn load_message_history(
         &self,
-        app: &str,
+        agent: &str,
         subject: &str,
         session: &str,
         after_id: Option<u64>,
         limit: usize,
     ) -> Result<Vec<StoredMessage>> {
         let state = self.lock();
-        let key = Self::key(app, subject, session);
+        let key = Self::key(agent, subject, session);
         Self::live(&state, &key)?;
         Ok(state
             .messages
@@ -272,23 +272,26 @@ mod tests {
     #[tokio::test]
     async fn version_reports_newest_checkpoint_seq() {
         let store = MemorySessionStore::new();
-        store.create_session("app", "subject", "s1").await.unwrap();
         store
-            .append_message("app", "subject", "s1", None, &message("a"))
+            .create_session("agent", "subject", "s1")
+            .await
+            .unwrap();
+        store
+            .append_message("agent", "subject", "s1", None, &message("a"))
             .await
             .unwrap();
         let mut checkpoint = message("{}");
         checkpoint.kind = MessageKind::Checkpoint;
         store
-            .append_message("app", "subject", "s1", None, &checkpoint)
+            .append_message("agent", "subject", "s1", None, &checkpoint)
             .await
             .unwrap();
         store
-            .append_message("app", "subject", "s1", None, &message("b"))
+            .append_message("agent", "subject", "s1", None, &message("b"))
             .await
             .unwrap();
         assert_eq!(
-            store.version("app", "subject", "s1").await.unwrap(),
+            store.version("agent", "subject", "s1").await.unwrap(),
             StoreVersion {
                 version: 3,
                 checkpoint: 2
@@ -299,9 +302,12 @@ mod tests {
     #[tokio::test]
     async fn append_is_monotonic_and_cas_enforced() {
         let store = MemorySessionStore::new();
-        store.create_session("app", "subject", "s1").await.unwrap();
+        store
+            .create_session("agent", "subject", "s1")
+            .await
+            .unwrap();
         assert_eq!(
-            store.version("app", "subject", "s1").await.unwrap(),
+            store.version("agent", "subject", "s1").await.unwrap(),
             StoreVersion {
                 version: 0,
                 checkpoint: 0
@@ -309,14 +315,14 @@ mod tests {
         );
         assert_eq!(
             store
-                .append_message("app", "subject", "s1", Some(0), &message("a"))
+                .append_message("agent", "subject", "s1", Some(0), &message("a"))
                 .await
                 .unwrap(),
             1
         );
         assert!(matches!(
             store
-                .append_message("app", "subject", "s1", Some(0), &message("b"))
+                .append_message("agent", "subject", "s1", Some(0), &message("b"))
                 .await,
             Err(StoreError::Conflict {
                 expected: 0,
@@ -324,11 +330,11 @@ mod tests {
             })
         ));
         store
-            .append_message("app", "subject", "s1", Some(1), &message("b"))
+            .append_message("agent", "subject", "s1", Some(1), &message("b"))
             .await
             .unwrap();
         let history = store
-            .load_message_history("app", "subject", "s1", None, 10)
+            .load_message_history("agent", "subject", "s1", None, 10)
             .await
             .unwrap();
         assert_eq!(
@@ -336,7 +342,7 @@ mod tests {
             vec![1, 2]
         );
         let page = store
-            .load_message_history("app", "subject", "s1", Some(1), 10)
+            .load_message_history("agent", "subject", "s1", Some(1), 10)
             .await
             .unwrap();
         assert_eq!(page.len(), 1);
@@ -346,21 +352,29 @@ mod tests {
     #[tokio::test]
     async fn delete_hides_session_but_not_the_message_log() {
         let store = MemorySessionStore::new();
-        store.create_session("app", "subject", "s1").await.unwrap();
         store
-            .append_message("app", "subject", "s1", None, &message("a"))
+            .create_session("agent", "subject", "s1")
             .await
             .unwrap();
-        assert!(store.delete_session("app", "subject", "s1").await.unwrap());
+        store
+            .append_message("agent", "subject", "s1", None, &message("a"))
+            .await
+            .unwrap();
         assert!(
             store
-                .list_sessions("app", "subject", None, 10)
+                .delete_session("agent", "subject", "s1")
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .list_sessions("agent", "subject", None, 10)
                 .await
                 .unwrap()
                 .is_empty()
         );
         assert!(matches!(
-            store.version("app", "subject", "s1").await,
+            store.version("agent", "subject", "s1").await,
             Err(StoreError::NotFound(_))
         ));
     }

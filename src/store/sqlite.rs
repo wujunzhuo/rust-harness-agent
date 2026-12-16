@@ -1,5 +1,5 @@
 //! SQLite [`SessionStore`]: append-only DSH-style events plus session metadata.
-//! App configuration is delegated to [`crate::app_store::SqliteAppStore`].
+//! App configuration is delegated to [`crate::app_store::SqliteAgentProfileStore`].
 
 use async_trait::async_trait;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -11,7 +11,9 @@ use tokio::sync::{mpsc, oneshot};
 use super::{
     MessageKind, Result, SessionMeta, SessionStore, StoreError, StoreVersion, StoredMessage,
 };
-use crate::app_store::{AppResolver, AppRow, AppStore, SqliteAppStore};
+use crate::app_store::{
+    AgentProfile, AgentProfileResolver, AgentProfileStore, SqliteAgentProfileStore,
+};
 use crate::auth::AuthContext;
 
 impl From<mpsc::error::SendError<Command>> for StoreError {
@@ -28,32 +30,32 @@ impl From<oneshot::error::RecvError> for StoreError {
 
 enum Command {
     Create {
-        app: String,
+        agent: String,
         subject: String,
         session: String,
         reply: oneshot::Sender<Result<()>>,
     },
     List {
-        app: String,
+        agent: String,
         subject: String,
         after: Option<String>,
         limit: usize,
         reply: oneshot::Sender<Result<Vec<SessionMeta>>>,
     },
     Delete {
-        app: String,
+        agent: String,
         subject: String,
         session: String,
         reply: oneshot::Sender<Result<bool>>,
     },
     Version {
-        app: String,
+        agent: String,
         subject: String,
         session: String,
         reply: oneshot::Sender<Result<StoreVersion>>,
     },
     Append {
-        app: String,
+        agent: String,
         subject: String,
         session: String,
         expected: Option<u64>,
@@ -61,7 +63,7 @@ enum Command {
         reply: oneshot::Sender<Result<u64>>,
     },
     History {
-        app: String,
+        agent: String,
         subject: String,
         session: String,
         after_seq: Option<u64>,
@@ -73,7 +75,7 @@ enum Command {
 
 #[derive(Clone)]
 pub struct SqliteStore {
-    apps: SqliteAppStore,
+    apps: SqliteAgentProfileStore,
     tx: mpsc::Sender<Command>,
     handle: Arc<Mutex<Option<JoinHandle<()>>>>,
 }
@@ -81,17 +83,20 @@ pub struct SqliteStore {
 impl SqliteStore {
     pub fn open(path: &Path) -> Result<Arc<Self>> {
         let conn = Connection::open(path).map_err(|err| StoreError::Open(err.to_string()))?;
-        let apps = SqliteAppStore::open(path)?;
+        let apps = SqliteAgentProfileStore::open(path)?;
         Self::from_connection_with_apps(conn, apps)
     }
 
     pub fn memory() -> Arc<Self> {
         let conn = Connection::open_in_memory().expect("open in-memory sqlite");
-        Self::from_connection_with_apps(conn, SqliteAppStore::memory())
+        Self::from_connection_with_apps(conn, SqliteAgentProfileStore::memory())
             .expect("initialize in-memory sqlite")
     }
 
-    fn from_connection_with_apps(conn: Connection, apps: SqliteAppStore) -> Result<Arc<Self>> {
+    fn from_connection_with_apps(
+        conn: Connection,
+        apps: SqliteAgentProfileStore,
+    ) -> Result<Arc<Self>> {
         init_schema(&conn)?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         let (tx, rx) = mpsc::channel(1024);
@@ -117,28 +122,28 @@ impl SqliteStore {
 }
 
 #[async_trait]
-impl AppResolver for SqliteStore {
-    async fn app_by_id(&self, auth: &AuthContext) -> Result<Option<AppRow>> {
-        self.apps.app_by_id(auth).await
+impl AgentProfileResolver for SqliteStore {
+    async fn profile_by_id(&self, auth: &AuthContext) -> Result<Option<AgentProfile>> {
+        self.apps.profile_by_id(auth).await
     }
 }
 
 #[async_trait]
-impl AppStore for SqliteStore {
-    async fn app_by_api_key(&self, api_key: &str) -> Result<Option<AppRow>> {
-        self.apps.app_by_api_key(api_key).await
+impl AgentProfileStore for SqliteStore {
+    async fn profile_by_api_key(&self, api_key: &str) -> Result<Option<AgentProfile>> {
+        self.apps.profile_by_api_key(api_key).await
     }
 
-    async fn insert_app(&self, row: AppRow) -> Result<()> {
-        self.apps.insert_app(row).await
+    async fn insert_profile(&self, row: AgentProfile) -> Result<()> {
+        self.apps.insert_profile(row).await
     }
 }
 
 #[async_trait]
 impl SessionStore for SqliteStore {
-    async fn create_session(&self, app: &str, subject: &str, session: &str) -> Result<()> {
+    async fn create_session(&self, agent: &str, subject: &str, session: &str) -> Result<()> {
         self.request(|reply| Command::Create {
-            app: app.into(),
+            agent: agent.into(),
             subject: subject.into(),
             session: session.into(),
             reply,
@@ -148,13 +153,13 @@ impl SessionStore for SqliteStore {
 
     async fn list_sessions(
         &self,
-        app: &str,
+        agent: &str,
         subject: &str,
         after: Option<&str>,
         limit: usize,
     ) -> Result<Vec<SessionMeta>> {
         self.request(|reply| Command::List {
-            app: app.into(),
+            agent: agent.into(),
             subject: subject.into(),
             after: after.map(str::to_string),
             limit,
@@ -163,9 +168,9 @@ impl SessionStore for SqliteStore {
         .await
     }
 
-    async fn delete_session(&self, app: &str, subject: &str, session: &str) -> Result<bool> {
+    async fn delete_session(&self, agent: &str, subject: &str, session: &str) -> Result<bool> {
         self.request(|reply| Command::Delete {
-            app: app.into(),
+            agent: agent.into(),
             subject: subject.into(),
             session: session.into(),
             reply,
@@ -173,9 +178,9 @@ impl SessionStore for SqliteStore {
         .await
     }
 
-    async fn version(&self, app: &str, subject: &str, session: &str) -> Result<StoreVersion> {
+    async fn version(&self, agent: &str, subject: &str, session: &str) -> Result<StoreVersion> {
         self.request(|reply| Command::Version {
-            app: app.into(),
+            agent: agent.into(),
             subject: subject.into(),
             session: session.into(),
             reply,
@@ -185,14 +190,14 @@ impl SessionStore for SqliteStore {
 
     async fn append_message(
         &self,
-        app: &str,
+        agent: &str,
         subject: &str,
         session: &str,
         expected_version: Option<u64>,
         message: &StoredMessage,
     ) -> Result<u64> {
         self.request(|reply| Command::Append {
-            app: app.into(),
+            agent: agent.into(),
             subject: subject.into(),
             session: session.into(),
             expected: expected_version,
@@ -204,14 +209,14 @@ impl SessionStore for SqliteStore {
 
     async fn load_message_history(
         &self,
-        app: &str,
+        agent: &str,
         subject: &str,
         session: &str,
         after_seq: Option<u64>,
         limit: usize,
     ) -> Result<Vec<StoredMessage>> {
         self.request(|reply| Command::History {
-            app: app.into(),
+            agent: agent.into(),
             subject: subject.into(),
             session: session.into(),
             after_seq,
@@ -237,24 +242,24 @@ impl SessionStore for SqliteStore {
 fn init_schema(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS session_meta (
-             app_id TEXT NOT NULL,
+             agent_id TEXT NOT NULL,
              subject_id TEXT NOT NULL,
              session_id TEXT NOT NULL,
              deleted INTEGER NOT NULL DEFAULT 0,
              checkpoint_seq INTEGER NOT NULL DEFAULT 0,
              created_order INTEGER NOT NULL,
-             PRIMARY KEY (app_id, subject_id, session_id)
+             PRIMARY KEY (agent_id, subject_id, session_id)
          );
          CREATE TABLE IF NOT EXISTS message (
-             app_id TEXT NOT NULL,
+             agent_id TEXT NOT NULL,
              subject_id TEXT NOT NULL,
              session_id TEXT NOT NULL,
              seq INTEGER NOT NULL,
              payload TEXT NOT NULL,
-             PRIMARY KEY (app_id, subject_id, session_id, seq)
+             PRIMARY KEY (agent_id, subject_id, session_id, seq)
          );
          CREATE INDEX IF NOT EXISTS message_session
-             ON message(app_id, subject_id, session_id, seq);",
+             ON message(agent_id, subject_id, session_id, seq);",
     )?;
     Ok(())
 }
@@ -263,7 +268,7 @@ fn run(mut conn: Connection, mut rx: mpsc::Receiver<Command>) {
     while let Some(command) = rx.blocking_recv() {
         match command {
             Command::Create {
-                app,
+                agent,
                 subject,
                 session,
                 reply,
@@ -276,16 +281,16 @@ fn run(mut conn: Connection, mut rx: mpsc::Receiver<Command>) {
                     )?;
                     conn.execute(
                         "INSERT OR IGNORE INTO session_meta
-                         (app_id, subject_id, session_id, created_order)
+                         (agent_id, subject_id, session_id, created_order)
                          VALUES (?1, ?2, ?3, ?4)",
-                        params![app, subject, session, next],
+                        params![agent, subject, session, next],
                     )?;
                     Ok(())
                 })();
                 let _ = reply.send(result);
             }
             Command::List {
-                app,
+                agent,
                 subject,
                 after,
                 limit,
@@ -294,11 +299,11 @@ fn run(mut conn: Connection, mut rx: mpsc::Receiver<Command>) {
                 let result = (|| -> Result<Vec<SessionMeta>> {
                     let mut stmt = conn.prepare(
                         "SELECT session_id, created_order FROM session_meta
-                         WHERE app_id = ?1 AND subject_id = ?2 AND deleted = 0
+                         WHERE agent_id = ?1 AND subject_id = ?2 AND deleted = 0
                          ORDER BY created_order DESC",
                     )?;
                     let rows = stmt
-                        .query_map(params![app, subject], |row| {
+                        .query_map(params![agent, subject], |row| {
                             Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
                         })?
                         .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -318,7 +323,7 @@ fn run(mut conn: Connection, mut rx: mpsc::Receiver<Command>) {
                 let _ = reply.send(result);
             }
             Command::Delete {
-                app,
+                agent,
                 subject,
                 session,
                 reply,
@@ -326,24 +331,24 @@ fn run(mut conn: Connection, mut rx: mpsc::Receiver<Command>) {
                 let result = conn
                     .execute(
                         "UPDATE session_meta SET deleted = 1
-                         WHERE app_id = ?1 AND subject_id = ?2 AND session_id = ?3 AND deleted = 0",
-                        params![app, subject, session],
+                         WHERE agent_id = ?1 AND subject_id = ?2 AND session_id = ?3 AND deleted = 0",
+                        params![agent, subject, session],
                     )
                     .map(|rows| rows > 0)
                     .map_err(StoreError::from);
                 let _ = reply.send(result);
             }
             Command::Version {
-                app,
+                agent,
                 subject,
                 session,
                 reply,
             } => {
-                let result = session_version(&conn, &app, &subject, &session);
+                let result = session_version(&conn, &agent, &subject, &session);
                 let _ = reply.send(result);
             }
             Command::Append {
-                app,
+                agent,
                 subject,
                 session,
                 expected,
@@ -352,7 +357,7 @@ fn run(mut conn: Connection, mut rx: mpsc::Receiver<Command>) {
             } => {
                 let result = (|| -> Result<u64> {
                     let tx = conn.transaction()?;
-                    let current = session_version(&tx, &app, &subject, &session)?;
+                    let current = session_version(&tx, &agent, &subject, &session)?;
                     if let Some(expected) = expected
                         && current.version != expected
                     {
@@ -366,11 +371,11 @@ fn run(mut conn: Connection, mut rx: mpsc::Receiver<Command>) {
                     let mut stored = message;
                     stored.seq = seq;
                     tx.execute(
-                        "INSERT INTO message(seq, app_id, subject_id, session_id, payload)
+                        "INSERT INTO message(seq, agent_id, subject_id, session_id, payload)
                          VALUES (?1, ?2, ?3, ?4, ?5)",
                         params![
                             seq as i64,
-                            app,
+                            agent,
                             subject,
                             session,
                             serde_json::to_string(&stored)?,
@@ -379,8 +384,8 @@ fn run(mut conn: Connection, mut rx: mpsc::Receiver<Command>) {
                     if is_checkpoint {
                         tx.execute(
                             "UPDATE session_meta SET checkpoint_seq = ?4
-                             WHERE app_id = ?1 AND subject_id = ?2 AND session_id = ?3",
-                            params![app, subject, session, seq as i64],
+                             WHERE agent_id = ?1 AND subject_id = ?2 AND session_id = ?3",
+                            params![agent, subject, session, seq as i64],
                         )?;
                     }
                     tx.commit()?;
@@ -389,7 +394,7 @@ fn run(mut conn: Connection, mut rx: mpsc::Receiver<Command>) {
                 let _ = reply.send(result);
             }
             Command::History {
-                app,
+                agent,
                 subject,
                 session,
                 after_seq,
@@ -397,16 +402,16 @@ fn run(mut conn: Connection, mut rx: mpsc::Receiver<Command>) {
                 reply,
             } => {
                 let result = (|| -> Result<Vec<StoredMessage>> {
-                    session_version(&conn, &app, &subject, &session)?;
+                    session_version(&conn, &agent, &subject, &session)?;
                     let mut stmt = conn.prepare(
                         "SELECT payload FROM message
-                         WHERE app_id = ?1 AND subject_id = ?2 AND session_id = ?3 AND seq > ?4
+                         WHERE agent_id = ?1 AND subject_id = ?2 AND session_id = ?3 AND seq > ?4
                          ORDER BY seq LIMIT ?5",
                     )?;
                     let rows = stmt
                         .query_map(
                             params![
-                                app,
+                                agent,
                                 subject,
                                 session,
                                 after_seq.unwrap_or(0) as i64,
@@ -428,15 +433,15 @@ fn run(mut conn: Connection, mut rx: mpsc::Receiver<Command>) {
 
 fn session_version(
     conn: &Connection,
-    app: &str,
+    agent: &str,
     subject: &str,
     session: &str,
 ) -> Result<StoreVersion> {
     let meta: Option<(i64, i64)> = conn
         .query_row(
             "SELECT deleted, checkpoint_seq FROM session_meta
-             WHERE app_id = ?1 AND subject_id = ?2 AND session_id = ?3",
-            params![app, subject, session],
+             WHERE agent_id = ?1 AND subject_id = ?2 AND session_id = ?3",
+            params![agent, subject, session],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
@@ -448,8 +453,8 @@ fn session_version(
     }
     let version: i64 = conn.query_row(
         "SELECT COALESCE(MAX(seq), 0) FROM message
-         WHERE app_id = ?1 AND subject_id = ?2 AND session_id = ?3",
-        params![app, subject, session],
+         WHERE agent_id = ?1 AND subject_id = ?2 AND session_id = ?3",
+        params![agent, subject, session],
         |row| row.get(0),
     )?;
     Ok(StoreVersion {
@@ -495,10 +500,13 @@ mod tests {
     #[tokio::test]
     async fn version_reports_newest_checkpoint_seq() {
         let store = SqliteStore::memory();
-        store.create_session("app", "subject", "s1").await.unwrap();
+        store
+            .create_session("agent", "subject", "s1")
+            .await
+            .unwrap();
         store
             .append_message(
-                "app",
+                "agent",
                 "subject",
                 "s1",
                 None,
@@ -508,7 +516,7 @@ mod tests {
             .unwrap();
         store
             .append_message(
-                "app",
+                "agent",
                 "subject",
                 "s1",
                 None,
@@ -518,7 +526,7 @@ mod tests {
             .unwrap();
         store
             .append_message(
-                "app",
+                "agent",
                 "subject",
                 "s1",
                 None,
@@ -527,7 +535,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            store.version("app", "subject", "s1").await.unwrap(),
+            store.version("agent", "subject", "s1").await.unwrap(),
             StoreVersion {
                 version: 3,
                 checkpoint: 2
@@ -538,9 +546,12 @@ mod tests {
     #[tokio::test]
     async fn append_history_and_cas() {
         let store = SqliteStore::memory();
-        store.create_session("app", "subject", "s1").await.unwrap();
+        store
+            .create_session("agent", "subject", "s1")
+            .await
+            .unwrap();
         assert_eq!(
-            store.version("app", "subject", "s1").await.unwrap(),
+            store.version("agent", "subject", "s1").await.unwrap(),
             StoreVersion {
                 version: 0,
                 checkpoint: 0
@@ -549,7 +560,7 @@ mod tests {
         assert_eq!(
             store
                 .append_message(
-                    "app",
+                    "agent",
                     "subject",
                     "s1",
                     Some(0),
@@ -562,7 +573,7 @@ mod tests {
         assert!(matches!(
             store
                 .append_message(
-                    "app",
+                    "agent",
                     "subject",
                     "s1",
                     Some(0),
@@ -576,7 +587,7 @@ mod tests {
         ));
         store
             .append_message(
-                "app",
+                "agent",
                 "subject",
                 "s1",
                 Some(1),
@@ -585,7 +596,7 @@ mod tests {
             .await
             .unwrap();
         let history = store
-            .load_message_history("app", "subject", "s1", None, 10)
+            .load_message_history("agent", "subject", "s1", None, 10)
             .await
             .unwrap();
         assert_eq!(
@@ -594,7 +605,7 @@ mod tests {
         );
         assert_eq!(history[1].kind, MessageKind::Checkpoint);
         let page = store
-            .load_message_history("app", "subject", "s1", Some(1), 10)
+            .load_message_history("agent", "subject", "s1", Some(1), 10)
             .await
             .unwrap();
         assert_eq!(page.len(), 1);
@@ -604,10 +615,13 @@ mod tests {
     #[tokio::test]
     async fn delete_is_soft_and_hides_listing() {
         let store = SqliteStore::memory();
-        store.create_session("app", "subject", "s1").await.unwrap();
+        store
+            .create_session("agent", "subject", "s1")
+            .await
+            .unwrap();
         store
             .append_message(
-                "app",
+                "agent",
                 "subject",
                 "s1",
                 None,
@@ -615,16 +629,21 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(store.delete_session("app", "subject", "s1").await.unwrap());
         assert!(
             store
-                .list_sessions("app", "subject", None, 10)
+                .delete_session("agent", "subject", "s1")
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .list_sessions("agent", "subject", None, 10)
                 .await
                 .unwrap()
                 .is_empty()
         );
         assert!(matches!(
-            store.version("app", "subject", "s1").await,
+            store.version("agent", "subject", "s1").await,
             Err(StoreError::NotFound(_))
         ));
     }

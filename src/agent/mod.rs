@@ -3,7 +3,7 @@
 //! Architecture: one agent component per connection, all sharing a
 //! [`ServerCtx`]. A connection starts unbound; `initialize` is reachable
 //! without auth (it advertises the `access-token` method), and `authenticate`
-//! verifies the JWT in `_meta.accessToken`, resolving its `app_id` and opaque
+//! verifies the JWT in `_meta.accessToken`, resolving its `agent_id` and opaque
 //! `sub` (subject). Every session method reads that binding and answers
 //! `auth_required` when it is empty.
 //!
@@ -12,7 +12,7 @@
 //! binding. `session/prompt` / `session/cancel` name the session they target,
 //! and the server still enforces that a session is claimed by at most one live
 //! connection. Sessions live in the process-level [`SessionRegistry`] keyed by
-//! `(app_id, subject_id, session_id)`, so they survive disconnects. The SDK's
+//! `(agent_id, subject_id, session_id)`, so they survive disconnects. The SDK's
 //! factory builds the component before any message arrives, which is why the
 //! binding is a mutable slot rather than a parameter.
 //!
@@ -45,9 +45,9 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::app::{LoadedApp, load_by_id};
-use crate::app_store::AppResolver;
+use crate::app_store::AgentProfileResolver;
 use crate::auth::{AuthContext, TokenVerifier};
-use crate::config::{AppConfig, ServerLimits};
+use crate::config::{AgentConfig, ServerLimits};
 use crate::context::{ChatMessage, ImageRef, Role};
 use crate::error::AgentError;
 use crate::execution::{ExecutionBackend, SubprocessBackend};
@@ -80,7 +80,7 @@ pub type ToolMetadataProvider = Arc<dyn Fn(&AuthContext) -> Map<String, Value> +
 pub struct ServerCtx {
     /// App resolver used on the authenticated path. The app is read on every
     /// `authenticate`, so config edits apply to the next connection.
-    pub store: Arc<dyn AppResolver>,
+    pub store: Arc<dyn AgentProfileResolver>,
     /// Process-level session registry keyed by `(app, subject, session)`.
     pub sessions: SessionRegistry,
     /// Server-enforced budgets and limits, applied to every app.
@@ -113,7 +113,7 @@ impl ServerCtx {
     /// decide whose tokens it trusts. Per-app session engines are selected at
     /// authentication time. No local app administration is wired.
     pub fn with_stores(
-        store: Arc<dyn AppResolver>,
+        store: Arc<dyn AgentProfileResolver>,
         sessions: Arc<dyn SessionStore>,
         limits: ServerLimits,
         verifier: Arc<dyn TokenVerifier>,
@@ -131,7 +131,7 @@ impl ServerCtx {
     /// session store (e.g. to clean up external per-session resources when an
     /// owner disconnects).
     pub fn with_session_stores(
-        store: Arc<dyn AppResolver>,
+        store: Arc<dyn AgentProfileResolver>,
         sessions: Arc<dyn SessionStore>,
         memory_sessions: Arc<dyn SessionStore>,
         limits: ServerLimits,
@@ -189,7 +189,7 @@ impl ServerCtx {
 
     pub(crate) fn semaphore_for(&self, app: &crate::app::LoadedApp) -> Arc<tokio::sync::Semaphore> {
         let mut semaphores = self.tool_semaphores.lock().unwrap();
-        match semaphores.get(&app.id) {
+        match semaphores.get(&app.agent_id) {
             Some((limit, semaphore)) if *limit == app.config.max_concurrent_tool_calls => {
                 semaphore.clone()
             }
@@ -198,7 +198,7 @@ impl ServerCtx {
                     app.config.max_concurrent_tool_calls,
                 ));
                 semaphores.insert(
-                    app.id.clone(),
+                    app.agent_id.clone(),
                     (app.config.max_concurrent_tool_calls, semaphore.clone()),
                 );
                 semaphore
@@ -213,7 +213,7 @@ pub struct AppState {
     /// LLM provider client for this app.
     pub llm: LlmClient,
     /// This app's runtime configuration.
-    pub config: Arc<AppConfig>,
+    pub config: Arc<AgentConfig>,
 }
 
 /// The app and subject a connection is bound to, resolved at `authenticate`.
@@ -222,7 +222,7 @@ pub struct BoundApp {
     /// Deployment-specific MCP `_meta` for this connection.
     pub metadata: Map<String, Value>,
     /// Tenant id; namespaces this connection's sessions.
-    pub app_id: String,
+    pub agent_id: String,
     /// Opaque tenant-side identity from the access token's `sub` claim.
     pub subject_id: String,
     /// Full verified context from the access token.
@@ -249,7 +249,7 @@ impl BoundApp {
         let config = Arc::new(loaded.config.clone());
         let registry = tools
             .build(&crate::tool::AppBinding {
-                app_id: loaded.id.clone(),
+                agent_id: loaded.agent_id.clone(),
                 subject_id: auth.subject_id.clone(),
                 config: config.clone(),
                 auth: auth.clone(),
@@ -257,7 +257,7 @@ impl BoundApp {
             .await?;
         Ok(Self {
             metadata,
-            app_id: loaded.id.clone(),
+            agent_id: loaded.agent_id.clone(),
             subject_id: auth.subject_id.clone(),
             auth: auth.clone(),
             state: AppState {
@@ -278,7 +278,7 @@ impl BoundApp {
 struct TurnGuard {
     token: CancellationToken,
     sessions: SessionRegistry,
-    app_id: String,
+    agent_id: String,
     subject_id: String,
     session_id: String,
     turn: crate::session::TurnHandle,
@@ -298,13 +298,13 @@ impl Drop for TurnGuard {
         }
         self.token.cancel();
         let sessions = self.sessions.clone();
-        let app_id = self.app_id.clone();
+        let agent_id = self.agent_id.clone();
         let subject_id = self.subject_id.clone();
         let session_id = self.session_id.clone();
         let turn = self.turn.clone();
         tokio::spawn(async move {
             sessions
-                .end_turn(&app_id, &subject_id, &session_id, &turn)
+                .end_turn(&agent_id, &subject_id, &session_id, &turn)
                 .await;
         });
     }
@@ -584,7 +584,7 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
                 // can run on this connection.
                 auth_server
                     .sessions
-                    .set_persistent_session(&loaded.id, loaded.persistent_session);
+                    .set_persistent_session(&loaded.agent_id, loaded.persistent_session);
 
                 // Build before taking the binding lock: assembling tools may
                 // await a remote catalog, and no lock may be held across it.
@@ -619,14 +619,14 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
                 }
 
                 tracing::info!(
-                    app = %bound.app_id,
+                    app = %bound.agent_id,
                     subject = %bound.subject_id,
                     "connection authenticated"
                 );
                 *slot = Some(bound);
 
                 let mut meta = serde_json::Map::new();
-                meta.insert("appId".to_string(), json!(loaded.id));
+                meta.insert("appId".to_string(), json!(loaded.agent_id));
                 responder.respond(AuthenticateResponse::new().meta(meta))
             },
             on_receive_request!(),
@@ -648,7 +648,7 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
                 };
                 let session_id = match new_server
                     .sessions
-                    .create(&bound.app_id, &bound.subject_id)
+                    .create(&bound.agent_id, &bound.subject_id)
                     .await
                 {
                     Ok(session_id) => session_id,
@@ -659,7 +659,7 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
                 };
                 if let Err(err) = new_server
                     .sessions
-                    .claim_session(&bound.app_id, &bound.subject_id, &session_id, &new_owner)
+                    .claim_session(&bound.agent_id, &bound.subject_id, &session_id, &new_owner)
                     .await
                 {
                     let _ = responder.respond_with_error(AgentError::from(err).into());
@@ -691,7 +691,7 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
                 let rows = match list_server
                     .sessions
                     .list_sessions(
-                        &bound.app_id,
+                        &bound.agent_id,
                         &bound.subject_id,
                         req.cursor.as_deref(),
                         limit,
@@ -746,7 +746,7 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
                 let session_id = req.session_id.0.to_string();
                 if let Err(err) = load_server
                     .sessions
-                    .claim_session(&bound.app_id, &bound.subject_id, &session_id, &load_owner)
+                    .claim_session(&bound.agent_id, &bound.subject_id, &session_id, &load_owner)
                     .await
                 {
                     let _ = responder.respond_with_error(AgentError::from(err).into());
@@ -754,7 +754,7 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
                 }
                 let Some((history, _checkpoint)) = load_server
                     .sessions
-                    .snapshot(&bound.app_id, &bound.subject_id, &session_id)
+                    .snapshot(&bound.agent_id, &bound.subject_id, &session_id)
                     .await
                 else {
                     let _ = responder
@@ -784,7 +784,7 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
                 let session_id = req.session_id.0.to_string();
                 match delete_server
                     .sessions
-                    .delete_session(&bound.app_id, &bound.subject_id, &session_id)
+                    .delete_session(&bound.agent_id, &bound.subject_id, &session_id)
                     .await
                 {
                     Ok(true) => {
@@ -836,7 +836,7 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
                 }
                 if let Err(err) = prompt_server
                     .sessions
-                    .claim_session(&bound.app_id, &bound.subject_id, &session_id, &prompt_owner)
+                    .claim_session(&bound.agent_id, &bound.subject_id, &session_id, &prompt_owner)
                     .await
                 {
                     let _ = responder.respond_with_error(AgentError::from(err).into());
@@ -844,7 +844,7 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
                 }
                 let turn = match prompt_server
                     .sessions
-                    .begin_turn(&bound.app_id, &bound.subject_id, &session_id)
+                    .begin_turn(&bound.agent_id, &bound.subject_id, &session_id)
                     .await
                 {
                     Ok(turn) => turn,
@@ -858,7 +858,7 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
                 let task_cx = cx.clone();
                 let task_bound = bound.clone();
                 let task_sessions = prompt_server.sessions.clone();
-                let task_app_id = bound.app_id.clone();
+                let task_agent_id = bound.agent_id.clone();
                 let task_subject_id = bound.subject_id.clone();
                 let task_session_id = session_id.clone();
                 let task_turn = turn.clone();
@@ -872,7 +872,7 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
                     let mut guard = TurnGuard {
                         token: task_token.clone(),
                         sessions: task_sessions.clone(),
-                        app_id: task_app_id.clone(),
+                        agent_id: task_agent_id.clone(),
                         subject_id: task_subject_id.clone(),
                         session_id: task_session_id.clone(),
                         turn: task_turn.clone(),
@@ -898,7 +898,7 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
                     )
                     .await;
                     task_sessions
-                        .end_turn(&task_app_id, &task_subject_id, &task_session_id, &task_turn)
+                        .end_turn(&task_agent_id, &task_subject_id, &task_session_id, &task_turn)
                         .await;
                     guard.disarm();
                     let _ = outcome_tx.send(outcome);
@@ -979,7 +979,7 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
                         || !cancel_server
                             .sessions
                             .is_owner(
-                                &bound.app_id,
+                                &bound.agent_id,
                                 &bound.subject_id,
                                 &notif.session_id.0,
                                 &cancel_owner,
@@ -990,10 +990,10 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
                     }
                     let cancelled = cancel_server
                         .sessions
-                        .cancel(&bound.app_id, &bound.subject_id, &notif.session_id.0)
+                        .cancel(&bound.agent_id, &bound.subject_id, &notif.session_id.0)
                         .await;
                     tracing::debug!(
-                        app = %bound.app_id,
+                        app = %bound.agent_id,
                         session = %notif.session_id,
                         cancelled,
                         "session/cancel received"

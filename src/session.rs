@@ -1,7 +1,7 @@
 //! Session registry backed by SQLite.
 //!
 //! Sessions — not apps — are the unit of isolation, and are keyed by
-//! `(app_id, subject_id, session_id)`: `app_id` is the tenant, `subject_id` is
+//! `(agent_id, subject_id, session_id)`: `agent_id` is the tenant, `subject_id` is
 //! the tenant's opaque end-user identity from the access token, and
 //! `session_id` names a conversation within that scope. Rust never interprets
 //! the subject: it is only a namespace. A session is claimed by one live
@@ -117,7 +117,7 @@ pub struct SessionRegistry {
     store: Arc<dyn SessionStore>,
     /// Shared ephemeral store for apps that asked for ephemeral sessions.
     memory_store: Arc<dyn SessionStore>,
-    /// Persistence semantics chosen per app. The platform maps these to a
+    /// Persistence semantics chosen per agent. The platform maps these to a
     /// store in `store_for`; separate from `inner` so routing needs no await.
     persistent_apps: Arc<std::sync::RwLock<HashSet<String>>>,
     inner: Arc<Mutex<RegistryInner>>,
@@ -162,40 +162,40 @@ impl SessionRegistry {
         Ok(Self::with_store(store))
     }
 
-    /// Route the app's persistence flag to a concrete store. This is the
+    /// Route the agent's persistence flag to a concrete store. This is the
     /// platform's choice; tenants only say whether sessions should persist.
-    fn store_for(&self, app: &str) -> Arc<dyn SessionStore> {
-        if self.persistent_apps.read().unwrap().contains(app) {
+    fn store_for(&self, agent: &str) -> Arc<dyn SessionStore> {
+        if self.persistent_apps.read().unwrap().contains(agent) {
             self.store.clone()
         } else {
             self.memory_store.clone()
         }
     }
 
-    /// Record the semantics an app selected when it authenticated.
-    pub fn set_persistent_session(&self, app: &str, persistent: bool) {
+    /// Record the semantics an agent selected when it authenticated.
+    pub fn set_persistent_session(&self, agent: &str, persistent: bool) {
         let mut apps = self.persistent_apps.write().unwrap();
         if persistent {
-            apps.insert(app.to_string());
+            apps.insert(agent.to_string());
         } else {
-            apps.remove(app);
+            apps.remove(agent);
         }
     }
 
-    fn is_ephemeral(&self, app: &str) -> bool {
-        !self.persistent_apps.read().unwrap().contains(app)
+    fn is_ephemeral(&self, agent: &str) -> bool {
+        !self.persistent_apps.read().unwrap().contains(agent)
     }
 
-    /// List sessions through this app's configured store.
+    /// List sessions through this agent's configured store.
     pub async fn list_sessions(
         &self,
-        app_id: &str,
+        agent_id: &str,
         subject_id: &str,
         after: Option<&str>,
         limit: usize,
     ) -> Result<Vec<SessionMeta>, SessionError> {
-        self.store_for(app_id)
-            .list_sessions(app_id, subject_id, after, limit)
+        self.store_for(agent_id)
+            .list_sessions(agent_id, subject_id, after, limit)
             .await
             .map_err(SessionError::from)
     }
@@ -212,32 +212,32 @@ impl SessionRegistry {
         Ok(())
     }
 
-    /// Create a session under `(app_id, subject_id)` and return its id.
-    pub async fn create(&self, app_id: &str, subject_id: &str) -> Result<String, SessionError> {
+    /// Create a session under `(agent_id, subject_id)` and return its id.
+    pub async fn create(&self, agent_id: &str, subject_id: &str) -> Result<String, SessionError> {
         // UUID v7 is time-ordered and `.simple()` omits the hyphens.
         let id = Uuid::now_v7().simple().to_string();
-        self.store_for(app_id)
-            .create_session(app_id, subject_id, &id)
+        self.store_for(agent_id)
+            .create_session(agent_id, subject_id, &id)
             .await
             .map_err(SessionError::from)?;
         self.inner
             .lock()
             .await
             .created
-            .insert(key(app_id, subject_id, &id));
+            .insert(key(agent_id, subject_id, &id));
         Ok(id)
     }
 
     /// Append a message without a model name (tests / direct wiring).
     pub async fn append(
         &self,
-        app_id: &str,
+        agent_id: &str,
         subject_id: &str,
         session_id: &str,
         turn_id: u64,
         msg: ChatMessage,
     ) -> Result<(), SessionError> {
-        self.append_with_model(app_id, subject_id, session_id, turn_id, msg, None)
+        self.append_with_model(agent_id, subject_id, session_id, turn_id, msg, None)
             .await
     }
 
@@ -246,22 +246,22 @@ impl SessionRegistry {
     /// for assistant messages. All messages of a turn share its `turn_id`.
     pub async fn append_with_model(
         &self,
-        app_id: &str,
+        agent_id: &str,
         subject_id: &str,
         session_id: &str,
         turn_id: u64,
         msg: ChatMessage,
         model: Option<String>,
     ) -> Result<(), SessionError> {
-        let store = self.store_for(app_id);
+        let store = self.store_for(agent_id);
         let version = store
-            .version(app_id, subject_id, session_id)
+            .version(agent_id, subject_id, session_id)
             .await
             .map_err(SessionError::from)?;
         let stored = stored_message(turn_id, msg, model);
         store
             .append_message(
-                app_id,
+                agent_id,
                 subject_id,
                 session_id,
                 Some(version.version),
@@ -275,22 +275,22 @@ impl SessionRegistry {
     /// Commit a tool request and every matching result together.
     pub(crate) async fn append_tool_batch(
         &self,
-        app_id: &str,
+        agent_id: &str,
         subject_id: &str,
         session_id: &str,
         turn_id: u64,
         messages: Vec<(ChatMessage, Option<String>)>,
     ) -> Result<(), SessionError> {
-        let store = self.store_for(app_id);
+        let store = self.store_for(agent_id);
         let mut version = store
-            .version(app_id, subject_id, session_id)
+            .version(agent_id, subject_id, session_id)
             .await
             .map_err(SessionError::from)?
             .version;
         for (msg, model) in messages {
             version = store
                 .append_message(
-                    app_id,
+                    agent_id,
                     subject_id,
                     session_id,
                     Some(version),
@@ -305,13 +305,13 @@ impl SessionRegistry {
     /// Clone of a session's full history, or `None` if it is unknown.
     pub async fn history(
         &self,
-        app_id: &str,
+        agent_id: &str,
         subject_id: &str,
         session_id: &str,
     ) -> Option<Vec<ChatMessage>> {
         let history = self
-            .store_for(app_id)
-            .load_message_history(app_id, subject_id, session_id, None, usize::MAX)
+            .store_for(agent_id)
+            .load_message_history(agent_id, subject_id, session_id, None, usize::MAX)
             .await
             .ok()?;
         decode_messages(history)
@@ -325,28 +325,28 @@ impl SessionRegistry {
     /// message; nothing is written back to the database.
     pub async fn snapshot(
         &self,
-        app_id: &str,
+        agent_id: &str,
         subject_id: &str,
         session_id: &str,
     ) -> Option<(Vec<ChatMessage>, Option<SummaryCheckpoint>)> {
-        self.snapshot_inner(app_id, subject_id, session_id).await
+        self.snapshot_inner(agent_id, subject_id, session_id).await
     }
 
     async fn snapshot_inner(
         &self,
-        app_id: &str,
+        agent_id: &str,
         subject_id: &str,
         session_id: &str,
     ) -> Option<(Vec<ChatMessage>, Option<SummaryCheckpoint>)> {
-        let store = self.store_for(app_id);
-        let versions = store.version(app_id, subject_id, session_id).await.ok()?;
+        let store = self.store_for(agent_id);
+        let versions = store.version(agent_id, subject_id, session_id).await.ok()?;
         // `version()` also reports the newest checkpoint, so no backward scan
         // is needed. Read from the checkpoint itself: it carries the summary of
         // everything before it, and its own event is skipped by decode_messages.
         let after = versions.checkpoint.saturating_sub(1);
         let history = store
             .load_message_history(
-                app_id,
+                agent_id,
                 subject_id,
                 session_id,
                 (after > 0).then_some(after),
@@ -361,12 +361,12 @@ impl SessionRegistry {
             .and_then(|event| serde_json::from_str::<SummaryCheckpoint>(&event.data.content).ok());
         let mut messages = decode_messages(history)?;
 
-        let key = key(app_id, subject_id, session_id);
+        let key = key(agent_id, subject_id, session_id);
         let mut inner = self.inner.lock().await;
         // A live turn means this is a healthy in-progress turn, not a crash.
         let live = inner.turns.contains_key(&key);
         // An ephemeral store is not restarted history: no crash repair needed.
-        if !self.is_ephemeral(app_id)
+        if !self.is_ephemeral(agent_id)
             && !inner.created.contains(&key)
             && inner.repair_checked.insert(key)
             && !live
@@ -381,14 +381,14 @@ impl SessionRegistry {
     /// Replace a session's compression checkpoint.
     pub async fn set_checkpoint(
         &self,
-        app_id: &str,
+        agent_id: &str,
         subject_id: &str,
         session_id: &str,
         checkpoint: SummaryCheckpoint,
     ) -> Result<(), SessionError> {
-        let store = self.store_for(app_id);
+        let store = self.store_for(agent_id);
         let version = store
-            .version(app_id, subject_id, session_id)
+            .version(agent_id, subject_id, session_id)
             .await
             .map_err(SessionError::from)?;
         let value = serde_json::to_string(&checkpoint)
@@ -412,7 +412,7 @@ impl SessionRegistry {
         };
         store
             .append_message(
-                app_id,
+                agent_id,
                 subject_id,
                 session_id,
                 Some(version.version),
@@ -427,7 +427,7 @@ impl SessionRegistry {
     /// `(seq, tokens, tokenizer)`.
     pub async fn cache_token_counts(
         &self,
-        _app_id: &str,
+        _agent_id: &str,
         _subject_id: &str,
         _session_id: &str,
         _entries: Vec<(i64, u64, u8)>,
@@ -442,19 +442,19 @@ impl SessionRegistry {
     /// Messages are kept in the log.
     pub async fn delete_session(
         &self,
-        app_id: &str,
+        agent_id: &str,
         subject_id: &str,
         session_id: &str,
     ) -> Result<bool, SessionError> {
-        let key = key(app_id, subject_id, session_id);
+        let key = key(agent_id, subject_id, session_id);
         // Serialize the busy check and the soft delete with begin_turn.
         let mut inner = self.inner.lock().await;
         if inner.turns.contains_key(&key) {
             return Err(SessionError::TurnInProgress);
         }
         let deleted = self
-            .store_for(app_id)
-            .delete_session(app_id, subject_id, session_id)
+            .store_for(agent_id)
+            .delete_session(agent_id, subject_id, session_id)
             .await
             .map_err(SessionError::from)?;
         if deleted {
@@ -470,21 +470,21 @@ impl SessionRegistry {
     /// can create a fresh one. Repeated claims by the same owner are no-ops.
     pub async fn claim_session(
         &self,
-        app_id: &str,
+        agent_id: &str,
         subject_id: &str,
         session_id: &str,
         owner_id: &str,
     ) -> Result<(), SessionError> {
         let mut inner = self.inner.lock().await;
         let exists = self
-            .store_for(app_id)
-            .version(app_id, subject_id, session_id)
+            .store_for(agent_id)
+            .version(agent_id, subject_id, session_id)
             .await
             .is_ok();
         if !exists {
             return Err(SessionError::NotFound(session_id.to_string()));
         }
-        let key = key(app_id, subject_id, session_id);
+        let key = key(agent_id, subject_id, session_id);
         match inner.owners.get(&key) {
             Some(current) if current != owner_id => Err(SessionError::SessionInUse),
             Some(_) => Ok(()),
@@ -499,7 +499,7 @@ impl SessionRegistry {
     /// first connection that uses them.
     pub async fn is_owner(
         &self,
-        app_id: &str,
+        agent_id: &str,
         subject_id: &str,
         session_id: &str,
         owner_id: &str,
@@ -507,7 +507,7 @@ impl SessionRegistry {
         let inner = self.inner.lock().await;
         inner
             .owners
-            .get(&key(app_id, subject_id, session_id))
+            .get(&key(agent_id, subject_id, session_id))
             .is_none_or(|owner| owner == owner_id)
     }
 
@@ -525,16 +525,16 @@ impl SessionRegistry {
             inner.owners.retain(|_, owner| owner != owner_id);
             keys
         };
-        for (app_id, subject_id, session_id) in owned {
-            if !self.is_ephemeral(&app_id) {
+        for (agent_id, subject_id, session_id) in owned {
+            if !self.is_ephemeral(&agent_id) {
                 continue;
             }
             let _ = self
-                .store_for(&app_id)
-                .delete_session(&app_id, &subject_id, &session_id)
+                .store_for(&agent_id)
+                .delete_session(&agent_id, &subject_id, &session_id)
                 .await;
             let mut inner = self.inner.lock().await;
-            let key = key(&app_id, &subject_id, &session_id);
+            let key = key(&agent_id, &subject_id, &session_id);
             inner.created.remove(&key);
             inner.repair_checked.remove(&key);
         }
@@ -543,20 +543,20 @@ impl SessionRegistry {
     /// Begin a prompt turn. Rejects concurrent prompts for the same session.
     pub async fn begin_turn(
         &self,
-        app_id: &str,
+        agent_id: &str,
         subject_id: &str,
         session_id: &str,
     ) -> Result<TurnHandle, SessionError> {
         let mut inner = self.inner.lock().await;
         let exists = self
-            .store_for(app_id)
-            .version(app_id, subject_id, session_id)
+            .store_for(agent_id)
+            .version(agent_id, subject_id, session_id)
             .await
             .is_ok();
         if !exists {
             return Err(SessionError::NotFound(session_id.to_string()));
         }
-        let key = key(app_id, subject_id, session_id);
+        let key = key(agent_id, subject_id, session_id);
         if inner.turns.contains_key(&key) {
             return Err(SessionError::TurnInProgress);
         }
@@ -579,19 +579,19 @@ impl SessionRegistry {
     /// deployment hook can free external resources.
     pub async fn release_session(
         &self,
-        app_id: &str,
+        agent_id: &str,
         subject_id: &str,
         session_id: &str,
     ) -> Result<(), SessionError> {
         if self
-            .store_for(app_id)
-            .version(app_id, subject_id, session_id)
+            .store_for(agent_id)
+            .version(agent_id, subject_id, session_id)
             .await
             .is_err()
         {
             return Err(SessionError::NotFound(session_id.to_string()));
         }
-        let key = key(app_id, subject_id, session_id);
+        let key = key(agent_id, subject_id, session_id);
         let mut inner = self.inner.lock().await;
         if inner.turns.contains_key(&key) {
             return Err(SessionError::TurnInProgress);
@@ -605,13 +605,13 @@ impl SessionRegistry {
 
     pub async fn end_turn(
         &self,
-        app_id: &str,
+        agent_id: &str,
         subject_id: &str,
         session_id: &str,
         turn: &TurnHandle,
     ) {
         let mut inner = self.inner.lock().await;
-        let key = key(app_id, subject_id, session_id);
+        let key = key(agent_id, subject_id, session_id);
         if inner
             .turns
             .get(&key)
@@ -623,9 +623,9 @@ impl SessionRegistry {
 
     /// Fire the in-flight turn's cancellation token. The slot stays occupied
     /// until the turn task calls `end_turn`.
-    pub async fn cancel(&self, app_id: &str, subject_id: &str, session_id: &str) -> bool {
+    pub async fn cancel(&self, agent_id: &str, subject_id: &str, session_id: &str) -> bool {
         let inner = self.inner.lock().await;
-        match inner.turns.get(&key(app_id, subject_id, session_id)) {
+        match inner.turns.get(&key(agent_id, subject_id, session_id)) {
             Some(turn) => {
                 turn.token.cancel();
                 true
@@ -635,9 +635,9 @@ impl SessionRegistry {
     }
 }
 
-fn key(app_id: &str, subject_id: &str, session_id: &str) -> Key {
+fn key(agent_id: &str, subject_id: &str, session_id: &str) -> Key {
     (
-        app_id.to_string(),
+        agent_id.to_string(),
         subject_id.to_string(),
         session_id.to_string(),
     )
@@ -710,7 +710,7 @@ fn interrupted_turn(messages: &[ChatMessage]) -> bool {
 mod tests {
     use super::*;
 
-    const APP: &str = "app";
+    const APP: &str = "agent";
     const SUBJECT: &str = "subject";
 
     #[tokio::test]
@@ -804,16 +804,16 @@ mod tests {
     #[tokio::test]
     async fn sessions_are_scoped_per_app_and_subject() {
         let registry = SessionRegistry::new();
-        let id = registry.create("app-a", "s1").await.unwrap();
-        assert!(registry.history("app-b", "s1", &id).await.is_none());
-        assert!(registry.history("app-a", "s2", &id).await.is_none());
+        let id = registry.create("agent-a", "s1").await.unwrap();
+        assert!(registry.history("agent-b", "s1", &id).await.is_none());
+        assert!(registry.history("agent-a", "s2", &id).await.is_none());
         assert_eq!(
             registry
-                .append("app-b", "s1", &id, 1, ChatMessage::user("x"))
+                .append("agent-b", "s1", &id, 1, ChatMessage::user("x"))
                 .await,
             Err(SessionError::NotFound(id.clone()))
         );
-        assert!(registry.history("app-a", "s1", &id).await.is_some());
+        assert!(registry.history("agent-a", "s1", &id).await.is_some());
     }
 
     /// Store wrapper that records `after_seq` for each history read so tests
@@ -829,52 +829,52 @@ mod tests {
     impl SessionStore for RecordingStore {
         async fn create_session(
             &self,
-            app: &str,
+            agent: &str,
             subject: &str,
             session: &str,
         ) -> crate::store::Result<()> {
-            self.inner.create_session(app, subject, session).await
+            self.inner.create_session(agent, subject, session).await
         }
         async fn list_sessions(
             &self,
-            app: &str,
+            agent: &str,
             subject: &str,
             after: Option<&str>,
             limit: usize,
         ) -> crate::store::Result<Vec<SessionMeta>> {
-            self.inner.list_sessions(app, subject, after, limit).await
+            self.inner.list_sessions(agent, subject, after, limit).await
         }
         async fn delete_session(
             &self,
-            app: &str,
+            agent: &str,
             subject: &str,
             session: &str,
         ) -> crate::store::Result<bool> {
-            self.inner.delete_session(app, subject, session).await
+            self.inner.delete_session(agent, subject, session).await
         }
         async fn version(
             &self,
-            app: &str,
+            agent: &str,
             subject: &str,
             session: &str,
         ) -> crate::store::Result<crate::store::StoreVersion> {
-            self.inner.version(app, subject, session).await
+            self.inner.version(agent, subject, session).await
         }
         async fn append_message(
             &self,
-            app: &str,
+            agent: &str,
             subject: &str,
             session: &str,
             expected_version: Option<u64>,
             message: &StoredMessage,
         ) -> crate::store::Result<u64> {
             self.inner
-                .append_message(app, subject, session, expected_version, message)
+                .append_message(agent, subject, session, expected_version, message)
                 .await
         }
         async fn load_message_history(
             &self,
-            app: &str,
+            agent: &str,
             subject: &str,
             session: &str,
             after_seq: Option<u64>,
@@ -882,7 +882,7 @@ mod tests {
         ) -> crate::store::Result<Vec<StoredMessage>> {
             self.reads.lock().unwrap().push(after_seq);
             self.inner
-                .load_message_history(app, subject, session, after_seq, limit)
+                .load_message_history(agent, subject, session, after_seq, limit)
                 .await
         }
     }

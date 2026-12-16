@@ -5,7 +5,7 @@
 //! `config.yaml` by the standalone demo binary. In production a deployment
 //! supplies its own app resolver and token verifier and skips this file.
 //! Everything except the per-app customer settings is a server-enforced limit
-//! from [`ServerLimits`], re-assembled into [`AppConfig`] on every
+//! from [`ServerLimits`], re-assembled into [`AgentConfig`] on every
 //! `authenticate` and access-token issue.
 
 use std::path::{Path, PathBuf};
@@ -184,7 +184,7 @@ pub enum ConfigError {
 /// Per-app runtime configuration: customer fields from the `apps` table plus
 /// server-enforced limits from [`ServerLimits`].
 #[derive(Debug, Clone)]
-pub struct AppConfig {
+pub struct AgentConfig {
     /// Base URL of an OpenAI-compatible API (without the `/chat/completions`
     /// suffix).
     pub llm_base_url: String,
@@ -213,7 +213,7 @@ pub struct AppConfig {
     pub max_concurrent_tool_calls: usize,
 }
 
-impl AppConfig {
+impl AgentConfig {
     /// Full chat-completions endpoint URL derived from [`Self::llm_base_url`].
     pub fn chat_completions_url(&self) -> String {
         format!(
@@ -295,7 +295,7 @@ jwtTtlSecs: 3600
 
     #[test]
     fn base_url_trailing_slash_is_normalized() {
-        let cfg = AppConfig {
+        let cfg = AgentConfig {
             llm_base_url: "https://example.com/v1/".into(),
             llm_api_key: String::new(),
             llm_model: Some("test-model".into()),

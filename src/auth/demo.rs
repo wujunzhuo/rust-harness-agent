@@ -34,24 +34,24 @@ fn decoding_key(secret: &str) -> Result<DecodingKey, AuthError> {
     DecodingKey::from_secret(secret.as_bytes()).map_err(|_| AuthError::WeakSecret)
 }
 
-/// Issue a long-lived access token for `(app_id, subject)`.
+/// Issue a long-lived access token for `(agent_id, subject)`.
 /// Only compiled for the standalone demo; production tokens come from the
 /// tenant service.
 pub fn issue_access_token(
     secret: &str,
     ttl: Duration,
-    app_id: &str,
+    agent_id: &str,
     subject: &str,
 ) -> Result<IssuedAccessToken, AuthError> {
     let key = encoding_key(secret)?;
-    if app_id.is_empty() || subject.is_empty() {
+    if agent_id.is_empty() || subject.is_empty() {
         return Err(AuthError::MissingClaim);
     }
     let iat = now_secs();
     let exp = iat.saturating_add(ttl.as_secs().min(i64::MAX as u64) as i64);
     let claims = AccessTokenClaims {
         sub: subject.to_string(),
-        app_id: app_id.to_string(),
+        agent_id: agent_id.to_string(),
         iat,
         exp,
         model: None,
@@ -80,7 +80,7 @@ pub fn verify_access_token(
     let (key, validation) = verification(secret)?;
     let TokenData { claims, .. }: TokenData<AccessTokenClaims> =
         decode(access_token, &key, &validation).map_err(|err| map_decode_error(&err))?;
-    if claims.sub.is_empty() || claims.app_id.is_empty() {
+    if claims.sub.is_empty() || claims.agent_id.is_empty() {
         return Err(AuthError::MissingClaim);
     }
     Ok(claims)
@@ -106,10 +106,10 @@ impl HmacVerifier {
     pub fn issue(
         &self,
         ttl: Duration,
-        app_id: &str,
+        agent_id: &str,
         subject: &str,
     ) -> Result<IssuedAccessToken, AuthError> {
-        issue_access_token(&self.secret, ttl, app_id, subject)
+        issue_access_token(&self.secret, ttl, agent_id, subject)
     }
 }
 
@@ -133,7 +133,7 @@ mod tests {
         assert_eq!(issued.access_token.split('.').count(), 3);
         let claims = verify_access_token(SECRET, &issued.access_token).unwrap();
         assert_eq!(claims.sub, "subject-1");
-        assert_eq!(claims.app_id, "app-1");
+        assert_eq!(claims.agent_id, "app-1");
         assert_eq!(claims.exp, issued.expires_at);
         assert!(claims.exp > claims.iat);
 
@@ -154,7 +154,7 @@ mod tests {
         let now = now_secs();
         let claims = AccessTokenClaims {
             sub: "sub".into(),
-            app_id: "app".into(),
+            agent_id: "app".into(),
             iat: now - 10,
             exp: now - 1,
             model: None,

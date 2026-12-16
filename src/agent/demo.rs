@@ -7,7 +7,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::app_store::AppStore;
+use crate::app_store::AgentProfileStore;
 use crate::auth::{DEV_JWT_SECRET, HmacVerifier};
 use crate::builtin::BuiltinToolFactory;
 use crate::config::ServerLimits;
@@ -20,7 +20,7 @@ use super::ServerCtx;
 /// feature attributes.
 #[derive(Clone)]
 pub struct DemoState {
-    pub admin_apps: Option<Arc<dyn AppStore>>,
+    pub admin_apps: Option<Arc<dyn AgentProfileStore>>,
     pub signing_secret: Option<String>,
     pub jwt_ttl: Duration,
 }
@@ -56,7 +56,7 @@ impl ServerCtx {
     /// Uses the dev secret so tests can issue tokens without a config file.
     pub fn with_store<T>(store: Arc<T>) -> Self
     where
-        T: AppStore + SessionStore + 'static,
+        T: AgentProfileStore + SessionStore + 'static,
     {
         Self::with_store_and_limits(store, ServerLimits::default())
     }
@@ -64,7 +64,7 @@ impl ServerCtx {
     /// Like [`Self::with_store`], with explicit server limits.
     pub fn with_store_and_limits<T>(store: Arc<T>, limits: ServerLimits) -> Self
     where
-        T: AppStore + SessionStore + 'static,
+        T: AgentProfileStore + SessionStore + 'static,
     {
         Self::with_stores(
             store.clone(),
@@ -101,7 +101,7 @@ impl ServerCtx {
     }
 
     /// Enable local app administration (demo token exchange / `create-app`).
-    pub fn with_admin_store(mut self, store: Arc<dyn AppStore>) -> Self {
+    pub fn with_admin_store(mut self, store: Arc<dyn AgentProfileStore>) -> Self {
         self.demo.admin_apps = Some(store);
         self
     }

@@ -3,7 +3,7 @@
 //! CLI: `harness-agent` / `harness-agent serve` starts the ACP v1 agent server
 //! in standalone demo mode; `harness-agent create-app` inserts a tenant app
 //! into the SQLite file named by `config.yaml`. Production deployments depend
-//! on this crate as a library instead: they supply an [`AppResolver`](harness_agent::store::AppResolver)
+//! on this crate as a library instead: they supply an [`AgentProfileResolver`](harness_agent::store::AgentProfileResolver)
 //! and a token verifier and call [`server::serve`](harness_agent::server::serve).
 //! The server exposes `/acp` (WebSocket + HTTP/SSE), `/health` and `/api/*`.
 
@@ -14,7 +14,7 @@ use clap::{Parser, Subcommand};
 use uuid::Uuid;
 
 use harness_agent::agent::ServerCtx;
-use harness_agent::app_store::{AppRow, AppStore};
+use harness_agent::app_store::{AgentProfile, AgentProfileStore};
 use harness_agent::config::{DEFAULT_CONFIG_PATH, ServerConfig};
 use harness_agent::store::{SessionStore, SqliteStore};
 
@@ -96,12 +96,12 @@ async fn create_app(config: ServerConfig, args: CreateAppArgs) -> Result<(), Box
     }
     // Opening the store also creates the schema when the DB is new.
     let store = SqliteStore::open(&config.db_path)?;
-    let app_id = Uuid::now_v7().simple().to_string();
+    let agent_id = Uuid::now_v7().simple().to_string();
     // The auth secret is generated too: the operator only has to save it.
     let api_key = Uuid::now_v7().simple().to_string();
     store
-        .insert_app(AppRow {
-            id: app_id.clone(),
+        .insert_profile(AgentProfile {
+            agent_id: agent_id.clone(),
             api_key: api_key.clone(),
             llm_base_url: args.base_url,
             llm_model: Some(args.model),
@@ -112,7 +112,7 @@ async fn create_app(config: ServerConfig, args: CreateAppArgs) -> Result<(), Box
         .await?;
     store.close().await?;
 
-    println!("created app {app_id}");
+    println!("created app {agent_id}");
     println!("api key: {api_key}");
     Ok(())
 }

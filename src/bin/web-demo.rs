@@ -107,7 +107,7 @@ impl DemoState {
         .await
         .map_err(|_| "apps_file_error")?
         .ok_or("invalid_app_key")?;
-        let issued = issue_access_token(secret, self.api.jwt_ttl, &app.id, subject)
+        let issued = issue_access_token(secret, self.api.jwt_ttl, &app.agent_id, subject)
             .map_err(|_| "signing_error")?;
         Ok((issued.access_token, issued.expires_at))
     }

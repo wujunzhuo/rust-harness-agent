@@ -24,7 +24,7 @@ use reqwest::StatusCode;
 use serde_json::{Value, json};
 use tokio::time::Instant;
 
-use crate::config::AppConfig;
+use crate::config::AgentConfig;
 use crate::context::{ChatMessage, Role};
 use crate::error::AgentError;
 
@@ -133,7 +133,7 @@ pub(crate) fn validate_completion(
 #[derive(Clone)]
 pub struct LlmClient {
     http: Client,
-    config: AppConfig,
+    config: AgentConfig,
 }
 
 impl LlmClient {
@@ -145,7 +145,7 @@ impl LlmClient {
             .filter(|model| !model.is_empty())
     }
 
-    pub fn new(config: &AppConfig) -> Self {
+    pub fn new(config: &AgentConfig) -> Self {
         // No request-level `.timeout()`: a single absolute deadline (passed
         // by the caller) covers send, headers, error bodies and the stream,
         // so the whole request gets one consistent budget. `connect_timeout`
@@ -1072,7 +1072,7 @@ mod tests {
     // -- deadline coverage ---------------------------------------------------
 
     fn test_client(base_url: &str) -> LlmClient {
-        let config = AppConfig {
+        let config = AgentConfig {
             llm_base_url: base_url.into(),
             llm_api_key: String::new(),
             llm_model: Some("test-model".into()),

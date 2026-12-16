@@ -204,18 +204,18 @@ impl std::ops::Deref for StoredMessage {
 
 #[async_trait]
 pub trait SessionStore: Send + Sync {
-    async fn create_session(&self, app: &str, subject: &str, session: &str) -> Result<()>;
+    async fn create_session(&self, agent: &str, subject: &str, session: &str) -> Result<()>;
 
     async fn list_sessions(
         &self,
-        app: &str,
+        agent: &str,
         subject: &str,
         after: Option<&str>,
         limit: usize,
     ) -> Result<Vec<SessionMeta>>;
 
     /// Soft-delete a session. The append-only message log is untouched.
-    async fn delete_session(&self, app: &str, subject: &str, session: &str) -> Result<bool>;
+    async fn delete_session(&self, agent: &str, subject: &str, session: &str) -> Result<bool>;
 
     async fn close(&self) -> Result<()> {
         Ok(())
@@ -225,13 +225,13 @@ pub trait SessionStore: Send + Sync {
     /// absent). Backends must update the checkpoint seq when a
     /// `compaction/checkpoint` event is appended; a turn then reads history
     /// from that seq instead of scanning the whole log.
-    async fn version(&self, app: &str, subject: &str, session: &str) -> Result<StoreVersion>;
+    async fn version(&self, agent: &str, subject: &str, session: &str) -> Result<StoreVersion>;
 
     /// Append one event. `expected_version = Some(v)` is a compare-and-swap.
     /// Returns the newly assigned seq.
     async fn append_message(
         &self,
-        app: &str,
+        agent: &str,
         subject: &str,
         session: &str,
         expected_version: Option<u64>,
@@ -241,7 +241,7 @@ pub trait SessionStore: Send + Sync {
     /// Events in seq order, including checkpoints. `after_seq` is exclusive.
     async fn load_message_history(
         &self,
-        app: &str,
+        agent: &str,
         subject: &str,
         session: &str,
         after_seq: Option<u64>,
@@ -253,27 +253,27 @@ pub trait SessionStore: Send + Sync {
 pub trait SessionStoreDelegate: Send + Sync {
     fn inner_store(&self) -> &dyn SessionStore;
 
-    async fn create_session(&self, app: &str, subject: &str, session: &str) -> Result<()> {
+    async fn create_session(&self, agent: &str, subject: &str, session: &str) -> Result<()> {
         self.inner_store()
-            .create_session(app, subject, session)
+            .create_session(agent, subject, session)
             .await
     }
 
     async fn list_sessions(
         &self,
-        app: &str,
+        agent: &str,
         subject: &str,
         after: Option<&str>,
         limit: usize,
     ) -> Result<Vec<SessionMeta>> {
         self.inner_store()
-            .list_sessions(app, subject, after, limit)
+            .list_sessions(agent, subject, after, limit)
             .await
     }
 
-    async fn delete_session(&self, app: &str, subject: &str, session: &str) -> Result<bool> {
+    async fn delete_session(&self, agent: &str, subject: &str, session: &str) -> Result<bool> {
         self.inner_store()
-            .delete_session(app, subject, session)
+            .delete_session(agent, subject, session)
             .await
     }
 
@@ -281,86 +281,93 @@ pub trait SessionStoreDelegate: Send + Sync {
         self.inner_store().close().await
     }
 
-    async fn version(&self, app: &str, subject: &str, session: &str) -> Result<StoreVersion> {
-        self.inner_store().version(app, subject, session).await
+    async fn version(&self, agent: &str, subject: &str, session: &str) -> Result<StoreVersion> {
+        self.inner_store().version(agent, subject, session).await
     }
 
     async fn append_message(
         &self,
-        app: &str,
+        agent: &str,
         subject: &str,
         session: &str,
         expected_version: Option<u64>,
         message: &StoredMessage,
     ) -> Result<u64> {
         self.inner_store()
-            .append_message(app, subject, session, expected_version, message)
+            .append_message(agent, subject, session, expected_version, message)
             .await
     }
 
     async fn load_message_history(
         &self,
-        app: &str,
+        agent: &str,
         subject: &str,
         session: &str,
         after_seq: Option<u64>,
         limit: usize,
     ) -> Result<Vec<StoredMessage>> {
         self.inner_store()
-            .load_message_history(app, subject, session, after_seq, limit)
+            .load_message_history(agent, subject, session, after_seq, limit)
             .await
     }
 }
 
 #[async_trait]
 impl<T: SessionStoreDelegate> SessionStore for T {
-    async fn create_session(&self, app: &str, subject: &str, session: &str) -> Result<()> {
-        SessionStoreDelegate::create_session(self, app, subject, session).await
+    async fn create_session(&self, agent: &str, subject: &str, session: &str) -> Result<()> {
+        SessionStoreDelegate::create_session(self, agent, subject, session).await
     }
 
     async fn list_sessions(
         &self,
-        app: &str,
+        agent: &str,
         subject: &str,
         after: Option<&str>,
         limit: usize,
     ) -> Result<Vec<SessionMeta>> {
-        SessionStoreDelegate::list_sessions(self, app, subject, after, limit).await
+        SessionStoreDelegate::list_sessions(self, agent, subject, after, limit).await
     }
 
-    async fn delete_session(&self, app: &str, subject: &str, session: &str) -> Result<bool> {
-        SessionStoreDelegate::delete_session(self, app, subject, session).await
+    async fn delete_session(&self, agent: &str, subject: &str, session: &str) -> Result<bool> {
+        SessionStoreDelegate::delete_session(self, agent, subject, session).await
     }
 
     async fn close(&self) -> Result<()> {
         SessionStoreDelegate::close(self).await
     }
 
-    async fn version(&self, app: &str, subject: &str, session: &str) -> Result<StoreVersion> {
-        SessionStoreDelegate::version(self, app, subject, session).await
+    async fn version(&self, agent: &str, subject: &str, session: &str) -> Result<StoreVersion> {
+        SessionStoreDelegate::version(self, agent, subject, session).await
     }
 
     async fn append_message(
         &self,
-        app: &str,
+        agent: &str,
         subject: &str,
         session: &str,
         expected_version: Option<u64>,
         message: &StoredMessage,
     ) -> Result<u64> {
-        SessionStoreDelegate::append_message(self, app, subject, session, expected_version, message)
-            .await
+        SessionStoreDelegate::append_message(
+            self,
+            agent,
+            subject,
+            session,
+            expected_version,
+            message,
+        )
+        .await
     }
 
     async fn load_message_history(
         &self,
-        app: &str,
+        agent: &str,
         subject: &str,
         session: &str,
         after_seq: Option<u64>,
         limit: usize,
     ) -> Result<Vec<StoredMessage>> {
-        SessionStoreDelegate::load_message_history(self, app, subject, session, after_seq, limit)
+        SessionStoreDelegate::load_message_history(self, agent, subject, session, after_seq, limit)
             .await
     }
 }
@@ -382,10 +389,10 @@ mod tests {
             &self.inner
         }
 
-        async fn delete_session(&self, app: &str, subject: &str, session: &str) -> Result<bool> {
+        async fn delete_session(&self, agent: &str, subject: &str, session: &str) -> Result<bool> {
             self.deletes.fetch_add(1, Ordering::SeqCst);
             self.inner_store()
-                .delete_session(app, subject, session)
+                .delete_session(agent, subject, session)
                 .await
         }
     }
@@ -399,11 +406,11 @@ mod tests {
         };
         let store: &dyn SessionStore = &wrapper;
         store
-            .create_session("app", "subject", "session")
+            .create_session("agent", "subject", "session")
             .await
             .unwrap();
         assert_eq!(
-            store.version("app", "subject", "session").await.unwrap(),
+            store.version("agent", "subject", "session").await.unwrap(),
             StoreVersion {
                 version: 0,
                 checkpoint: 0
@@ -411,13 +418,13 @@ mod tests {
         );
         assert!(
             store
-                .delete_session("app", "subject", "session")
+                .delete_session("agent", "subject", "session")
                 .await
                 .unwrap()
         );
         assert_eq!(deletes.load(Ordering::SeqCst), 1);
         assert!(matches!(
-            store.version("app", "subject", "session").await,
+            store.version("agent", "subject", "session").await,
             Err(StoreError::NotFound(_))
         ));
     }

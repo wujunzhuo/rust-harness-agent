@@ -23,6 +23,8 @@
 //! soft-deleted rows are likewise reclaimed by that external service.
 
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 
 use tokio::sync::Mutex;
@@ -94,6 +96,17 @@ struct RegistryInner {
     /// no history read is needed to allocate the next turn.
     turn_counters: HashMap<Key, u64>,
 }
+
+/// Optional deployment hook invoked when a client explicitly closes a turn
+/// session. The engine knows nothing about external per-session resources
+/// (sandboxes, scratch files, etc.), so a deployment registers a best-effort
+/// cleanup closure here. It must NOT delete the message log: closing a turn
+/// session keeps the conversation history, unlike `delete_session`.
+pub type SessionCloseHook = Arc<
+    dyn Fn(String, String, String) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>>
+        + Send
+        + Sync,
+>;
 
 type Key = (String, String, String);
 
@@ -561,6 +574,35 @@ impl SessionRegistry {
     }
 
     /// Finish the current turn, clearing the slot only if it still owns it.
+    /// Release a session without deleting its stored history. Used by the
+    /// explicit HTTP close endpoint: process-local ownership is dropped and a
+    /// deployment hook can free external resources.
+    pub async fn release_session(
+        &self,
+        app_id: &str,
+        subject_id: &str,
+        session_id: &str,
+    ) -> Result<(), SessionError> {
+        if self
+            .store_for(app_id)
+            .version(app_id, subject_id, session_id)
+            .await
+            .is_err()
+        {
+            return Err(SessionError::NotFound(session_id.to_string()));
+        }
+        let key = key(app_id, subject_id, session_id);
+        let mut inner = self.inner.lock().await;
+        if inner.turns.contains_key(&key) {
+            return Err(SessionError::TurnInProgress);
+        }
+        inner.owners.remove(&key);
+        inner.created.remove(&key);
+        inner.repair_checked.remove(&key);
+        inner.turn_counters.remove(&key);
+        Ok(())
+    }
+
     pub async fn end_turn(
         &self,
         app_id: &str,
@@ -896,6 +938,35 @@ mod tests {
         // needed, starting at the checkpoint event itself.
         assert_eq!(reads.len(), 1, "unexpected history reads: {reads:?}");
         assert_eq!(reads[0], Some(300));
+    }
+
+    #[tokio::test]
+    async fn release_session_keeps_history_and_drops_ownership() {
+        let registry = SessionRegistry::new();
+        let id = registry.create(APP, SUBJECT).await.unwrap();
+        registry
+            .claim_session(APP, SUBJECT, &id, SUBJECT)
+            .await
+            .unwrap();
+        registry
+            .append(APP, SUBJECT, &id, 1, ChatMessage::user("keep me"))
+            .await
+            .unwrap();
+
+        registry.release_session(APP, SUBJECT, &id).await.unwrap();
+
+        // History is untouched; the session can be claimed again by its owner.
+        let history = registry.history(APP, SUBJECT, &id).await.unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].content, "keep me");
+        registry
+            .claim_session(APP, SUBJECT, &id, SUBJECT)
+            .await
+            .unwrap();
+        assert!(matches!(
+            registry.release_session(APP, SUBJECT, "unknown").await,
+            Err(SessionError::NotFound(_))
+        ));
     }
 
     #[tokio::test]

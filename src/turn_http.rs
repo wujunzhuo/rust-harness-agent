@@ -18,6 +18,10 @@
 //! - `409 session_in_use` / `turn_in_progress`: concurrent use of a session
 //! - `500 apps_file_error` / `storage_error` / `tools_error`: server-side faults
 //!
+//! `POST /v1/turn/close` releases a session without deleting its message log:
+//! same protocol header, Bearer JWT and `X-Session-Id`. It drops process-local
+//! ownership and calls an optional deployment hook (e.g. sandbox cleanup).
+//!
 //! Once the SSE response has started, a turn failure is reported in-band as
 //! `e: { "reason": ... }` followed by `h: error` and `p: finish`. A `: ping`
 //! comment is sent periodically to keep proxies and Safari's fetch stream from
@@ -31,7 +35,7 @@ use axum::Router;
 use axum::body::Body;
 use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use bytes::Bytes;
 use futures::stream::unfold;
@@ -74,6 +78,7 @@ pub struct TurnHttpState {
 pub fn router(state: TurnHttpState) -> Router {
     Router::new()
         .route("/v1/turn", post(turn))
+        .route("/v1/turn/close", post(close))
         .with_state(state)
 }
 
@@ -151,6 +156,58 @@ fn event_line(update: SessionUpdate) -> Option<Bytes> {
     }
 }
 
+fn protocol_ok(headers: &HeaderMap) -> bool {
+    headers
+        .get(PROTOCOL_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case(PROTOCOL_VALUE))
+}
+
+/// Explicitly close a turn session. History is kept; only process-local state
+/// and deployment-specific per-session resources are released.
+async fn close(State(state): State<TurnHttpState>, headers: HeaderMap) -> Response {
+    if !protocol_ok(&headers) {
+        return error(StatusCode::BAD_REQUEST, "unsupported_protocol");
+    }
+    let claims = match bearer(&headers) {
+        Some(token) => match state.ctx.verifier.verify(token) {
+            Ok(claims) => claims,
+            Err(_) => return error(StatusCode::UNAUTHORIZED, "invalid_access_token"),
+        },
+        None => return error(StatusCode::UNAUTHORIZED, "missing_access_token"),
+    };
+    let auth = AuthContext::from_claims(&claims);
+    let session_id = match headers
+        .get(SESSION_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .filter(|id| !id.is_empty())
+    {
+        Some(id) => id.to_string(),
+        None => return error(StatusCode::BAD_REQUEST, "missing_session_id"),
+    };
+    if let Err(err) = state
+        .ctx
+        .sessions
+        .release_session(&auth.app_id, &auth.subject_id, &session_id)
+        .await
+    {
+        return session_error(&err);
+    }
+    if let Some(hook) = &state.ctx.session_close_hook
+        && let Err(err) = hook(
+            auth.app_id.clone(),
+            auth.subject_id.clone(),
+            session_id.clone(),
+        )
+        .await
+    {
+        // Cleanup is best-effort: a failed hook must not make the client think
+        // the session is still open. The store TTL is the fallback.
+        tracing::error!(err = %err, "session close hook failed");
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
 fn bearer(headers: &HeaderMap) -> Option<&str> {
     headers
         .get(header::AUTHORIZATION)?
@@ -161,12 +218,7 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
 }
 
 async fn turn(State(state): State<TurnHttpState>, headers: HeaderMap, body: Bytes) -> Response {
-    if headers
-        .get(PROTOCOL_HEADER)
-        .and_then(|v| v.to_str().ok())
-        .map(|v| !v.trim().eq_ignore_ascii_case(PROTOCOL_VALUE))
-        .unwrap_or(true)
-    {
+    if !protocol_ok(&headers) {
         return error(StatusCode::BAD_REQUEST, "unsupported_protocol");
     }
     let body: TurnRequest = match serde_json::from_slice(&body) {

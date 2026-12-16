@@ -53,7 +53,7 @@ use crate::error::AgentError;
 use crate::execution::{ExecutionBackend, SubprocessBackend};
 use crate::llm::LlmClient;
 use crate::model_limits::{DefaultModelLimits, ModelLimits};
-use crate::session::SessionRegistry;
+use crate::session::{SessionCloseHook, SessionRegistry};
 use crate::store::{MemorySessionStore, SessionStore};
 use crate::tool::{EmptyToolFactory, ToolFactory, ToolRegistry};
 use crate::turn;
@@ -100,6 +100,8 @@ pub struct ServerCtx {
     /// Verifies access tokens presented by clients. Production uses a public
     /// key; the standalone demo uses HMAC with a shared secret.
     pub verifier: Arc<dyn TokenVerifier>,
+    /// Optional best-effort cleanup invoked by `POST /v1/turn/close`.
+    pub session_close_hook: Option<SessionCloseHook>,
     /// Standalone-demo state, compiled only with the `demo` feature.
     #[cfg(feature = "demo")]
     pub demo: demo::DemoState,
@@ -147,7 +149,15 @@ impl ServerCtx {
             tool_semaphores: Arc::new(Mutex::new(HashMap::new())),
             model_limits: Arc::new(DefaultModelLimits),
             verifier,
+            session_close_hook: None,
         }
+    }
+
+    /// Register a hook to release external resources when a client explicitly
+    /// closes a session. The message log is never deleted by this path.
+    pub fn with_session_close_hook(mut self, hook: SessionCloseHook) -> Self {
+        self.session_close_hook = Some(hook);
+        self
     }
 
     pub fn with_execution(mut self, execution: Arc<dyn ExecutionBackend>) -> Self {

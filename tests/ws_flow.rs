@@ -466,10 +466,14 @@ async fn spawn_acp_server(server: ServerCtx) -> String {
     let chat_router = harness_agent::chat_proxy::router(
         harness_agent::chat_proxy::ChatProxyState::from_ctx(&server, reqwest::Client::new()),
     );
+    let turn_router = harness_agent::turn_http::router(harness_agent::turn_http::TurnHttpState {
+        ctx: server.clone(),
+    });
     let app = AcpHttpServer::new(move || build_agent(server.clone()))
         .into_router()
         .merge(api_router)
-        .merge(chat_router);
+        .merge(chat_router)
+        .merge(turn_router);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {

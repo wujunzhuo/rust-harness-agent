@@ -177,7 +177,7 @@ impl ServerCtx {
         self
     }
 
-    fn semaphore_for(&self, app: &crate::app::LoadedApp) -> Arc<tokio::sync::Semaphore> {
+    pub(crate) fn semaphore_for(&self, app: &crate::app::LoadedApp) -> Arc<tokio::sync::Semaphore> {
         let mut semaphores = self.tool_semaphores.lock().unwrap();
         match semaphores.get(&app.id) {
             Some((limit, semaphore)) if *limit == app.config.max_concurrent_tool_calls => {
@@ -228,7 +228,7 @@ pub struct BoundApp {
 }
 
 impl BoundApp {
-    async fn from_loaded(
+    pub(crate) async fn from_loaded(
         loaded: &LoadedApp,
         auth: &AuthContext,
         execution: Arc<dyn ExecutionBackend>,
@@ -868,8 +868,15 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
                         turn: task_turn.clone(),
                         active: true,
                     };
+                    let notify_session_id = task_session_id.clone();
+                    let notify: turn::TurnNotifier = Arc::new(move |update: SessionUpdate| {
+                        let notification = SessionNotification::new(notify_session_id.clone(), update);
+                        if let Err(err) = task_cx.send_notification(notification) {
+                            tracing::warn!(err = ?err, "failed to send session/update notification");
+                        }
+                    });
                     let outcome = turn::run_turn(
-                        &task_cx,
+                        &notify,
                         &task_sessions,
                         &task_subject_id,
                         &task_session_id,

@@ -12,20 +12,18 @@
 //! render tool activity without any agent-specific protocol.
 
 use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
 
 use futures::StreamExt;
 use futures::future::join_all;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
-use tracing::warn;
 use uuid::Uuid;
 
-use agent_client_protocol::Client;
-use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
-    Content, ContentBlock, ContentChunk, MessageId, SessionId, SessionNotification, SessionUpdate,
-    TextContent, ToolCall, ToolCallContent, ToolCallId, ToolCallStatus, ToolCallUpdate,
-    ToolCallUpdateFields, ToolKind,
+    Content, ContentBlock, ContentChunk, MessageId, SessionId, SessionUpdate, TextContent,
+    ToolCall, ToolCallContent, ToolCallId, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields,
+    ToolKind,
 };
 
 use crate::agent::BoundApp;
@@ -55,6 +53,10 @@ pub struct TurnUsage {
     /// Model reported by the provider, if any.
     pub model: Option<String>,
 }
+
+/// Delivery of live `session/update` events. A transport adapter (ACP or HTTP
+/// SSE) supplies the closure; the turn itself stays transport-agnostic.
+pub type TurnNotifier = Arc<dyn Fn(SessionUpdate) + Send + Sync>;
 
 /// A turn outcome plus the provider's usage, when it reported any.
 #[derive(Debug, Clone)]
@@ -155,7 +157,7 @@ enum StreamEnd {
 /// (session temp dir + tool registry) is built here from the session.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_turn(
-    cx: &ConnectionTo<Client>,
+    notify: &TurnNotifier,
     sessions: &SessionRegistry,
     subject_id: &str,
     session_id: &str,
@@ -249,7 +251,7 @@ pub async fn run_turn(
                     // prompt and is never written back.
                     let notice_id = MessageId::from(Uuid::now_v7().simple().to_string());
                     send_chunk(
-                        cx,
+                        notify,
                         &session_id,
                         &notice_id,
                         crate::context::INTERRUPTED_TURN_NOTICE,
@@ -308,11 +310,11 @@ pub async fn run_turn(
                             totals.2 = totals.2.saturating_add(total_tokens);
                         }
                         LlmDelta::Reasoning(text) => {
-                            send_thought_chunk(cx, &session_id, &thought_id, &text);
+                            send_thought_chunk(notify, &session_id, &thought_id, &text);
                         }
                         LlmDelta::Text(text) => {
                             content.push_str(&text);
-                            send_chunk(cx, &session_id, &message_id, &text);
+                            send_chunk(notify, &session_id, &message_id, &text);
                         }
                         LlmDelta::ToolCallStart { index, id, name } => {
                             if index >= MAX_TOOL_CALLS_PER_RESPONSE {
@@ -402,7 +404,8 @@ pub async fn run_turn(
         // absolute deadline covers queueing and execution, and cancellation
         // stops them cooperatively.
         let tool_deadline = turn_deadline.min(Instant::now() + bound.state.config.tool_timeout);
-        let outcomes = run_tool_calls(cx, &ctx, &session_id, &calls, &token, tool_deadline).await;
+        let outcomes =
+            run_tool_calls(notify, &ctx, &session_id, &calls, &token, tool_deadline).await;
         let mut batch = Vec::with_capacity(calls.len() + 1);
         batch.push((
             counted(
@@ -449,7 +452,7 @@ const TITLE_MAX_CHARS: usize = 80;
 /// After cancellation, `stopReason` is the client signal; results are still
 /// returned for persistence, with an error for each interrupted call.
 async fn run_tool_calls(
-    cx: &ConnectionTo<Client>,
+    notify: &TurnNotifier,
     app: &AppContext,
     session_id: &SessionId,
     calls: &[ToolCallRequest],
@@ -457,12 +460,12 @@ async fn run_tool_calls(
     deadline: Instant,
 ) -> Vec<Result<ToolResult, String>> {
     for call in calls {
-        send_tool_call_started(cx, session_id, call);
+        send_tool_call_started(notify, session_id, call);
     }
 
     // The callback owns clones of the connection handle and session id, and
     // is cloned into each parallel task — no `Sync` bound needed.
-    let notify_cx = cx.clone();
+    let notify_cx = notify.clone();
     let notify_session = session_id.clone();
     let on_result = move |call: &ToolCallRequest, result: &Result<ToolResult, String>| {
         send_tool_call_finished(&notify_cx, &notify_session, call, result);
@@ -559,11 +562,7 @@ fn parse_arguments(raw: &str) -> Result<serde_json::Value, String> {
 }
 
 /// Send one `session/update` announcing a tool call (status `in_progress`).
-fn send_tool_call_started(
-    cx: &ConnectionTo<Client>,
-    session_id: &SessionId,
-    call: &ToolCallRequest,
-) {
+fn send_tool_call_started(notify: &TurnNotifier, session_id: &SessionId, call: &ToolCallRequest) {
     let arguments = parse_arguments(&call.arguments).unwrap_or_default();
     let tool_call = ToolCall::new(
         ToolCallId::from(call.id.clone()),
@@ -573,13 +572,13 @@ fn send_tool_call_started(
     .kind(tool_kind(&call.name))
     .status(ToolCallStatus::InProgress)
     .raw_input(arguments);
-    send_session_update(cx, session_id, SessionUpdate::ToolCall(tool_call));
+    send_session_update(notify, session_id, SessionUpdate::ToolCall(tool_call));
 }
 
 /// Send one `session/update` reporting a tool call's outcome: `completed`
 /// with text/diff content, or `failed` with the error message.
 fn send_tool_call_finished(
-    cx: &ConnectionTo<Client>,
+    notify: &TurnNotifier,
     session_id: &SessionId,
     call: &ToolCallRequest,
     result: &Result<ToolResult, String>,
@@ -602,7 +601,7 @@ fn send_tool_call_finished(
         fields = fields.raw_output(raw_output);
     }
     send_session_update(
-        cx,
+        notify,
         session_id,
         SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
             ToolCallId::from(call.id.clone()),
@@ -649,14 +648,9 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
 }
 
 /// Send one `agent_message_chunk` update.
-fn send_chunk(
-    cx: &ConnectionTo<Client>,
-    session_id: &SessionId,
-    message_id: &MessageId,
-    text: &str,
-) {
+fn send_chunk(notify: &TurnNotifier, session_id: &SessionId, message_id: &MessageId, text: &str) {
     send_session_update(
-        cx,
+        notify,
         session_id,
         SessionUpdate::AgentMessageChunk(
             ContentChunk::new(ContentBlock::Text(TextContent::new(text)))
@@ -667,13 +661,13 @@ fn send_chunk(
 
 /// Send one `agent_thought_chunk` update (model reasoning, not final answer).
 fn send_thought_chunk(
-    cx: &ConnectionTo<Client>,
+    notify: &TurnNotifier,
     session_id: &SessionId,
     message_id: &MessageId,
     text: &str,
 ) {
     send_session_update(
-        cx,
+        notify,
         session_id,
         SessionUpdate::AgentThoughtChunk(
             ContentChunk::new(ContentBlock::Text(TextContent::new(text)))
@@ -682,13 +676,9 @@ fn send_thought_chunk(
     );
 }
 
-/// Send one `session/update`. A failed send means the connection is dying;
-/// log and keep going — the final response will surface it.
-fn send_session_update(cx: &ConnectionTo<Client>, session_id: &SessionId, update: SessionUpdate) {
-    let notification = SessionNotification::new(session_id.clone(), update);
-    if let Err(err) = cx.send_notification(notification) {
-        warn!(err = ?err, "failed to send session/update notification");
-    }
+/// Hand one `session/update` to the transport's notifier.
+fn send_session_update(notify: &TurnNotifier, _session_id: &SessionId, update: SessionUpdate) {
+    notify(update);
 }
 
 #[cfg(test)]

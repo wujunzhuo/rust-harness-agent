@@ -14,8 +14,9 @@ use clap::{Parser, Subcommand};
 use uuid::Uuid;
 
 use harness_agent::agent::ServerCtx;
+use harness_agent::app_store::{AppRow, AppStore};
 use harness_agent::config::{DEFAULT_CONFIG_PATH, ServerConfig};
-use harness_agent::store::{AppRow, AppStore, SessionStore, SqliteStore};
+use harness_agent::store::{SessionStore, SqliteStore};
 
 /// Default provider endpoint for new apps.
 const DEFAULT_BASE_URL: &str = "https://api.vivgrid.com/v1";

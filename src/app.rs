@@ -9,11 +9,11 @@
 //! ACP and REST requests. Validation is per row — one broken app cannot block
 //! any other tenant.
 
+use crate::app_store::{AppResolver, AppRow, AppStore};
 use crate::auth::AuthContext;
 use crate::config::{AppConfig, DEFAULT_SYSTEM_PROMPT, ServerLimits};
 use crate::context::ContextConfig;
 use crate::model_limits::ModelLimits;
-use crate::store::{AppResolver, AppRow, AppStore};
 
 /// A validated app, ready to serve.
 #[derive(Debug, Clone)]
@@ -163,10 +163,11 @@ mod tests {
             llm_base_url: None,
         }
     }
+    use crate::app_store::AppStore;
     use crate::context::DEFAULT_MODEL_WINDOW;
     use crate::llm_token::TokenizerKind;
     use crate::model_limits::DefaultModelLimits;
-    use crate::store::{AppStore, SqliteStore};
+    use crate::store::SqliteStore;
     use std::sync::Arc;
 
     fn app_row(id: &str, api_key: &str) -> AppRow {

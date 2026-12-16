@@ -37,9 +37,10 @@ use serial_test::serial;
 
 use harness_agent::agent::{ServerCtx, build_agent};
 use harness_agent::api;
+use harness_agent::app_store::{AppRow, AppStore};
 use harness_agent::auth::{DEV_JWT_SECRET, issue_access_token, verify_access_token};
 use harness_agent::config::ServerLimits;
-use harness_agent::store::{AppRow, AppStore, SessionStore, SqliteStore};
+use harness_agent::store::{SessionStore, SqliteStore};
 
 // ---------------------------------------------------------------------------
 // Mock OpenAI-compatible LLM server
@@ -1059,7 +1060,7 @@ async fn cancelling_parallel_tools_preserves_a_complete_batch_for_the_next_promp
             .expect("first tool should finish before cancellation");
 
             let records = store
-                .list_by_session("test", "test-subject", &session_id.0)
+                .load_message_history("test", "test-subject", &session_id.0, None, usize::MAX)
                 .await
                 .unwrap();
             assert_eq!(records.len(), 1, "no partial tool batch should be visible");
@@ -1749,12 +1750,15 @@ async fn context_compression_retries_a_truncated_summary_and_reuses_the_checkpoi
                 .await
                 .unwrap();
             assert_eq!(second.stop_reason, StopReason::EndTurn);
-            let snapshot = store
-                .snapshot("test", "test-subject", &session_id.0)
+            let history = store
+                .load_message_history("test", "test-subject", &session_id.0, None, usize::MAX)
                 .await
-                .unwrap()
                 .unwrap();
-            assert!(snapshot.checkpoint.is_none());
+            assert!(
+                !history
+                    .iter()
+                    .any(|event| event.kind == harness_agent::store::MessageKind::Checkpoint)
+            );
 
             // The third turn retries compression and stores a valid checkpoint.
             let third = cx
@@ -2164,12 +2168,22 @@ async fn session_history_survives_a_server_restart() {
     // assistant row uses the model reported in the provider's SSE response.
     {
         let conn = rusqlite::Connection::open(&db_path).unwrap();
-        let rows: Vec<(String, Option<String>)> = conn
-            .prepare("SELECT role, model FROM message ORDER BY seq")
+        let payloads: Vec<String> = conn
+            .prepare("SELECT payload FROM message ORDER BY seq")
             .unwrap()
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .query_map([], |row| row.get(0))
             .unwrap()
             .map(|row| row.unwrap())
+            .collect();
+        let rows: Vec<(String, Option<String>)> = payloads
+            .iter()
+            .map(|raw| {
+                let event: harness_agent::store::StoredMessage = serde_json::from_str(raw).unwrap();
+                (
+                    event.data.role.as_str().to_string(),
+                    event.data.model.clone(),
+                )
+            })
             .collect();
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0], ("user".into(), Some("mock-model".into())));
@@ -2283,7 +2297,10 @@ async fn session_list_paginates_by_session_id_cursor() {
         "019a0000-0000-7000-8000-000000000002",
         "019a0000-0000-7000-8000-000000000003",
     ] {
-        store.create("test", "test-subject", id).await.unwrap();
+        store
+            .create_session("test", "test-subject", id)
+            .await
+            .unwrap();
     }
 
     let first = store
@@ -2920,7 +2937,7 @@ struct ExternalApps {
 }
 
 #[async_trait::async_trait]
-impl harness_agent::store::AppResolver for ExternalApps {
+impl harness_agent::app_store::AppResolver for ExternalApps {
     async fn app_by_id(
         &self,
         auth: &harness_agent::auth::AuthContext,

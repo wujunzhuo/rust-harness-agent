@@ -7,11 +7,12 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::app_store::AppStore;
 use crate::auth::{DEV_JWT_SECRET, HmacVerifier};
 use crate::builtin::BuiltinToolFactory;
 use crate::config::ServerLimits;
 use crate::session::SessionError;
-use crate::store::{AppStore, SessionStore, SqliteStore};
+use crate::store::{SessionStore, SqliteStore};
 
 use super::ServerCtx;
 

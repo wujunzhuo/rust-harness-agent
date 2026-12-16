@@ -28,9 +28,21 @@ use uuid::Uuid;
 
 use crate::context::{ChatMessage, INTERRUPTED_TURN_NOTICE, Role, SummaryCheckpoint};
 use crate::llm_token::TokenizerKind;
-use crate::store::{MemorySessionStore, SessionMeta, SessionStore, SqliteStore, StoredMessage};
+use crate::store::{
+    MemorySessionStore, MessageData, MessageKind, SessionMeta, SessionStore, SqliteStore,
+    StoreError, StoredMessage, now_millis,
+};
 
 /// Errors returned by [`SessionRegistry`].
+impl From<StoreError> for SessionError {
+    fn from(err: StoreError) -> Self {
+        match err {
+            StoreError::NotFound(id) => Self::NotFound(id),
+            other => Self::Storage(other.to_string()),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SessionError {
     #[error("session not found: {0}")]
@@ -75,6 +87,9 @@ struct RegistryInner {
     /// Loaded sessions whose first snapshot has been checked already, so an
     /// interrupted-turn marker is never injected twice.
     repair_checked: HashSet<Key>,
+    /// Process-local sequential turn numbers. ACP sessions have one owner, so
+    /// no history read is needed to allocate the next turn.
+    turn_counters: HashMap<Key, u64>,
 }
 
 type Key = (String, String, String);
@@ -127,8 +142,7 @@ impl SessionRegistry {
 
     /// Persistent storage in the SQLite file at `path`.
     pub fn open(path: &std::path::Path) -> Result<Self, SessionError> {
-        let store =
-            SqliteStore::open(path).map_err(|err| SessionError::Storage(err.to_string()))?;
+        let store = SqliteStore::open(path).map_err(SessionError::from)?;
         Ok(Self::with_store(store))
     }
 
@@ -167,20 +181,17 @@ impl SessionRegistry {
         self.store_for(app_id)
             .list_sessions(app_id, subject_id, after, limit)
             .await
-            .map_err(|err| SessionError::Storage(err.to_string()))
+            .map_err(SessionError::from)
     }
 
     /// Drain queued writes and stop both stores.
     pub async fn close(&self) -> Result<(), SessionError> {
-        self.store
-            .close()
-            .await
-            .map_err(|err| SessionError::Storage(err.to_string()))?;
+        self.store.close().await.map_err(SessionError::from)?;
         if !Arc::ptr_eq(&self.store, &self.memory_store) {
             self.memory_store
                 .close()
                 .await
-                .map_err(|err| SessionError::Storage(err.to_string()))?;
+                .map_err(SessionError::from)?;
         }
         Ok(())
     }
@@ -190,9 +201,9 @@ impl SessionRegistry {
         // UUID v7 is time-ordered and `.simple()` omits the hyphens.
         let id = Uuid::now_v7().simple().to_string();
         self.store_for(app_id)
-            .create(app_id, subject_id, &id)
+            .create_session(app_id, subject_id, &id)
             .await
-            .map_err(|err| SessionError::Storage(err.to_string()))?;
+            .map_err(SessionError::from)?;
         self.inner
             .lock()
             .await
@@ -226,27 +237,17 @@ impl SessionRegistry {
         msg: ChatMessage,
         model: Option<String>,
     ) -> Result<(), SessionError> {
-        let exists = self
-            .store_for(app_id)
-            .exists(app_id, subject_id, session_id)
+        let store = self.store_for(app_id);
+        let version = store
+            .version(app_id, subject_id, session_id)
             .await
-            .map_err(|err| SessionError::Storage(err.to_string()))?;
-        if !exists {
-            return Err(SessionError::NotFound(session_id.to_string()));
-        }
-        // Allocate the sequence number from the session row before recording
-        // the message; the message store never runs aggregate queries.
-        let seq = self
-            .store_for(app_id)
-            .allocate_seq(app_id, subject_id, session_id)
+            .map_err(SessionError::from)?;
+        let stored = stored_message(turn_id, msg, model);
+        store
+            .append_message(app_id, subject_id, session_id, Some(version), &stored)
             .await
-            .map_err(|err| SessionError::Storage(err.to_string()))?;
-        let mut stored = stored_message(turn_id, msg, model);
-        stored.seq = seq as i64;
-        self.store_for(app_id)
-            .append(app_id, subject_id, session_id, &stored)
-            .await
-            .map_err(|err| SessionError::Storage(err.to_string()))
+            .map_err(SessionError::from)?;
+        Ok(())
     }
 
     /// Commit a tool request and every matching result together.
@@ -258,17 +259,22 @@ impl SessionRegistry {
         turn_id: u64,
         messages: Vec<(ChatMessage, Option<String>)>,
     ) -> Result<(), SessionError> {
-        let stored = messages
-            .into_iter()
-            .map(|(msg, model)| stored_message(turn_id, msg, model))
-            .collect();
-        let committed = self
-            .store_for(app_id)
-            .append_batch(app_id, subject_id, session_id, stored)
+        let store = self.store_for(app_id);
+        let mut version = store
+            .version(app_id, subject_id, session_id)
             .await
-            .map_err(|err| SessionError::Storage(err.to_string()))?;
-        if !committed {
-            return Err(SessionError::NotFound(session_id.to_string()));
+            .map_err(SessionError::from)?;
+        for (msg, model) in messages {
+            version = store
+                .append_message(
+                    app_id,
+                    subject_id,
+                    session_id,
+                    Some(version),
+                    &stored_message(turn_id, msg, model),
+                )
+                .await
+                .map_err(SessionError::from)?;
         }
         Ok(())
     }
@@ -280,12 +286,12 @@ impl SessionRegistry {
         subject_id: &str,
         session_id: &str,
     ) -> Option<Vec<ChatMessage>> {
-        let snapshot = self
+        let history = self
             .store_for(app_id)
-            .snapshot(app_id, subject_id, session_id)
+            .load_message_history(app_id, subject_id, session_id, None, usize::MAX)
             .await
-            .ok()??;
-        decode_messages(snapshot.messages)
+            .ok()?;
+        decode_messages(history)
     }
 
     /// Snapshot of a session's history plus its compression checkpoint.
@@ -309,15 +315,17 @@ impl SessionRegistry {
         subject_id: &str,
         session_id: &str,
     ) -> Option<(Vec<ChatMessage>, Option<SummaryCheckpoint>)> {
-        let snapshot = self
+        let history = self
             .store_for(app_id)
-            .snapshot(app_id, subject_id, session_id)
+            .load_message_history(app_id, subject_id, session_id, None, usize::MAX)
             .await
-            .ok()??;
-        let mut messages = decode_messages(snapshot.messages)?;
-        let checkpoint = snapshot
-            .checkpoint
-            .and_then(|value| serde_json::from_value::<SummaryCheckpoint>(value).ok());
+            .ok()?;
+        let checkpoint = history
+            .iter()
+            .rev()
+            .find(|event| event.kind == MessageKind::Checkpoint)
+            .and_then(|event| serde_json::from_str::<SummaryCheckpoint>(&event.data.content).ok());
+        let mut messages = decode_messages(history)?;
 
         let key = key(app_id, subject_id, session_id);
         let mut inner = self.inner.lock().await;
@@ -344,27 +352,48 @@ impl SessionRegistry {
         session_id: &str,
         checkpoint: SummaryCheckpoint,
     ) -> Result<(), SessionError> {
+        let store = self.store_for(app_id);
+        let version = store
+            .version(app_id, subject_id, session_id)
+            .await
+            .map_err(SessionError::from)?;
         let value = serde_json::to_string(&checkpoint)
             .map_err(|err| SessionError::Storage(err.to_string()))?;
-        self.store_for(app_id)
-            .set_checkpoint(app_id, subject_id, session_id, &value)
+        let event = StoredMessage {
+            seq: 0,
+            time: now_millis(),
+            kind: MessageKind::Checkpoint,
+            data: MessageData {
+                role: Role::System,
+                turn_id: checkpoint.turn_id,
+                content: value,
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+                tool_name: None,
+                tokens: None,
+                tokenizer: None,
+                model: None,
+            },
+        };
+        store
+            .append_message(app_id, subject_id, session_id, Some(version), &event)
             .await
-            .map_err(|err| SessionError::Storage(err.to_string()))
+            .map_err(SessionError::from)?;
+        Ok(())
     }
 
     /// Persist counts recomputed after a tokenizer change. Each entry is
     /// `(seq, tokens, tokenizer)`.
     pub async fn cache_token_counts(
         &self,
-        app_id: &str,
-        subject_id: &str,
-        session_id: &str,
-        entries: Vec<(i64, u64, u8)>,
+        _app_id: &str,
+        _subject_id: &str,
+        _session_id: &str,
+        _entries: Vec<(i64, u64, u8)>,
     ) -> Result<(), SessionError> {
-        self.store_for(app_id)
-            .update_token_counts(app_id, subject_id, session_id, entries)
-            .await
-            .map_err(|err| SessionError::Storage(err.to_string()))
+        // Token counts are refreshed on read when the tokenizer changes; the
+        // append-only log never rewrites an existing event.
+        Ok(())
     }
 
     /// Soft-delete an idle session and release its claim. A running or
@@ -384,9 +413,9 @@ impl SessionRegistry {
         }
         let deleted = self
             .store_for(app_id)
-            .delete_session(app_id, subject_id, session_id, now_millis())
+            .delete_session(app_id, subject_id, session_id)
             .await
-            .map_err(|err| SessionError::Storage(err.to_string()))?;
+            .map_err(SessionError::from)?;
         if deleted {
             inner.owners.remove(&key);
             inner.created.remove(&key);
@@ -408,9 +437,9 @@ impl SessionRegistry {
         let mut inner = self.inner.lock().await;
         let exists = self
             .store_for(app_id)
-            .exists(app_id, subject_id, session_id)
+            .version(app_id, subject_id, session_id)
             .await
-            .map_err(|err| SessionError::Storage(err.to_string()))?;
+            .is_ok();
         if !exists {
             return Err(SessionError::NotFound(session_id.to_string()));
         }
@@ -461,7 +490,7 @@ impl SessionRegistry {
             }
             let _ = self
                 .store_for(&app_id)
-                .remove_session(&app_id, &subject_id, &session_id)
+                .delete_session(&app_id, &subject_id, &session_id)
                 .await;
             let mut inner = self.inner.lock().await;
             let key = key(&app_id, &subject_id, &session_id);
@@ -480,9 +509,9 @@ impl SessionRegistry {
         let mut inner = self.inner.lock().await;
         let exists = self
             .store_for(app_id)
-            .exists(app_id, subject_id, session_id)
+            .version(app_id, subject_id, session_id)
             .await
-            .map_err(|err| SessionError::Storage(err.to_string()))?;
+            .is_ok();
         if !exists {
             return Err(SessionError::NotFound(session_id.to_string()));
         }
@@ -490,13 +519,11 @@ impl SessionRegistry {
         if inner.turns.contains_key(&key) {
             return Err(SessionError::TurnInProgress);
         }
-        // Turn numbers are allocated atomically in the session row, not derived
-        // from the message log; no FIFO ordering assumption is needed.
-        let turn_id = self
-            .store_for(app_id)
-            .allocate_turn(app_id, subject_id, session_id)
-            .await
-            .map_err(|err| SessionError::Storage(err.to_string()))?;
+        let turn_id = {
+            let counter = inner.turn_counters.entry(key.clone()).or_insert(0);
+            *counter += 1;
+            *counter
+        };
         let turn = TurnHandle {
             turn_id,
             token: CancellationToken::new(),
@@ -538,10 +565,6 @@ impl SessionRegistry {
     }
 }
 
-fn now_millis() -> i64 {
-    crate::store::now_millis()
-}
-
 fn key(app_id: &str, subject_id: &str, session_id: &str) -> Key {
     (
         app_id.to_string(),
@@ -551,18 +574,27 @@ fn key(app_id: &str, subject_id: &str, session_id: &str) -> Key {
 }
 
 fn stored_message(turn_id: u64, msg: ChatMessage, model: Option<String>) -> StoredMessage {
+    let kind = match msg.role {
+        Role::User => MessageKind::User,
+        Role::Assistant => MessageKind::Assistant,
+        Role::Tool => MessageKind::ToolResult,
+        Role::System | Role::Developer => MessageKind::System,
+    };
     StoredMessage {
-        turn_id,
         seq: 0,
-        tokens: msg.tokens.map(|count| count as i64),
-        tokenizer: msg.tokenizer.map(|kind| kind.as_u8() as i64),
-        role: msg.role,
-        content: msg.content,
-        tool_calls: msg.tool_calls,
-        tool_call_id: msg.tool_call_id,
-        tool_name: msg.tool_name,
-        created_at: crate::store::utc_now(),
-        model,
+        time: now_millis(),
+        kind,
+        data: MessageData {
+            role: msg.role,
+            turn_id,
+            content: msg.content,
+            tool_calls: msg.tool_calls,
+            tool_call_id: msg.tool_call_id,
+            tool_name: msg.tool_name,
+            tokens: msg.tokens.map(|count| count as i64),
+            tokenizer: msg.tokenizer.map(|kind| kind.as_u8() as i64),
+            model,
+        },
     }
 }
 
@@ -570,19 +602,21 @@ fn decode_messages(messages: Vec<StoredMessage>) -> Option<Vec<ChatMessage>> {
     Some(
         messages
             .into_iter()
-            .map(|stored| ChatMessage {
-                turn_id: stored.turn_id,
-                seq: stored.seq,
-                tokens: stored.tokens.map(|count| count as u64),
-                tokenizer: stored
+            .filter(|event| event.kind.is_transcript())
+            .map(|event| ChatMessage {
+                turn_id: event.data.turn_id,
+                seq: event.seq as i64,
+                tokens: event.data.tokens.map(|count| count as u64),
+                tokenizer: event
+                    .data
                     .tokenizer
                     .and_then(|value| u8::try_from(value).ok())
                     .and_then(TokenizerKind::from_u8),
-                role: stored.role,
-                content: stored.content,
-                tool_calls: stored.tool_calls,
-                tool_call_id: stored.tool_call_id,
-                tool_name: stored.tool_name,
+                role: event.data.role,
+                content: event.data.content,
+                tool_calls: event.data.tool_calls,
+                tool_call_id: event.data.tool_call_id,
+                tool_name: event.data.tool_name,
             })
             .collect(),
     )
@@ -658,25 +692,19 @@ mod tests {
             .await
             .unwrap();
 
-        let snapshot = store.snapshot(APP, SUBJECT, &id).await.unwrap().unwrap();
+        let history = store
+            .load_message_history(APP, SUBJECT, &id, None, usize::MAX)
+            .await
+            .unwrap();
         assert_eq!(
-            snapshot
-                .messages
-                .iter()
-                .map(|m| m.turn_id)
-                .collect::<Vec<_>>(),
+            history.iter().map(|m| m.turn_id).collect::<Vec<_>>(),
             vec![1, 1, 2]
         );
         assert_eq!(
-            snapshot.messages.iter().map(|m| m.seq).collect::<Vec<_>>(),
+            history.iter().map(|m| m.seq).collect::<Vec<_>>(),
             vec![1, 2, 3]
         );
-        assert!(
-            snapshot
-                .messages
-                .iter()
-                .all(|m| m.created_at.len() == 24 && m.created_at.ends_with('Z'))
-        );
+        assert!(history.iter().all(|m| m.time > 0));
     }
 
     #[tokio::test]

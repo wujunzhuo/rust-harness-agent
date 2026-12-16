@@ -45,6 +45,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::app::{LoadedApp, load_by_id};
+use crate::app_store::AppResolver;
 use crate::auth::{AuthContext, TokenVerifier};
 use crate::config::{AppConfig, ServerLimits};
 use crate::context::{ChatMessage, Role};
@@ -53,7 +54,7 @@ use crate::execution::{ExecutionBackend, SubprocessBackend};
 use crate::llm::LlmClient;
 use crate::model_limits::{DefaultModelLimits, ModelLimits};
 use crate::session::SessionRegistry;
-use crate::store::{AppResolver, MemorySessionStore, SessionStore};
+use crate::store::{MemorySessionStore, SessionStore};
 use crate::tool::{EmptyToolFactory, ToolFactory, ToolRegistry};
 use crate::turn;
 

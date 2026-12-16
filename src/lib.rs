@@ -8,6 +8,7 @@ pub mod agent;
 #[cfg(feature = "demo")]
 pub mod api;
 pub mod app;
+pub mod app_store;
 pub mod auth;
 #[cfg(feature = "demo")]
 pub mod builtin;

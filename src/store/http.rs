@@ -1,0 +1,368 @@
+//! HTTP [`SessionStore`] for deployments that keep history in their own
+//! service. Each trait method maps to one REST call; the wire format uses
+//! plain JSON, so the backend needs no engine internals.
+//!
+//! - `POST   /sessions?app=&subject=&session=`
+//! - `GET    /sessions?app=&subject=&after=&limit=` → `[SessionMeta]`
+//! - `DELETE /sessions?app=&subject=&session=` → `{ "deleted": bool }`
+//! - `GET    /version?app=&subject=&session=` → `{ "version": u64 }`
+//! - `POST   /messages?app=&subject=&session=&expected_version=` → `{ "version": u64 }`
+//! - `GET    /messages?app=&subject=&session=&after_seq=&limit=` → `[StoredMessage]`
+
+use async_trait::async_trait;
+use reqwest::{Client, Method, Url};
+use serde::Deserialize;
+
+use super::{Result, SessionMeta, SessionStore, StoreError, StoredMessage};
+
+#[derive(Clone, Debug)]
+pub struct HttpSessionStore {
+    http: Client,
+    base_url: String,
+    bearer: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct VersionReply {
+    version: u64,
+}
+
+#[derive(Deserialize)]
+struct DeleteReply {
+    deleted: bool,
+}
+
+impl HttpSessionStore {
+    pub fn new(base_url: impl Into<String>, bearer: Option<String>) -> Self {
+        Self {
+            http: Client::new(),
+            base_url: base_url.into().trim_end_matches('/').to_string(),
+            bearer,
+        }
+    }
+
+    fn request(
+        &self,
+        method: Method,
+        path: &str,
+        query: &[(String, String)],
+    ) -> reqwest::RequestBuilder {
+        let mut url = Url::parse(&format!("{}{}", self.base_url, path)).expect("valid base URL");
+        {
+            let mut pairs = url.query_pairs_mut();
+            for (key, value) in query {
+                pairs.append_pair(key, value);
+            }
+        }
+        let mut request = self.http.request(method, url);
+        if let Some(bearer) = &self.bearer {
+            request = request.bearer_auth(bearer);
+        }
+        request
+    }
+
+    fn ids(app: &str, subject: &str, session: &str) -> [(String, String); 3] {
+        [
+            ("app".into(), app.to_string()),
+            ("subject".into(), subject.to_string()),
+            ("session".into(), session.to_string()),
+        ]
+    }
+
+    async fn error(response: reqwest::Response) -> StoreError {
+        let status = response.status();
+        let body = response.text().await.unwrap_or_default();
+        StoreError::Http(format!("HTTP {status}: {}", body.trim()))
+    }
+}
+
+#[async_trait]
+impl SessionStore for HttpSessionStore {
+    async fn create_session(&self, app: &str, subject: &str, session: &str) -> Result<()> {
+        let response = self
+            .request(Method::POST, "/sessions", &Self::ids(app, subject, session))
+            .send()
+            .await
+            .map_err(|err| StoreError::Http(err.to_string()))?;
+        if response.status().is_success() {
+            Ok(())
+        } else {
+            Err(Self::error(response).await)
+        }
+    }
+
+    async fn list_sessions(
+        &self,
+        app: &str,
+        subject: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<SessionMeta>> {
+        let mut query = vec![
+            ("app".into(), app.to_string()),
+            ("subject".into(), subject.to_string()),
+            ("limit".into(), limit.to_string()),
+        ];
+        if let Some(after) = after {
+            query.push(("after".into(), after.to_string()));
+        }
+        let response = self
+            .request(Method::GET, "/sessions", &query)
+            .send()
+            .await
+            .map_err(|err| StoreError::Http(err.to_string()))?;
+        if response.status().is_success() {
+            response
+                .json::<Vec<SessionMeta>>()
+                .await
+                .map_err(|err| StoreError::Http(err.to_string()))
+        } else {
+            Err(Self::error(response).await)
+        }
+    }
+
+    async fn delete_session(&self, app: &str, subject: &str, session: &str) -> Result<bool> {
+        let response = self
+            .request(
+                Method::DELETE,
+                "/sessions",
+                &Self::ids(app, subject, session),
+            )
+            .send()
+            .await
+            .map_err(|err| StoreError::Http(err.to_string()))?;
+        if response.status().is_success() {
+            response
+                .json::<DeleteReply>()
+                .await
+                .map(|reply| reply.deleted)
+                .map_err(|err| StoreError::Http(err.to_string()))
+        } else {
+            Err(Self::error(response).await)
+        }
+    }
+
+    async fn version(&self, app: &str, subject: &str, session: &str) -> Result<u64> {
+        let response = self
+            .request(Method::GET, "/version", &Self::ids(app, subject, session))
+            .send()
+            .await
+            .map_err(|err| StoreError::Http(err.to_string()))?;
+        if response.status().is_success() {
+            response
+                .json::<VersionReply>()
+                .await
+                .map(|reply| reply.version)
+                .map_err(|err| StoreError::Http(err.to_string()))
+        } else {
+            Err(Self::error(response).await)
+        }
+    }
+
+    async fn append_message(
+        &self,
+        app: &str,
+        subject: &str,
+        session: &str,
+        expected_version: Option<u64>,
+        message: &StoredMessage,
+    ) -> Result<u64> {
+        let mut query = Self::ids(app, subject, session).to_vec();
+        if let Some(expected) = expected_version {
+            query.push(("expected_version".into(), expected.to_string()));
+        }
+        let response = self
+            .request(Method::POST, "/messages", &query)
+            .json(message)
+            .send()
+            .await
+            .map_err(|err| StoreError::Http(err.to_string()))?;
+        if response.status().is_success() {
+            response
+                .json::<VersionReply>()
+                .await
+                .map(|reply| reply.version)
+                .map_err(|err| StoreError::Http(err.to_string()))
+        } else {
+            Err(Self::error(response).await)
+        }
+    }
+
+    async fn load_message_history(
+        &self,
+        app: &str,
+        subject: &str,
+        session: &str,
+        after_seq: Option<u64>,
+        limit: usize,
+    ) -> Result<Vec<StoredMessage>> {
+        let mut query = Self::ids(app, subject, session).to_vec();
+        query.push(("limit".into(), limit.to_string()));
+        if let Some(after) = after_seq {
+            query.push(("after_seq".into(), after.to_string()));
+        }
+        let response = self
+            .request(Method::GET, "/messages", &query)
+            .send()
+            .await
+            .map_err(|err| StoreError::Http(err.to_string()))?;
+        if response.status().is_success() {
+            response
+                .json::<Vec<StoredMessage>>()
+                .await
+                .map_err(|err| StoreError::Http(err.to_string()))
+        } else {
+            Err(Self::error(response).await)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::Router;
+    use axum::extract::{Query, State};
+    use axum::response::IntoResponse;
+    use axum::routing::{get, post};
+    use serde::Deserialize;
+    use serde_json::json;
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use tokio::sync::RwLock;
+
+    #[derive(Deserialize)]
+    struct Key {
+        app: String,
+        subject: String,
+        session: String,
+    }
+
+    type Db = Arc<RwLock<HashMap<(String, String, String), Vec<StoredMessage>>>>;
+
+    fn key(k: &Key) -> (String, String, String) {
+        (k.app.clone(), k.subject.clone(), k.session.clone())
+    }
+
+    async fn create(Query(k): Query<Key>, State(db): State<Db>) {
+        db.write().await.entry(key(&k)).or_default();
+    }
+
+    async fn version(Query(k): Query<Key>, State(db): State<Db>) -> impl IntoResponse {
+        let version = db
+            .read()
+            .await
+            .get(&key(&k))
+            .map(|messages| messages.last().map_or(0, |m| m.seq))
+            .unwrap_or(0);
+        axum::Json(json!({ "version": version }))
+    }
+
+    #[derive(Deserialize)]
+    struct AppendQuery {
+        app: String,
+        subject: String,
+        session: String,
+        expected_version: Option<u64>,
+    }
+
+    async fn append(
+        Query(q): Query<AppendQuery>,
+        State(db): State<Db>,
+        axum::Json(mut message): axum::Json<StoredMessage>,
+    ) -> impl IntoResponse {
+        let mut db = db.write().await;
+        let messages = db.entry((q.app, q.subject, q.session)).or_default();
+        let current = messages.last().map_or(0, |m| m.seq);
+        if let Some(expected) = q.expected_version
+            && expected != current
+        {
+            return (
+                axum::http::StatusCode::CONFLICT,
+                axum::Json(json!({ "expected": expected, "found": current })),
+            )
+                .into_response();
+        }
+        message.seq = current + 1;
+        let id = message.seq;
+        messages.push(message);
+        axum::Json(json!({ "version": id })).into_response()
+    }
+
+    #[derive(Deserialize)]
+    struct HistoryQuery {
+        app: String,
+        subject: String,
+        session: String,
+        after_seq: Option<u64>,
+        limit: usize,
+    }
+
+    async fn history(Query(q): Query<HistoryQuery>, State(db): State<Db>) -> impl IntoResponse {
+        let messages = db
+            .read()
+            .await
+            .get(&(q.app, q.subject, q.session))
+            .cloned()
+            .unwrap_or_default();
+        let result: Vec<StoredMessage> = messages
+            .into_iter()
+            .filter(|m| q.after_seq.is_none_or(|after| m.seq > after))
+            .take(q.limit)
+            .collect();
+        axum::Json(result)
+    }
+
+    #[tokio::test]
+    async fn rest_store_round_trips_append_only_history() {
+        let db: Db = Arc::new(RwLock::new(HashMap::new()));
+        let app = Router::new()
+            .route("/sessions", post(create))
+            .route("/version", get(version))
+            .route("/messages", post(append).get(history))
+            .with_state(db);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let store = HttpSessionStore::new(base, Some("token".into()));
+        store.create_session("app", "subject", "s1").await.unwrap();
+        assert_eq!(store.version("app", "subject", "s1").await.unwrap(), 0);
+
+        let mut message = StoredMessage {
+            seq: 0,
+            time: crate::store::now_millis(),
+            kind: crate::store::MessageKind::User,
+            data: crate::store::MessageData {
+                role: crate::context::Role::User,
+                turn_id: 1,
+                content: "hello".into(),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+                tool_name: None,
+                tokens: None,
+                tokenizer: None,
+                model: None,
+            },
+        };
+        assert_eq!(
+            store
+                .append_message("app", "subject", "s1", Some(0), &message)
+                .await
+                .unwrap(),
+            1
+        );
+        assert!(matches!(
+            store
+                .append_message("app", "subject", "s1", Some(0), &message)
+                .await,
+            Err(StoreError::Http(_))
+        ));
+        message.seq = 2;
+        let history = store
+            .load_message_history("app", "subject", "s1", None, 10)
+            .await
+            .unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].content, "hello");
+    }
+}

@@ -27,10 +27,10 @@ use serde_json::{Value, json};
 
 use crate::agent::ServerCtx;
 use crate::app::{load_by_api_key, load_by_id};
+use crate::app_store::{AppResolver, AppStore};
 use crate::auth::{AuthContext, TokenVerifier, issue_access_token};
 use crate::config::ServerLimits;
 use crate::model_limits::DefaultModelLimits;
-use crate::store::{AppResolver, AppStore};
 
 /// Maximum length of the opaque subject supplied by the tenant server.
 const MAX_SUBJECT_LEN: usize = 256;

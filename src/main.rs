@@ -1,7 +1,7 @@
 //! harness-agent entry point.
 //!
 //! CLI: `harness-agent` / `harness-agent serve` starts the ACP v1 agent server
-//! in standalone demo mode; `harness-agent create-app` inserts a tenant app
+//! in standalone demo mode; `harness-agent create-agent` inserts a tenant agent
 //! into the SQLite file named by `config.yaml`. Production deployments depend
 //! on this crate as a library instead: they supply an [`AgentProfileResolver`](harness_agent::store::AgentProfileResolver)
 //! and a token verifier and call [`server::serve`](harness_agent::server::serve).
@@ -14,11 +14,11 @@ use clap::{Parser, Subcommand};
 use uuid::Uuid;
 
 use harness_agent::agent::ServerCtx;
-use harness_agent::app_store::{AgentProfile, AgentProfileStore};
+use harness_agent::agent_profile::{AgentProfile, AgentProfileStore};
 use harness_agent::config::{DEFAULT_CONFIG_PATH, ServerConfig};
 use harness_agent::store::{SessionStore, SqliteStore};
 
-/// Default provider endpoint for new apps.
+/// Default provider endpoint for new agents.
 const DEFAULT_BASE_URL: &str = "https://api.vivgrid.com/v1";
 
 #[derive(Debug, Parser)]
@@ -35,12 +35,12 @@ struct Cli {
 enum Commands {
     /// Run the server (the default when no subcommand is given).
     Serve,
-    /// Add a tenant app to the configured SQLite database.
-    CreateApp(CreateAppArgs),
+    /// Add a tenant agent to the configured SQLite database.
+    CreateAgent(CreateAgentArgs),
 }
 
 #[derive(Debug, clap::Args)]
-struct CreateAppArgs {
+struct CreateAgentArgs {
     /// Model name passed to the provider.
     #[arg(long, default_value = "viv-fast")]
     model: String,
@@ -53,7 +53,7 @@ struct CreateAppArgs {
     /// Read the system prompt from a file; otherwise use the built-in prompt.
     #[arg(long)]
     system_prompt_file: Option<PathBuf>,
-    /// Keep this app's sessions across disconnects and restarts.
+    /// Keep this agent's sessions across disconnects and restarts.
     /// Without it, sessions are ephemeral and die with the connection.
     #[arg(long)]
     persistent_session: bool,
@@ -74,11 +74,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let config = ServerConfig::load(&cli.config)?;
     match cli.command.unwrap_or(Commands::Serve) {
         Commands::Serve => serve(config).await,
-        Commands::CreateApp(args) => create_app(config, args).await,
+        Commands::CreateAgent(args) => create_agent(config, args).await,
     }
 }
 
-async fn create_app(config: ServerConfig, args: CreateAppArgs) -> Result<(), Box<dyn Error>> {
+async fn create_agent(config: ServerConfig, args: CreateAgentArgs) -> Result<(), Box<dyn Error>> {
     if args.model.trim().is_empty() || args.base_url.trim().is_empty() {
         return Err("model and base URL must not be empty".into());
     }
@@ -112,7 +112,7 @@ async fn create_app(config: ServerConfig, args: CreateAppArgs) -> Result<(), Box
         .await?;
     store.close().await?;
 
-    println!("created app {agent_id}");
+    println!("created agent {agent_id}");
     println!("api key: {api_key}");
     Ok(())
 }
@@ -127,7 +127,7 @@ async fn serve(config: ServerConfig) -> Result<(), Box<dyn Error>> {
     }
     let server = ServerCtx::open(&config.db_path, config.jwt_secret, config.jwt_ttl)?;
 
-    // Apps are looked up per request, so the server can start before any app
+    // Apps are looked up per request, so the server can start before any agent
     // exists and pick up new ones without a restart.
     tracing::info!(
         bind_addr = %config.bind_addr,
@@ -144,35 +144,35 @@ mod tests {
     use clap::CommandFactory;
 
     #[test]
-    fn cli_parses_default_serve_and_create_app() {
+    fn cli_parses_default_serve_and_create_agent() {
         let cli = Cli::try_parse_from(["harness-agent"]).unwrap();
         assert!(cli.command.is_none());
 
         let cli = Cli::try_parse_from(["harness-agent", "serve"]).unwrap();
         assert!(matches!(cli.command, Some(Commands::Serve)));
 
-        let cli = Cli::try_parse_from(["harness-agent", "create-app"]).unwrap();
+        let cli = Cli::try_parse_from(["harness-agent", "create-agent"]).unwrap();
         match cli.command {
-            Some(Commands::CreateApp(args)) => {
+            Some(Commands::CreateAgent(args)) => {
                 assert_eq!(args.model, "viv-fast");
                 assert_eq!(args.base_url, DEFAULT_BASE_URL);
                 assert!(!args.persistent_session);
             }
-            other => panic!("expected create-app: {other:?}"),
+            other => panic!("expected create-agent: {other:?}"),
         }
 
-        let cli =
-            Cli::try_parse_from(["harness-agent", "create-app", "--model", "other-model"]).unwrap();
+        let cli = Cli::try_parse_from(["harness-agent", "create-agent", "--model", "other-model"])
+            .unwrap();
         assert!(matches!(
             cli.command,
-            Some(Commands::CreateApp(args)) if args.model == "other-model"
+            Some(Commands::CreateAgent(args)) if args.model == "other-model"
         ));
 
         let cli =
-            Cli::try_parse_from(["harness-agent", "create-app", "--persistent-session"]).unwrap();
+            Cli::try_parse_from(["harness-agent", "create-agent", "--persistent-session"]).unwrap();
         assert!(matches!(
             cli.command,
-            Some(Commands::CreateApp(args)) if args.persistent_session
+            Some(Commands::CreateAgent(args)) if args.persistent_session
         ));
 
         let cli = Cli::try_parse_from(["harness-agent", "serve", "--config", "/tmp/custom.yaml"])

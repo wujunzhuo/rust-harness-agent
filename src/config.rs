@@ -1,10 +1,10 @@
-//! Configuration: process-level settings and per-app runtime settings.
+//! Configuration: process-level settings and per-agent runtime settings.
 //!
 //! Architecture: [`ServerConfig`] (bind address, SQLite path, persistent JWT
 //! secret and token lifetime) is read once at startup from the mandatory
 //! `config.yaml` by the standalone demo binary. In production a deployment
-//! supplies its own app resolver and token verifier and skips this file.
-//! Everything except the per-app customer settings is a server-enforced limit
+//! supplies its own agent resolver and token verifier and skips this file.
+//! Everything except the per-agent customer settings is a server-enforced limit
 //! from [`ServerLimits`], re-assembled into [`AgentConfig`] on every
 //! `authenticate` and access-token issue.
 
@@ -16,7 +16,7 @@ use serde::Deserialize;
 use crate::context::ContextConfig;
 use crate::llm_token::TokenizerKind;
 
-/// Built-in system prompt for apps that do not set one.
+/// Built-in system prompt for agents that do not set one.
 pub const DEFAULT_SYSTEM_PROMPT: &str = "You are a general-purpose agent running on a server. Your only tool is `bash`, which runs a single shell command in a fresh temporary directory. There is no persistent workspace and no file-editing tool: use shell commands to inspect data, run programs and produce results, and verify your work as you go. Be concise.";
 
 /// Default path of the server config file (relative to the cwd).
@@ -35,10 +35,10 @@ pub const TOOL_TIMEOUT_SECS: u64 = 120;
 pub const TURN_TIMEOUT_SECS: u64 = 600;
 /// Upper bound on LLM round-trips inside one user turn.
 pub const DEFAULT_MAX_TOOL_ITERATIONS: usize = 32;
-/// Maximum concurrent tool executions per app.
+/// Maximum concurrent tool executions per agent.
 pub const DEFAULT_MAX_CONCURRENT_TOOL_CALLS: usize = 4;
 
-/// Limits and policy knobs the server enforces for every app. Not customer
+/// Limits and policy knobs the server enforces for every agent. Not customer
 /// configurable; later they can come from server config or a tenant tier.
 #[derive(Debug, Clone)]
 pub struct ServerLimits {
@@ -93,7 +93,7 @@ pub struct ServerConfig {
 
 impl ServerConfig {
     /// Load from `path`. The file is mandatory: it holds the persistent JWT
-    /// secret. A missing or malformed file is a hard error (fail fast); apps
+    /// secret. A missing or malformed file is a hard error (fail fast); agents
     /// and sessions live in the SQLite database named by `dbPath`.
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
         let file: ServerConfigFile = match std::fs::read_to_string(path) {
@@ -181,7 +181,7 @@ pub enum ConfigError {
     },
 }
 
-/// Per-app runtime configuration: customer fields from the `apps` table plus
+/// Per-agent runtime configuration: customer fields from the `agents` table plus
 /// server-enforced limits from [`ServerLimits`].
 #[derive(Debug, Clone)]
 pub struct AgentConfig {
@@ -209,7 +209,7 @@ pub struct AgentConfig {
     pub system_prompt: String,
     /// Upper bound on LLM round-trips inside one user turn (tool loop budget).
     pub max_tool_iterations: usize,
-    /// Maximum number of tool calls executing concurrently for this app.
+    /// Maximum number of tool calls executing concurrently for this agent.
     pub max_concurrent_tool_calls: usize,
 }
 

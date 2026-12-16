@@ -1,13 +1,13 @@
 //! Standalone-demo wiring for [`ServerCtx`].
 //!
 //! Everything in this module is gated by the `demo` feature, so a shim's
-//! binary never contains local app administration or HMAC token issuance.
+//! binary never contains local agent administration or HMAC token issuance.
 
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::app_store::AgentProfileStore;
+use crate::agent_profile::AgentProfileStore;
 use crate::auth::{DEV_JWT_SECRET, HmacVerifier};
 use crate::builtin::BuiltinToolFactory;
 use crate::config::ServerLimits;
@@ -20,7 +20,7 @@ use super::ServerCtx;
 /// feature attributes.
 #[derive(Clone)]
 pub struct DemoState {
-    pub admin_apps: Option<Arc<dyn AgentProfileStore>>,
+    pub admin_agents: Option<Arc<dyn AgentProfileStore>>,
     pub signing_secret: Option<String>,
     pub jwt_ttl: Duration,
 }
@@ -28,7 +28,7 @@ pub struct DemoState {
 impl DemoState {
     pub fn new() -> Self {
         Self {
-            admin_apps: None,
+            admin_agents: None,
             signing_secret: None,
             jwt_ttl: Duration::from_secs(crate::config::DEFAULT_JWT_TTL_SECS),
         }
@@ -52,7 +52,7 @@ impl ServerCtx {
         Self::with_store(SqliteStore::memory())
     }
 
-    /// Use one shared backend for apps and sessions (demo / direct wiring).
+    /// Use one shared backend for agents and sessions (demo / direct wiring).
     /// Uses the dev secret so tests can issue tokens without a config file.
     pub fn with_store<T>(store: Arc<T>) -> Self
     where
@@ -77,8 +77,8 @@ impl ServerCtx {
         .with_tool_factory(Arc::new(BuiltinToolFactory))
     }
 
-    /// Standalone wiring: one SQLite file for apps and the default session
-    /// engine, plus a shared in-memory store for memory-engine apps. Tokens
+    /// Standalone wiring: one SQLite file for agents and the default session
+    /// engine, plus a shared in-memory store for memory-engine agents. Tokens
     /// are signed and verified with the configured HMAC secret.
     pub fn open(
         db_path: &Path,
@@ -100,9 +100,9 @@ impl ServerCtx {
         self
     }
 
-    /// Enable local app administration (demo token exchange / `create-app`).
+    /// Enable local agent administration (demo token exchange / `create-agent`).
     pub fn with_admin_store(mut self, store: Arc<dyn AgentProfileStore>) -> Self {
-        self.demo.admin_apps = Some(store);
+        self.demo.admin_agents = Some(store);
         self
     }
 

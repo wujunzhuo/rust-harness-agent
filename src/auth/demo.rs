@@ -129,11 +129,12 @@ mod tests {
     #[test]
     fn issued_token_round_trips_and_expires() {
         let issued =
-            issue_access_token(SECRET, Duration::from_secs(604_800), "app-1", "subject-1").unwrap();
+            issue_access_token(SECRET, Duration::from_secs(604_800), "agent-1", "subject-1")
+                .unwrap();
         assert_eq!(issued.access_token.split('.').count(), 3);
         let claims = verify_access_token(SECRET, &issued.access_token).unwrap();
         assert_eq!(claims.sub, "subject-1");
-        assert_eq!(claims.agent_id, "app-1");
+        assert_eq!(claims.agent_id, "agent-1");
         assert_eq!(claims.exp, issued.expires_at);
         assert!(claims.exp > claims.iat);
 
@@ -154,7 +155,7 @@ mod tests {
         let now = now_secs();
         let claims = AccessTokenClaims {
             sub: "sub".into(),
-            agent_id: "app".into(),
+            agent_id: "agent".into(),
             iat: now - 10,
             exp: now - 1,
             model: None,

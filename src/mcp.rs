@@ -1,7 +1,7 @@
 //! MCP-backed tools.
 //!
 //! This module is a thin adapter over the official `rmcp` client: it resolves
-//! an endpoint + credential for each app, lists the remote tools once per
+//! an endpoint + credential for each agent, lists the remote tools once per
 //! cache window, and exposes each of them as a [`crate::tool::Tool`]. No
 //! deployment-specific notion (spaces, keys, skills) lives here — the caller
 //! supplies an [`EndpointResolver`] closure for that.
@@ -25,7 +25,7 @@ use rmcp::{
 };
 use serde_json::{Value, json};
 
-use crate::tool::{AppBinding, AppContext, Tool, ToolFactory, ToolRegistry, ToolResult};
+use crate::tool::{AgentBinding, AgentContext, Tool, ToolFactory, ToolRegistry, ToolResult};
 
 /// Where a deployment's MCP server lives and which credential to present.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,12 +39,12 @@ pub struct McpEndpoint {
     pub headers: Vec<(String, String)>,
 }
 
-/// Resolves the MCP endpoint for an app. Deployments implement this by
+/// Resolves the MCP endpoint for an agent. Deployments implement this by
 /// looking up their own binding/credential store (typically over HTTP); the
 /// agent never sees how that mapping works.
 #[async_trait]
 pub trait EndpointResolver: Send + Sync {
-    async fn resolve(&self, app: &AppBinding) -> Result<McpEndpoint, String>;
+    async fn resolve(&self, agent: &AgentBinding) -> Result<McpEndpoint, String>;
 }
 
 /// Keeps simple static/mock resolvers ergonomic: a plain closure still works
@@ -52,10 +52,10 @@ pub trait EndpointResolver: Send + Sync {
 #[async_trait]
 impl<F> EndpointResolver for F
 where
-    F: Fn(&AppBinding) -> Result<McpEndpoint, String> + Send + Sync,
+    F: Fn(&AgentBinding) -> Result<McpEndpoint, String> + Send + Sync,
 {
-    async fn resolve(&self, app: &AppBinding) -> Result<McpEndpoint, String> {
-        self(app)
+    async fn resolve(&self, agent: &AgentBinding) -> Result<McpEndpoint, String> {
+        self(agent)
     }
 }
 
@@ -145,7 +145,7 @@ impl Tool for McpTool {
     async fn execute(
         &self,
         arguments: Value,
-        ctx: &AppContext,
+        ctx: &AgentContext,
         cancellation: &tokio_util::sync::CancellationToken,
     ) -> Result<ToolResult, String> {
         let arguments: JsonObject = match arguments {
@@ -227,7 +227,7 @@ struct CachedEndpoint {
     specs: Vec<ToolSpec>,
 }
 
-/// Registers an MCP server's tools as local tools for each app.
+/// Registers an MCP server's tools as local tools for each agent.
 pub struct McpToolFactory {
     resolver: Arc<dyn EndpointResolver>,
     cache: Arc<Mutex<HashMap<(String, String, Vec<(String, String)>), CachedEndpoint>>>,
@@ -274,15 +274,15 @@ impl McpToolFactory {
 
 #[async_trait]
 impl ToolFactory for McpToolFactory {
-    async fn build(&self, app: &AppBinding) -> Result<ToolRegistry, String> {
-        let endpoint = self.resolver.resolve(app).await?;
+    async fn build(&self, agent: &AgentBinding) -> Result<ToolRegistry, String> {
+        let endpoint = self.resolver.resolve(agent).await?;
         let cached = self.cached(&endpoint).await?;
         let mut registry = ToolRegistry::new();
         for spec in &cached.specs {
             registry.register(Arc::new(McpTool {
                 client: cached.client.clone(),
                 spec: spec.clone(),
-                timeout: app.config.tool_timeout,
+                timeout: agent.config.tool_timeout,
             }));
         }
         Ok(registry)
@@ -415,18 +415,18 @@ mod tests {
 
     async fn spawn_mock() -> (String, Arc<Mutex<Recorded>>) {
         let recorded = Arc::new(Mutex::new(Recorded::default()));
-        let app = axum::Router::new()
+        let agent = axum::Router::new()
             .route("/mcp", post(handler))
             .with_state(recorded.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        tokio::spawn(async move { axum::serve(listener, agent).await.unwrap() });
         (format!("http://{addr}/mcp"), recorded)
     }
 
-    fn binding() -> AppBinding {
-        AppBinding {
-            agent_id: "app".into(),
+    fn binding() -> AgentBinding {
+        AgentBinding {
+            agent_id: "agent".into(),
             subject_id: "subject".into(),
             config: Arc::new(crate::config::AgentConfig {
                 llm_base_url: "http://127.0.0.1:9/v1".into(),
@@ -441,7 +441,7 @@ mod tests {
                 max_concurrent_tool_calls: 2,
             }),
             auth: crate::auth::AuthContext {
-                agent_id: "app".into(),
+                agent_id: "agent".into(),
                 subject_id: "subject".into(),
                 model: None,
                 llm_base_url: None,
@@ -449,8 +449,8 @@ mod tests {
         }
     }
 
-    fn context(tools: Arc<ToolRegistry>) -> AppContext {
-        let mut ctx = AppContext::with_execution(
+    fn context(tools: Arc<ToolRegistry>) -> AgentContext {
+        let mut ctx = AgentContext::with_execution(
             tools,
             Arc::new(crate::execution::SubprocessBackend),
             Arc::new(Semaphore::new(2)),
@@ -467,17 +467,17 @@ mod tests {
 
     #[async_trait::async_trait]
     impl EndpointResolver for AsyncResolver {
-        async fn resolve(&self, app: &AppBinding) -> Result<McpEndpoint, String> {
+        async fn resolve(&self, agent: &AgentBinding) -> Result<McpEndpoint, String> {
             // A real deployment awaits its internal HTTP lookup here.
             tokio::time::sleep(Duration::from_millis(1)).await;
-            if app.agent_id == "app" {
+            if agent.agent_id == "agent" {
                 Ok(McpEndpoint {
                     url: self.url.clone(),
                     token: "secret".into(),
                     headers: vec![],
                 })
             } else {
-                Err(format!("unknown app {}", app.agent_id))
+                Err(format!("unknown agent {}", agent.agent_id))
             }
         }
     }
@@ -494,7 +494,7 @@ mod tests {
     async fn lists_and_calls_tools_with_bearer_and_session_meta() {
         let (url, recorded) = spawn_mock().await;
         let factory = McpToolFactory::with_ttl(
-            Arc::new(move |_: &AppBinding| {
+            Arc::new(move |_: &AgentBinding| {
                 Ok(McpEndpoint {
                     url: url.clone(),
                     token: "secret".into(),
@@ -535,7 +535,7 @@ mod tests {
     async fn caches_tool_catalog_and_maps_error_results() {
         let (url, recorded) = spawn_mock().await;
         let factory = McpToolFactory::with_ttl(
-            Arc::new(move |_: &AppBinding| {
+            Arc::new(move |_: &AgentBinding| {
                 Ok(McpEndpoint {
                     url: url.clone(),
                     token: "secret".into(),
@@ -571,7 +571,7 @@ mod tests {
     async fn cancellation_aborts_a_slow_call() {
         let (url, _) = spawn_mock().await;
         let factory = McpToolFactory::with_ttl(
-            Arc::new(move |_: &AppBinding| {
+            Arc::new(move |_: &AgentBinding| {
                 Ok(McpEndpoint {
                     url: url.clone(),
                     token: "secret".into(),

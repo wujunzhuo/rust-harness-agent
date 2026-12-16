@@ -1,5 +1,5 @@
 //! SQLite [`SessionStore`]: append-only DSH-style events plus session metadata.
-//! App configuration is delegated to [`crate::app_store::SqliteAgentProfileStore`].
+//! App configuration is delegated to [`crate::agent_profile::SqliteAgentProfileStore`].
 
 use async_trait::async_trait;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -11,7 +11,7 @@ use tokio::sync::{mpsc, oneshot};
 use super::{
     MessageKind, Result, SessionMeta, SessionStore, StoreError, StoreVersion, StoredMessage,
 };
-use crate::app_store::{
+use crate::agent_profile::{
     AgentProfile, AgentProfileResolver, AgentProfileStore, SqliteAgentProfileStore,
 };
 use crate::auth::AuthContext;
@@ -75,7 +75,7 @@ enum Command {
 
 #[derive(Clone)]
 pub struct SqliteStore {
-    apps: SqliteAgentProfileStore,
+    agents: SqliteAgentProfileStore,
     tx: mpsc::Sender<Command>,
     handle: Arc<Mutex<Option<JoinHandle<()>>>>,
 }
@@ -83,8 +83,8 @@ pub struct SqliteStore {
 impl SqliteStore {
     pub fn open(path: &Path) -> Result<Arc<Self>> {
         let conn = Connection::open(path).map_err(|err| StoreError::Open(err.to_string()))?;
-        let apps = SqliteAgentProfileStore::open(path)?;
-        Self::from_connection_with_apps(conn, apps)
+        let agents = SqliteAgentProfileStore::open(path)?;
+        Self::from_connection_with_apps(conn, agents)
     }
 
     pub fn memory() -> Arc<Self> {
@@ -95,7 +95,7 @@ impl SqliteStore {
 
     fn from_connection_with_apps(
         conn: Connection,
-        apps: SqliteAgentProfileStore,
+        agents: SqliteAgentProfileStore,
     ) -> Result<Arc<Self>> {
         init_schema(&conn)?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
@@ -105,7 +105,7 @@ impl SqliteStore {
             .spawn(move || run(conn, rx))
             .map_err(|err| StoreError::Open(err.to_string()))?;
         Ok(Arc::new(Self {
-            apps,
+            agents,
             tx,
             handle: Arc::new(Mutex::new(Some(handle))),
         }))
@@ -124,18 +124,18 @@ impl SqliteStore {
 #[async_trait]
 impl AgentProfileResolver for SqliteStore {
     async fn profile_by_id(&self, auth: &AuthContext) -> Result<Option<AgentProfile>> {
-        self.apps.profile_by_id(auth).await
+        self.agents.profile_by_id(auth).await
     }
 }
 
 #[async_trait]
 impl AgentProfileStore for SqliteStore {
     async fn profile_by_api_key(&self, api_key: &str) -> Result<Option<AgentProfile>> {
-        self.apps.profile_by_api_key(api_key).await
+        self.agents.profile_by_api_key(api_key).await
     }
 
     async fn insert_profile(&self, row: AgentProfile) -> Result<()> {
-        self.apps.insert_profile(row).await
+        self.agents.insert_profile(row).await
     }
 }
 

@@ -34,7 +34,7 @@ pub fn build_router(ctx: ServerCtx) -> Router {
 ///
 /// With the `demo` feature the `/api/*` REST router is merged in as well.
 pub async fn serve(ctx: ServerCtx, bind_addr: &str) -> Result<(), Box<dyn Error>> {
-    let app: Router = build_router(ctx.clone())
+    let agent: Router = build_router(ctx.clone())
         .merge(crate::turn_http::router(crate::turn_http::TurnHttpState {
             ctx: ctx.clone(),
         }))
@@ -43,13 +43,13 @@ pub async fn serve(ctx: ServerCtx, bind_addr: &str) -> Result<(), Box<dyn Error>
         ));
 
     #[cfg(feature = "demo")]
-    let app = app.merge(crate::api::router(crate::api::ApiState::from_ctx(
+    let agent = agent.merge(crate::api::router(crate::api::ApiState::from_ctx(
         &ctx,
         reqwest::Client::new(),
     )));
 
     let listener = tokio::net::TcpListener::bind(bind_addr).await?;
-    axum::serve(listener, app)
+    axum::serve(listener, agent)
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;
         })

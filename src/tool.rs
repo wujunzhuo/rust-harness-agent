@@ -1,4 +1,4 @@
-//! Tool trait, per-app registry, and execution context.
+//! Tool trait, per-agent registry, and execution context.
 //!
 //! A tool is a name, a description, a
 //! JSON Schema for its arguments, and an async `execute`. The agent loop
@@ -7,8 +7,8 @@
 //!
 //! Each connection owns its own [`ToolRegistry`]: registries are never global
 //! or shared, so connections cannot influence each other's tools. Every
-//! execution receives an [`AppContext`] carrying the
-//! app's tool registry and execution backend. Tools that need a workspace
+//! execution receives an [`AgentContext`] carrying the
+//! agent's tool registry and execution backend. Tools that need a workspace
 //! create their own temporary directory for the duration of one call.
 
 use std::collections::HashMap;
@@ -22,12 +22,12 @@ use crate::auth::AuthContext;
 use crate::config::AgentConfig;
 use crate::execution::{ExecutionBackend, SubprocessBackend};
 
-/// The app a connection is bound to, passed to [`ToolFactory::build`].
+/// The agent a connection is bound to, passed to [`ToolFactory::build`].
 ///
 /// Owned fields keep the async factory simple: a factory may await a remote
-/// tool catalog without borrowing the app across an await point.
+/// tool catalog without borrowing the agent across an await point.
 #[derive(Debug, Clone)]
-pub struct AppBinding {
+pub struct AgentBinding {
     pub agent_id: String,
     pub subject_id: String,
     pub config: Arc<AgentConfig>,
@@ -44,7 +44,7 @@ pub struct AppBinding {
 /// [`crate::mcp`]). Execution itself is independent — see [`ExecutionBackend`].
 #[async_trait]
 pub trait ToolFactory: Send + Sync {
-    async fn build(&self, app: &AppBinding) -> Result<ToolRegistry, String>;
+    async fn build(&self, agent: &AgentBinding) -> Result<ToolRegistry, String>;
 }
 
 /// Default factory with no tools. A deployment must opt in to any capability
@@ -54,19 +54,19 @@ pub struct EmptyToolFactory;
 
 #[async_trait]
 impl ToolFactory for EmptyToolFactory {
-    async fn build(&self, _app: &AppBinding) -> Result<ToolRegistry, String> {
+    async fn build(&self, _app: &AgentBinding) -> Result<ToolRegistry, String> {
         Ok(ToolRegistry::new())
     }
 }
 
-/// Per-app execution context handed to every tool call.
+/// Per-agent execution context handed to every tool call.
 #[derive(Clone)]
-pub struct AppContext {
+pub struct AgentContext {
     /// This connection's isolated tool registry.
     pub tools: Arc<ToolRegistry>,
     /// Pluggable command execution implementation.
     pub execution: Arc<dyn ExecutionBackend>,
-    /// Process-wide limit for concurrent tool executions belonging to this app.
+    /// Process-wide limit for concurrent tool executions belonging to this agent.
     pub tool_semaphore: Arc<Semaphore>,
     /// Session this tool call belongs to. Remote backends use it to scope
     /// per-session state (e.g. MCP `_meta.session_id`).
@@ -78,7 +78,7 @@ pub struct AppContext {
     pub metadata: Map<String, Value>,
 }
 
-impl AppContext {
+impl AgentContext {
     pub fn new(tools: Arc<ToolRegistry>) -> Self {
         Self::with_execution(
             tools,
@@ -139,7 +139,7 @@ pub trait Tool: Send + Sync {
     async fn execute(
         &self,
         arguments: Value,
-        ctx: &AppContext,
+        ctx: &AgentContext,
         cancellation: &tokio_util::sync::CancellationToken,
     ) -> Result<ToolResult, String>;
 
@@ -157,7 +157,7 @@ pub trait Tool: Send + Sync {
 }
 
 /// Name-keyed set of available tools. One instance per connection (see
-/// [`AppContext`]); never shared globally.
+/// [`AgentContext`]); never shared globally.
 #[derive(Default, Clone)]
 pub struct ToolRegistry {
     tools: HashMap<String, Arc<dyn Tool>>,
@@ -227,7 +227,7 @@ impl Tool for EchoTool {
     async fn execute(
         &self,
         arguments: Value,
-        _ctx: &AppContext,
+        _ctx: &AgentContext,
         _cancellation: &tokio_util::sync::CancellationToken,
     ) -> Result<ToolResult, String> {
         let message = arguments
@@ -247,9 +247,9 @@ mod tests {
     use crate::context::ContextConfig;
     use std::time::Duration;
 
-    pub(crate) fn test_binding() -> AppBinding {
-        AppBinding {
-            agent_id: "app".into(),
+    pub(crate) fn test_binding() -> AgentBinding {
+        AgentBinding {
+            agent_id: "agent".into(),
             subject_id: "subject".into(),
             config: Arc::new(AgentConfig {
                 llm_base_url: "http://127.0.0.1:9/v1".into(),
@@ -264,7 +264,7 @@ mod tests {
                 max_concurrent_tool_calls: 4,
             }),
             auth: AuthContext {
-                agent_id: "app".into(),
+                agent_id: "agent".into(),
                 subject_id: "subject".into(),
                 model: None,
                 llm_base_url: None,
@@ -272,25 +272,25 @@ mod tests {
         }
     }
 
-    fn echo_app() -> AppContext {
+    fn echo_app() -> AgentContext {
         let mut registry = ToolRegistry::new();
         registry.register(Arc::new(EchoTool));
-        AppContext::new(Arc::new(registry))
+        AgentContext::new(Arc::new(registry))
     }
 
     #[tokio::test]
     async fn echo_tool_round_trip() {
-        let app = echo_app();
+        let agent = echo_app();
         let cancellation = tokio_util::sync::CancellationToken::new();
-        let tool = app.tools.get("echo").expect("echo registered");
+        let tool = agent.tools.get("echo").expect("echo registered");
         let out = tool
-            .execute(json!({ "message": "hello" }), &app, &cancellation)
+            .execute(json!({ "message": "hello" }), &agent, &cancellation)
             .await
             .expect("echo should succeed");
         assert_eq!(out.text, r#"{"echoed":"hello"}"#);
 
         let err = tool
-            .execute(json!({}), &app, &cancellation)
+            .execute(json!({}), &agent, &cancellation)
             .await
             .unwrap_err();
         assert!(err.contains("message"));

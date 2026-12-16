@@ -44,8 +44,8 @@ use serde_json::{Map, Value, json};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::app::{LoadedApp, load_by_id};
-use crate::app_store::AgentProfileResolver;
+use crate::agent_config::{LoadedAgent, load_by_id};
+use crate::agent_profile::AgentProfileResolver;
 use crate::auth::{AuthContext, TokenVerifier};
 use crate::config::{AgentConfig, ServerLimits};
 use crate::context::{ChatMessage, ImageRef, Role};
@@ -67,8 +67,8 @@ const SESSION_CWD: &str = "/";
 /// Page size for `session/list`. One extra row is read to detect `nextCursor`.
 const LIST_SESSIONS_PAGE_SIZE: usize = 100;
 
-/// Per-app shared tool concurrency limiter.
-type AppSemaphoreRegistry = Arc<Mutex<HashMap<String, (usize, Arc<tokio::sync::Semaphore>)>>>;
+/// Per-agent shared tool concurrency limiter.
+type AgentSemaphoreRegistry = Arc<Mutex<HashMap<String, (usize, Arc<tokio::sync::Semaphore>)>>>;
 
 /// Builds deployment-specific MCP `_meta` for one authenticated connection.
 /// Keys must be namespaced (e.g. `acme/context`) because reserved keys such as
@@ -78,12 +78,12 @@ pub type ToolMetadataProvider = Arc<dyn Fn(&AuthContext) -> Map<String, Value> +
 /// Process-level state shared by every connection's agent component.
 #[derive(Clone)]
 pub struct ServerCtx {
-    /// App resolver used on the authenticated path. The app is read on every
+    /// App resolver used on the authenticated path. The agent is read on every
     /// `authenticate`, so config edits apply to the next connection.
     pub store: Arc<dyn AgentProfileResolver>,
-    /// Process-level session registry keyed by `(app, subject, session)`.
+    /// Process-level session registry keyed by `(agent, subject, session)`.
     pub sessions: SessionRegistry,
-    /// Server-enforced budgets and limits, applied to every app.
+    /// Server-enforced budgets and limits, applied to every agent.
     pub limits: ServerLimits,
     /// Backend implementation for shell command tools.
     pub execution: Arc<dyn ExecutionBackend>,
@@ -92,8 +92,8 @@ pub struct ServerCtx {
     /// Deployment-specific MCP metadata, built once per connection from the
     /// verified auth context. Defaults to empty.
     pub tool_metadata: ToolMetadataProvider,
-    /// Shared semaphore registry keyed by app id.
-    tool_semaphores: AppSemaphoreRegistry,
+    /// Shared semaphore registry keyed by agent id.
+    tool_semaphores: AgentSemaphoreRegistry,
     /// Context/output limits per model. Deployments can inject a lookup table;
     /// the default is a conservative 128K/4K.
     pub model_limits: Arc<dyn ModelLimits>,
@@ -108,10 +108,10 @@ pub struct ServerCtx {
 }
 
 impl ServerCtx {
-    /// Use an external app resolver, a session store and an explicit token
+    /// Use an external agent resolver, a session store and an explicit token
     /// verifier. There is deliberately no default verifier: a deployment must
-    /// decide whose tokens it trusts. Per-app session engines are selected at
-    /// authentication time. No local app administration is wired.
+    /// decide whose tokens it trusts. Per-agent session engines are selected at
+    /// authentication time. No local agent administration is wired.
     pub fn with_stores(
         store: Arc<dyn AgentProfileResolver>,
         sessions: Arc<dyn SessionStore>,
@@ -187,19 +187,22 @@ impl ServerCtx {
         self
     }
 
-    pub(crate) fn semaphore_for(&self, app: &crate::app::LoadedApp) -> Arc<tokio::sync::Semaphore> {
+    pub(crate) fn semaphore_for(
+        &self,
+        agent: &crate::agent_config::LoadedAgent,
+    ) -> Arc<tokio::sync::Semaphore> {
         let mut semaphores = self.tool_semaphores.lock().unwrap();
-        match semaphores.get(&app.agent_id) {
-            Some((limit, semaphore)) if *limit == app.config.max_concurrent_tool_calls => {
+        match semaphores.get(&agent.agent_id) {
+            Some((limit, semaphore)) if *limit == agent.config.max_concurrent_tool_calls => {
                 semaphore.clone()
             }
             _ => {
                 let semaphore = Arc::new(tokio::sync::Semaphore::new(
-                    app.config.max_concurrent_tool_calls,
+                    agent.config.max_concurrent_tool_calls,
                 ));
                 semaphores.insert(
-                    app.agent_id.clone(),
-                    (app.config.max_concurrent_tool_calls, semaphore.clone()),
+                    agent.agent_id.clone(),
+                    (agent.config.max_concurrent_tool_calls, semaphore.clone()),
                 );
                 semaphore
             }
@@ -207,16 +210,16 @@ impl ServerCtx {
     }
 }
 
-/// Per-app runtime state, built when a connection authenticates.
+/// Per-agent runtime state, built when a connection authenticates.
 #[derive(Clone)]
-pub struct AppState {
-    /// LLM provider client for this app.
+pub struct AgentState {
+    /// LLM provider client for this agent.
     pub llm: LlmClient,
-    /// This app's runtime configuration.
+    /// This agent's runtime configuration.
     pub config: Arc<AgentConfig>,
 }
 
-/// The app and subject a connection is bound to, resolved at `authenticate`.
+/// The agent and subject a connection is bound to, resolved at `authenticate`.
 #[derive(Clone)]
 pub struct BoundApp {
     /// Deployment-specific MCP `_meta` for this connection.
@@ -227,19 +230,19 @@ pub struct BoundApp {
     pub subject_id: String,
     /// Full verified context from the access token.
     pub auth: AuthContext,
-    /// Per-app LLM client + config.
-    pub state: AppState,
+    /// Per-agent LLM client + config.
+    pub state: AgentState,
     /// This connection's tool registry, shared across its sessions.
     pub tools: Arc<ToolRegistry>,
     /// Backend used by command-execution tools.
     pub execution: Arc<dyn ExecutionBackend>,
-    /// Process-local per-app limit shared across authenticated connections.
+    /// Process-local per-agent limit shared across authenticated connections.
     pub tool_semaphore: Arc<tokio::sync::Semaphore>,
 }
 
 impl BoundApp {
     pub(crate) async fn from_loaded(
-        loaded: &LoadedApp,
+        loaded: &LoadedAgent,
         auth: &AuthContext,
         execution: Arc<dyn ExecutionBackend>,
         tools: Arc<dyn ToolFactory>,
@@ -248,7 +251,7 @@ impl BoundApp {
     ) -> Result<Self, String> {
         let config = Arc::new(loaded.config.clone());
         let registry = tools
-            .build(&crate::tool::AppBinding {
+            .build(&crate::tool::AgentBinding {
                 agent_id: loaded.agent_id.clone(),
                 subject_id: auth.subject_id.clone(),
                 config: config.clone(),
@@ -260,7 +263,7 @@ impl BoundApp {
             agent_id: loaded.agent_id.clone(),
             subject_id: auth.subject_id.clone(),
             auth: auth.clone(),
-            state: AppState {
+            state: AgentState {
                 llm: LlmClient::new(&config),
                 config,
             },
@@ -510,7 +513,7 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
             on_receive_request!(),
         )
         // ------------------------------------------------------------------
-        // authenticate: verify the access token and bind app + subject
+        // authenticate: verify the access token and bind agent + subject
         // ------------------------------------------------------------------
         .on_receive_request(
             async move |req: AuthenticateRequest, responder, _cx| {
@@ -551,7 +554,7 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
                     }
                 };
 
-                // Read just this app, so a broken tenant cannot block others.
+                // Read just this agent, so a broken tenant cannot block others.
                 // No cache: edits apply to the next connection without a restart.
                 let auth = AuthContext::from_claims(&claims);
                 let loaded = match load_by_id(
@@ -566,21 +569,21 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
                     Ok(None) => {
                         let _ = responder.respond_with_error(
                             AgentError::Unauthenticated {
-                                detail: "unknown_app",
+                                detail: "unknown_agent",
                             }
                             .into(),
                         );
                         return Ok(());
                     }
                     Err(err) => {
-                        tracing::error!(err = %err, "app lookup failed during authenticate");
+                        tracing::error!(err = %err, "agent lookup failed during authenticate");
                         let _ = responder
-                            .respond_with_error(AgentError::AppsFile(err.to_string()).into());
+                            .respond_with_error(AgentError::AgentProfileError(err.to_string()).into());
                         return Ok(());
                     }
                 };
 
-                // Select this app's session engine before any session method
+                // Select this agent's session engine before any session method
                 // can run on this connection.
                 auth_server
                     .sessions
@@ -619,14 +622,14 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
                 }
 
                 tracing::info!(
-                    app = %bound.agent_id,
+                    agent = %bound.agent_id,
                     subject = %bound.subject_id,
                     "connection authenticated"
                 );
                 *slot = Some(bound);
 
                 let mut meta = serde_json::Map::new();
-                meta.insert("appId".to_string(), json!(loaded.agent_id));
+                meta.insert("agentId".to_string(), json!(loaded.agent_id));
                 responder.respond(AuthenticateResponse::new().meta(meta))
             },
             on_receive_request!(),
@@ -671,7 +674,7 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
             on_receive_request!(),
         )
         // ------------------------------------------------------------------
-        // session/list: metadata only, scoped to the bound (app, subject)
+        // session/list: metadata only, scoped to the bound (agent, subject)
         // ------------------------------------------------------------------
         .on_receive_request(
             async move |req: ListSessionsRequest, responder, _cx| {
@@ -768,7 +771,7 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
             on_receive_request!(),
         )
         // ------------------------------------------------------------------
-        // session/delete: soft-delete an idle session of the bound (app, subject)
+        // session/delete: soft-delete an idle session of the bound (agent, subject)
         // ------------------------------------------------------------------
         .on_receive_request(
             async move |req: DeleteSessionRequest, responder, _cx| {
@@ -993,7 +996,7 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
                         .cancel(&bound.agent_id, &bound.subject_id, &notif.session_id.0)
                         .await;
                     tracing::debug!(
-                        app = %bound.agent_id,
+                        agent = %bound.agent_id,
                         session = %notif.session_id,
                         cancelled,
                         "session/cancel received"

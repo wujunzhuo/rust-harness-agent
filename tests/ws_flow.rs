@@ -5,7 +5,7 @@
 //! the `/api/access_token` exchange), multiple sessions on one connection,
 //! streaming `agent_message_chunk` updates, multi-turn history,
 //! `session/cancel` interruption, rate-limit error mapping, the tool-call
-//! loop, and multi-tenancy (per-app/subject isolation, session reuse across
+//! loop, and multi-tenancy (per-agent/subject isolation, session reuse across
 //! reconnects).
 
 use std::collections::VecDeque;
@@ -36,8 +36,8 @@ use agent_client_protocol_http::{AcpHttpServer, HttpClient};
 use serial_test::serial;
 
 use harness_agent::agent::{ServerCtx, build_agent};
+use harness_agent::agent_profile::{AgentProfile, AgentProfileStore};
 use harness_agent::api;
-use harness_agent::app_store::{AgentProfile, AgentProfileStore};
 use harness_agent::auth::{DEV_JWT_SECRET, issue_access_token, verify_access_token};
 use harness_agent::config::ServerLimits;
 use harness_agent::store::{SessionStore, SqliteStore};
@@ -370,10 +370,10 @@ struct TestEnv {
     mock: MockLlm,
 }
 
-/// The test app's shared secret (see [`profile_spec`]).
+/// The test agent's shared secret (see [`profile_spec`]).
 const TEST_API_KEY: &str = "test-api-key";
 
-/// One app row pointing at a mock LLM.
+/// One agent row pointing at a mock LLM.
 fn profile_spec(id: &str, api_key: &str, base_url: &str) -> AgentProfile {
     AgentProfile {
         agent_id: id.into(),
@@ -386,10 +386,10 @@ fn profile_spec(id: &str, api_key: &str, base_url: &str) -> AgentProfile {
     }
 }
 
-/// Insert app rows into a store.
-async fn seed_apps(store: &dyn AgentProfileStore, apps: Vec<AgentProfile>) {
-    for app in apps {
-        store.insert_profile(app).await.expect("seed app");
+/// Insert agent rows into a store.
+async fn seed_apps(store: &dyn AgentProfileStore, agents: Vec<AgentProfile>) {
+    for agent in agents {
+        store.insert_profile(agent).await.expect("seed agent");
     }
 }
 
@@ -428,26 +428,26 @@ async fn start_mock_llm(script: Vec<Scripted>) -> (String, MockLlm) {
         auth_headers: Arc::new(Mutex::new(Vec::new())),
         script: Arc::new(Mutex::new(script.into())),
     };
-    let app = Router::new()
+    let agent = Router::new()
         .route("/v1/chat/completions", post(chat_completions))
         .with_state(mock.clone());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
+        axum::serve(listener, agent).await.unwrap();
     });
     (format!("http://{addr}/v1"), mock)
 }
 
 /// ACP server with a specific SQLite store, for restart-recovery tests.
-async fn start_acp_server_with_db(db_path: PathBuf, apps: Vec<AgentProfile>) -> String {
+async fn start_acp_server_with_db(db_path: PathBuf, agents: Vec<AgentProfile>) -> String {
     let server = ServerCtx::open(
         &db_path,
         DEV_JWT_SECRET.to_string(),
         Duration::from_secs(3_600),
     )
     .unwrap();
-    seed_apps(server.demo.admin_apps.as_deref().unwrap(), apps).await;
+    seed_apps(server.demo.admin_agents.as_deref().unwrap(), agents).await;
     spawn_acp_server(server).await
 }
 
@@ -469,7 +469,7 @@ async fn spawn_acp_server(server: ServerCtx) -> String {
     let turn_router = harness_agent::turn_http::router(harness_agent::turn_http::TurnHttpState {
         ctx: server.clone(),
     });
-    let app = AcpHttpServer::new(move || build_agent(server.clone()))
+    let agent = AcpHttpServer::new(move || build_agent(server.clone()))
         .into_router()
         .merge(api_router)
         .merge(chat_router)
@@ -477,7 +477,7 @@ async fn spawn_acp_server(server: ServerCtx) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
+        axum::serve(listener, agent).await.unwrap();
     });
     format!("ws://{addr}")
 }
@@ -649,7 +649,7 @@ async fn session_claim_is_released_when_connection_closes() {
                 .await
                 .unwrap();
             assert_eq!(
-                serde_json::to_value(&response).unwrap()["_meta"]["appId"],
+                serde_json::to_value(&response).unwrap()["_meta"]["agentId"],
                 json!("test")
             );
             // The former owner released the claim; reloading works.
@@ -773,8 +773,8 @@ fn tool_call_updates(updates: &Updates, tool_call_id: &str) -> Vec<ToolCallUpdat
 fn access_token_for(api_key: &str) -> String {
     let agent_id = match api_key {
         TEST_API_KEY => "test",
-        "key-a" => "app-a",
-        "key-b" => "app-b",
+        "key-a" => "agent-a",
+        "key-b" => "agent-b",
         _ => "test",
     };
     issue_access_token(
@@ -798,7 +798,7 @@ fn authenticate_request_with_access_token(access_token: &str) -> AuthenticateReq
     AuthenticateRequest::new(AuthMethodId::new("access-token")).meta(meta)
 }
 
-/// `initialize` + `authenticate`: binds the connection to the test app.
+/// `initialize` + `authenticate`: binds the connection to the test agent.
 async fn initialize_and_authenticate(cx: &ConnectionTo<Agent>, api_key: &str) {
     cx.send_request(InitializeRequest::new(ProtocolVersion::V1))
         .block_task()
@@ -1404,7 +1404,7 @@ async fn server_error_is_retried_once_and_then_succeeds() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn llm_timeout_covers_response_headers() {
     // The provider accepts the request but takes 3s to send headers, while
-    // the app's configured deadline is 1s. The prompt must fail at ~1s with
+    // the agent's configured deadline is 1s. The prompt must fail at ~1s with
     // reason "timeout", not hang until the headers eventually arrive.
     let env =
         start_test_env_with_timeout(vec![Scripted::DelayHeaders { delay_ms: 3_000 }], 1).await;
@@ -1951,14 +1951,14 @@ async fn authenticate_rejects_invalid_access_tokens() {
             assert_eq!(data["reason"], json!("unknown_auth_method"));
 
             // The correct API key still works afterwards, and the response
-            // confirms which app the connection bound to.
+            // confirms which agent the connection bound to.
             let response = cx
                 .send_request(authenticate_request(TEST_API_KEY))
                 .block_task()
                 .await
                 .unwrap();
             let value = serde_json::to_value(&response).unwrap();
-            assert_eq!(value["_meta"]["appId"], json!("test"));
+            assert_eq!(value["_meta"]["agentId"], json!("test"));
 
             // A second authenticate on the same connection is rejected.
             let error = cx
@@ -1988,12 +1988,12 @@ async fn sessions_are_isolated_between_apps() {
         chunk_delay_ms: 0,
     }])
     .await;
-    let apps = vec![
-        profile_spec("app-a", "key-a", &base_url_a),
-        profile_spec("app-b", "key-b", &base_url_b),
+    let agents = vec![
+        profile_spec("agent-a", "key-a", &base_url_a),
+        profile_spec("agent-b", "key-b", &base_url_b),
     ];
     let store = SqliteStore::memory();
-    seed_apps(store.as_ref(), apps).await;
+    seed_apps(store.as_ref(), agents).await;
     let ws_url = start_acp_server(store).await;
 
     // App A: create a session and run one turn.
@@ -2024,8 +2024,8 @@ async fn sessions_are_isolated_between_apps() {
     .await;
     let session_id = session_id.lock().unwrap().clone().expect("captured");
 
-    // App B: the same session id is not found — the (app, session) namespace
-    // makes cross-app access structurally impossible.
+    // App B: the same session id is not found — the (agent, session) namespace
+    // makes cross-agent access structurally impossible.
     connect_collecting(&ws_url, move |cx, _updates| {
         Box::pin(async move {
             initialize_and_authenticate(&cx, "key-b").await;
@@ -2061,7 +2061,7 @@ async fn sessions_are_isolated_between_apps() {
     })
     .await;
 
-    // Each mock saw exactly its own app's traffic.
+    // Each mock saw exactly its own agent's traffic.
     assert_eq!(mock_a.requests.lock().unwrap().len(), 1);
     assert_eq!(mock_b.requests.lock().unwrap().len(), 1);
 }
@@ -2145,13 +2145,13 @@ async fn session_history_survives_a_server_restart() {
         },
     ])
     .await;
-    let apps = vec![profile_spec("test", TEST_API_KEY, &llm_base_url)];
+    let agents = vec![profile_spec("test", TEST_API_KEY, &llm_base_url)];
     let db_dir = tempfile::tempdir().unwrap();
     let db_path = db_dir.path().join("sessions.db");
     let saved_id: Arc<Mutex<Option<SessionId>>> = Arc::new(Mutex::new(None));
 
     connect_collecting(
-        &start_acp_server_with_db(db_path.clone(), apps.clone()).await,
+        &start_acp_server_with_db(db_path.clone(), agents.clone()).await,
         |cx, _| {
             let saved = saved_id.clone();
             Box::pin(async move {
@@ -2202,7 +2202,7 @@ async fn session_history_survives_a_server_restart() {
     }
 
     // A fresh process-level registry over the same SQLite file.
-    // The app row already exists in the DB; do not seed it again.
+    // The agent row already exists in the DB; do not seed it again.
     connect_collecting(&start_acp_server_with_db(db_path, vec![]).await, |cx, _| {
         let saved = saved_id.clone();
         Box::pin(async move {
@@ -2606,9 +2606,9 @@ async fn session_delete_rejects_a_running_turn_until_it_finishes() {
 #[serial]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_broken_profile_row_does_not_block_other_tenants() {
-    // Write a malformed row straight into SQLite: `create-app` would reject it,
+    // Write a malformed row straight into SQLite: `create-agent` would reject it,
     // but an operator or a bad migration can still produce one. Looking up an
-    // unrelated, valid app must not validate the whole table.
+    // unrelated, valid agent must not validate the whole table.
     let (llm_base_url, _mock) = start_mock_llm(vec![]).await;
     let store = SqliteStore::memory();
     seed_apps(
@@ -2626,7 +2626,7 @@ async fn a_broken_profile_row_does_not_block_other_tenants() {
     // The valid tenant still exchanges its key and authenticates over ACP.
     let response = client
         .post(format!("{http_base}/api/access_token"))
-        .json(&json!({ "app_key": TEST_API_KEY, "subject": "browser-1" }))
+        .json(&json!({ "agent_key": TEST_API_KEY, "subject": "browser-1" }))
         .send()
         .await
         .unwrap();
@@ -2642,10 +2642,10 @@ async fn a_broken_profile_row_does_not_block_other_tenants() {
     })
     .await;
 
-    // Only the broken app's own lookup fails.
+    // Only the broken agent's own lookup fails.
     let response = client
         .post(format!("{http_base}/api/access_token"))
-        .json(&json!({ "app_key": "broken-key", "subject": "browser-1" }))
+        .json(&json!({ "agent_key": "broken-key", "subject": "browser-1" }))
         .send()
         .await
         .unwrap();
@@ -2654,21 +2654,21 @@ async fn a_broken_profile_row_does_not_block_other_tenants() {
         reqwest::StatusCode::INTERNAL_SERVER_ERROR
     );
     let body: Value = response.json().await.unwrap();
-    assert_eq!(body["error"], json!("apps_file_error"));
+    assert_eq!(body["error"], json!("agent_profile_error"));
 }
 
 #[serial]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn access_token_endpoint_exchanges_the_app_key_for_a_jwt() {
+async fn access_token_endpoint_exchanges_the_agent_key_for_a_jwt() {
     let env = start_test_env(vec![]).await;
     let http_base = env.ws_url.replacen("ws://", "http://", 1);
     let client = reqwest::Client::new();
     let url = format!("{http_base}/api/access_token");
 
-    // The app key is accepted server-to-server and never returned.
+    // The agent key is accepted server-to-server and never returned.
     let response = client
         .post(&url)
-        .json(&json!({ "app_key": TEST_API_KEY, "subject": "browser-1" }))
+        .json(&json!({ "agent_key": TEST_API_KEY, "subject": "browser-1" }))
         .send()
         .await
         .unwrap();
@@ -2676,31 +2676,31 @@ async fn access_token_endpoint_exchanges_the_app_key_for_a_jwt() {
     let body: Value = response.json().await.unwrap();
     let access_token = body["access_token"].as_str().expect("access_token");
     assert!(body["expires_at"].as_i64().unwrap() > 0);
-    assert!(body.get("app_key").is_none());
+    assert!(body.get("agent_key").is_none());
     let claims = verify_access_token(DEV_JWT_SECRET, access_token).unwrap();
     assert_eq!(claims.agent_id, "test");
     assert_eq!(claims.sub, "browser-1");
 
-    // A wrong app key gets a 401 and no token.
+    // A wrong agent key gets a 401 and no token.
     let response = client
         .post(&url)
-        .json(&json!({ "app_key": "wrong-key", "subject": "browser-1" }))
+        .json(&json!({ "agent_key": "wrong-key", "subject": "browser-1" }))
         .send()
         .await
         .unwrap();
     assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
     let body: Value = response.json().await.unwrap();
-    assert_eq!(body["error"], json!("invalid_app_key"));
+    assert_eq!(body["error"], json!("invalid_agent_key"));
     assert!(body.get("access_token").is_none());
 }
 
 #[serial]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn app_info_endpoint_returns_app_table_settings() {
+async fn agent_info_endpoint_returns_app_table_settings() {
     let env = start_test_env(vec![]).await;
     let http_base = env.ws_url.replacen("ws://", "http://", 1);
     let client = reqwest::Client::new();
-    let url = format!("{http_base}/api/app");
+    let url = format!("{http_base}/api/agent");
 
     let response = client.get(&url).send().await.unwrap();
     assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
@@ -2730,9 +2730,9 @@ async fn ephemeral_sessions_are_dropped_when_the_owner_disconnects() {
     }])
     .await;
     let store = SqliteStore::memory();
-    let mut app = profile_spec("test", TEST_API_KEY, &llm_base_url);
-    app.persistent_session = false;
-    seed_apps(store.as_ref(), vec![app]).await;
+    let mut agent = profile_spec("test", TEST_API_KEY, &llm_base_url);
+    agent.persistent_session = false;
+    seed_apps(store.as_ref(), vec![agent]).await;
     let ws_url = start_acp_server(store).await;
     let saved: Arc<Mutex<Option<SessionId>>> = Arc::new(Mutex::new(None));
 
@@ -2841,7 +2841,7 @@ async fn chat_completion_endpoint_proxies_provider_responses_verbatim() {
     assert_eq!(response.status(), reqwest::StatusCode::OK);
     assert_eq!(response.text().await.unwrap(), completion);
 
-    // 2. A missing model is filled in from the app configuration.
+    // 2. A missing model is filled in from the agent configuration.
     let response = client
         .post(&url)
         .header("Authorization", &jwt)
@@ -2933,11 +2933,11 @@ async fn prompt_response_carries_standard_usage_and_model() {
 }
 
 // ---------------------------------------------------------------------------
-// Deployment integration: external app resolver + public-key tokens
+// Deployment integration: external agent resolver + public-key tokens
 // ---------------------------------------------------------------------------
 
 /// A fixture standing in for the closed-source deployment's `AgentProfileResolver`.
-/// It has no local app table and never participates in token issuance.
+/// It has no local agent table and never participates in token issuance.
 #[derive(Clone)]
 struct ExternalApps {
     row: Arc<Mutex<Option<AgentProfile>>>,
@@ -2945,7 +2945,7 @@ struct ExternalApps {
 }
 
 #[async_trait::async_trait]
-impl harness_agent::app_store::AgentProfileResolver for ExternalApps {
+impl harness_agent::agent_profile::AgentProfileResolver for ExternalApps {
     async fn profile_by_id(
         &self,
         auth: &harness_agent::auth::AuthContext,
@@ -3042,7 +3042,7 @@ async fn external_resolver_and_public_key_tokens_work_end_to_end() {
     .await;
     let resolver = ExternalApps {
         row: Arc::new(Mutex::new(Some(AgentProfile {
-            agent_id: "external-app".into(),
+            agent_id: "external-agent".into(),
             // No local API key: the deployment's service owns authentication.
             api_key: String::new(),
             llm_base_url,
@@ -3065,7 +3065,7 @@ async fn external_resolver_and_public_key_tokens_work_end_to_end() {
     );
     let ws_url = spawn_acp_server(server).await;
 
-    let token = external_token("external-app", "subject-1");
+    let token = external_token("external-agent", "subject-1");
     connect_collecting(&ws_url, |cx, _| {
         let token = token.clone();
         Box::pin(async move {
@@ -3100,7 +3100,7 @@ async fn external_resolver_and_public_key_tokens_work_end_to_end() {
     let http_base = ws_url.replacen("ws://", "http://", 1);
     let response = reqwest::Client::new()
         .post(format!("{http_base}/api/access_token"))
-        .json(&json!({ "app_key": "anything", "subject": "subject-1" }))
+        .json(&json!({ "agent_key": "anything", "subject": "subject-1" }))
         .send()
         .await
         .unwrap();
@@ -3158,7 +3158,7 @@ impl harness_agent::tool::Tool for RuntimeTool {
     async fn execute(
         &self,
         arguments: Value,
-        ctx: &harness_agent::tool::AppContext,
+        ctx: &harness_agent::tool::AgentContext,
         cancellation: &tokio_util::sync::CancellationToken,
     ) -> Result<harness_agent::tool::ToolResult, String> {
         let script = arguments
@@ -3181,7 +3181,7 @@ struct RuntimeToolFactory;
 impl harness_agent::tool::ToolFactory for RuntimeToolFactory {
     async fn build(
         &self,
-        _app: &harness_agent::tool::AppBinding,
+        _app: &harness_agent::tool::AgentBinding,
     ) -> Result<harness_agent::tool::ToolRegistry, String> {
         let mut registry = harness_agent::tool::ToolRegistry::new();
         registry.register(Arc::new(RuntimeTool));
@@ -3304,10 +3304,10 @@ async fn mcp_echo_handler(axum::Json(request): axum::Json<Value>) -> axum::respo
 }
 
 async fn start_mock_mcp() -> String {
-    let app = Router::new().route("/mcp", post(mcp_echo_handler));
+    let agent = Router::new().route("/mcp", post(mcp_echo_handler));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    tokio::spawn(async move { axum::serve(listener, agent).await.unwrap() });
     format!("http://{addr}/mcp")
 }
 
@@ -3337,7 +3337,7 @@ async fn mcp_tools_are_advertised_and_results_fed_back() {
     )
     .await;
     let factory = harness_agent::mcp::McpToolFactory::new(Arc::new(
-        move |_: &harness_agent::tool::AppBinding| {
+        move |_: &harness_agent::tool::AgentBinding| {
             Ok(harness_agent::mcp::McpEndpoint {
                 url: mcp_url.clone(),
                 token: "secret".into(),

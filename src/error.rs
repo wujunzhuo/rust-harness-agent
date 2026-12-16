@@ -29,7 +29,7 @@ pub enum AgentError {
         message: String,
         status: Option<u16>,
     },
-    /// `session/*` referenced an unknown session: wrong app/subject, removed,
+    /// `session/*` referenced an unknown session: wrong agent/subject, removed,
     /// or never existed.
     #[error("session not found: {0}")]
     SessionNotFound(String),
@@ -46,10 +46,10 @@ pub enum AgentError {
     /// `authenticate` attempt failed). `detail` is the stable `data.reason`.
     #[error("authentication required ({detail})")]
     Unauthenticated { detail: &'static str },
-    /// The requested app row could not be loaded or failed validation.
-    #[error("app configuration error: {0}")]
-    AppsFile(String),
-    /// The app's tool set could not be assembled (e.g. its tool provider is
+    /// The requested agent row could not be loaded or failed validation.
+    #[error("agent configuration error: {0}")]
+    AgentProfileError(String),
+    /// The agent's tool set could not be assembled (e.g. its tool provider is
     /// unreachable).
     #[error("tool configuration error: {0}")]
     Tools(String),
@@ -79,7 +79,7 @@ impl AgentError {
             Self::TurnInProgress => "turn_in_progress",
             Self::SessionInUse => "session_in_use",
             Self::Unauthenticated { detail } => detail,
-            Self::AppsFile(_) => "apps_file_error",
+            Self::AgentProfileError(_) => "agent_profile_error",
             Self::Tools(_) => "tools_error",
             Self::Internal(_) => "internal_error",
             Self::Storage(_) => "storage_error",
@@ -96,7 +96,7 @@ impl AgentError {
             | Self::LlmProvider { .. }
             | Self::TurnInProgress
             | Self::SessionInUse
-            | Self::AppsFile(_)
+            | Self::AgentProfileError(_)
             | Self::Tools(_)
             | Self::Internal(_)
             | Self::Storage(_)
@@ -123,7 +123,7 @@ impl From<AgentError> for AcpError {
             } => {
                 data["status"] = json!(status);
             }
-            AgentError::AppsFile(message)
+            AgentError::AgentProfileError(message)
             | AgentError::Tools(message)
             | AgentError::Storage(message)
             | AgentError::Internal(message) => {
@@ -205,12 +205,12 @@ mod tests {
     }
 
     #[test]
-    fn apps_file_error_carries_message() {
-        let err: AcpError = AgentError::AppsFile("boom".into()).into();
+    fn agent_profile_error_carries_message() {
+        let err: AcpError = AgentError::AgentProfileError("boom".into()).into();
         assert_eq!(err.code.value(), -32603);
         assert_eq!(
             err.data.as_ref().unwrap()["reason"],
-            json!("apps_file_error")
+            json!("agent_profile_error")
         );
         assert_eq!(err.data.as_ref().unwrap()["message"], json!("boom"));
     }

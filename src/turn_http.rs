@@ -13,10 +13,10 @@
 //! Error semantics (JSON `{ "error": reason }`, reasons match the ACP
 //! taxonomy in `error.rs`):
 //! - `400 invalid_request` / `empty_prompt` / `unsupported_protocol`: bad input
-//! - `401 missing_access_token` / `invalid_access_token` / `unknown_app`
+//! - `401 missing_access_token` / `invalid_access_token` / `unknown_agent`
 //! - `404 session_not_found`: the id does not exist for this `(agent_id, sub)`
 //! - `409 session_in_use` / `turn_in_progress`: concurrent use of a session
-//! - `500 apps_file_error` / `storage_error` / `tools_error`: server-side faults
+//! - `500 agent_profile_error` / `storage_error` / `tools_error`: server-side faults
 //!
 //! `POST /v1/turn/close` releases a session without deleting its message log:
 //! same protocol header, Bearer JWT and `X-Session-Id`. It drops process-local
@@ -46,11 +46,11 @@ use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 
 use crate::agent::{BoundApp, ServerCtx};
-use crate::app::load_by_id;
+use crate::agent_config::load_by_id;
 use crate::auth::AuthContext;
 use crate::config::ServerLimits;
 use crate::context::ImageRef;
-use crate::http_error::{app_error, error, session_error, tools_error};
+use crate::http_error::{agent_error, error, session_error, tools_error};
 use crate::model_limits::DefaultModelLimits;
 use crate::turn::{TurnNotifier, run_turn};
 
@@ -251,9 +251,9 @@ async fn turn(State(state): State<TurnHttpState>, headers: HeaderMap, body: Byte
     )
     .await
     {
-        Ok(Some(app)) => app,
-        Ok(None) => return error(StatusCode::UNAUTHORIZED, "unknown_app"),
-        Err(err) => return app_error(&err, "turn"),
+        Ok(Some(agent)) => agent,
+        Ok(None) => return error(StatusCode::UNAUTHORIZED, "unknown_agent"),
+        Err(err) => return agent_error(&err, "turn"),
     };
 
     // Per-request prompt overrides. Developer text is folded into the system

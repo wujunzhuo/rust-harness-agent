@@ -1,6 +1,6 @@
-//! Tenant app configuration, separated from session storage.
+//! Tenant agent configuration, separated from session storage.
 //!
-//! Deployment code supplies an [`AgentProfileResolver`] to read apps from its own
+//! Deployment code supplies an [`AgentProfileResolver`] to read agents from its own
 //! service; the standalone CLI uses [`SqliteAgentProfileStore`] for local administration.
 //! Nothing here knows about sessions or message history.
 
@@ -25,11 +25,11 @@ pub struct AgentProfile {
     pub llm_api_key: String,
     /// NULL means use the built-in system prompt.
     pub system_prompt: Option<String>,
-    /// Whether this app's sessions survive the owning connection.
+    /// Whether this agent's sessions survive the owning connection.
     pub persistent_session: bool,
 }
 
-/// Read-side app lookup used on every authenticated request.
+/// Read-side agent lookup used on every authenticated request.
 #[async_trait]
 pub trait AgentProfileResolver: Send + Sync {
     async fn profile_by_id(&self, auth: &AuthContext) -> Result<Option<AgentProfile>>;
@@ -61,7 +61,7 @@ impl SqliteAgentProfileStore {
 
     fn from_connection(conn: Connection) -> Result<Self> {
         conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS app (
+            "CREATE TABLE IF NOT EXISTS agent (
                  id TEXT PRIMARY KEY,
                  api_key TEXT NOT NULL UNIQUE,
                  llm_base_url TEXT NOT NULL,
@@ -92,7 +92,7 @@ impl AgentProfileStore for SqliteAgentProfileStore {
 
     async fn insert_profile(&self, row: AgentProfile) -> Result<()> {
         self.conn.lock().unwrap().execute(
-            "INSERT INTO app(id, api_key, llm_base_url, llm_model, llm_api_key,
+            "INSERT INTO agent(id, api_key, llm_base_url, llm_model, llm_api_key,
                                  system_prompt, persistent_session)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
@@ -114,7 +114,7 @@ fn read_profile_row(conn: &Connection, column: &str, value: &str) -> Result<Opti
     let sql = format!(
         "SELECT id, api_key, llm_base_url, llm_model, llm_api_key,
                  system_prompt, persistent_session
-          FROM app WHERE {column} = ?1"
+          FROM agent WHERE {column} = ?1"
     );
     let mut stmt = conn.prepare(&sql)?;
     stmt.query_row([value], |row| {
@@ -141,7 +141,7 @@ mod tests {
     async fn profile_rows_round_trip() {
         let store = SqliteAgentProfileStore::memory();
         let row = AgentProfile {
-            agent_id: "app".into(),
+            agent_id: "agent".into(),
             api_key: "key".into(),
             llm_base_url: "http://llm".into(),
             llm_model: Some("m".into()),
@@ -151,7 +151,7 @@ mod tests {
         };
         store.insert_profile(row.clone()).await.unwrap();
         let auth = AuthContext {
-            agent_id: "app".into(),
+            agent_id: "agent".into(),
             subject_id: "s".into(),
             model: None,
             llm_base_url: None,
@@ -164,7 +164,7 @@ mod tests {
                 .unwrap()
                 .unwrap()
                 .agent_id,
-            "app"
+            "agent"
         );
     }
 }

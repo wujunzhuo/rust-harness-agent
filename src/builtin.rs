@@ -15,7 +15,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use serde_json::{Value, json};
 
-use crate::tool::{AppContext, Tool, ToolFactory, ToolRegistry, ToolResult};
+use crate::tool::{AgentContext, Tool, ToolFactory, ToolRegistry, ToolResult};
 
 /// Per-stream cap for `bash` stdout/stderr. Oversized output is truncated.
 /// 32k chars is already ~8k tokens per stream; larger values mostly burn
@@ -37,7 +37,7 @@ pub struct BuiltinToolFactory;
 
 #[async_trait::async_trait]
 impl ToolFactory for BuiltinToolFactory {
-    async fn build(&self, _app: &crate::tool::AppBinding) -> Result<ToolRegistry, String> {
+    async fn build(&self, _app: &crate::tool::AgentBinding) -> Result<ToolRegistry, String> {
         Ok(ToolRegistry::with_builtins())
     }
 }
@@ -96,7 +96,7 @@ impl Tool for BashTool {
     async fn execute(
         &self,
         args: Value,
-        ctx: &AppContext,
+        ctx: &AgentContext,
         cancellation: &tokio_util::sync::CancellationToken,
     ) -> Result<ToolResult, String> {
         let command = required_str(&args, "command")?;
@@ -126,17 +126,17 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::Arc;
 
-    fn app() -> AppContext {
+    fn agent() -> AgentContext {
         let mut registry = crate::tool::ToolRegistry::new();
         registry.register(Arc::new(BashTool));
-        AppContext::new(Arc::new(registry))
+        AgentContext::new(Arc::new(registry))
     }
 
     // -- bash ---------------------------------------------------------------
 
     #[tokio::test]
     async fn bash_reports_exit_code_and_streams() {
-        let ctx = app();
+        let ctx = agent();
         let tool = ctx.tools.get("bash").unwrap();
 
         let out = tool
@@ -164,7 +164,7 @@ mod tests {
 
     #[tokio::test]
     async fn each_bash_call_gets_a_fresh_directory_and_requires_command() {
-        let ctx = app();
+        let ctx = agent();
         let tool = ctx.tools.get("bash").unwrap();
         let first = tool
             .execute(
@@ -201,8 +201,8 @@ mod tests {
 
     #[tokio::test]
     async fn builtin_factory_produces_isolated_registries() {
-        let binding = crate::tool::AppBinding {
-            agent_id: "app".into(),
+        let binding = crate::tool::AgentBinding {
+            agent_id: "agent".into(),
             subject_id: "subject".into(),
             config: Arc::new(crate::config::AgentConfig {
                 llm_base_url: "http://127.0.0.1:9/v1".into(),
@@ -217,7 +217,7 @@ mod tests {
                 max_concurrent_tool_calls: 4,
             }),
             auth: crate::auth::AuthContext {
-                agent_id: "app".into(),
+                agent_id: "agent".into(),
                 subject_id: "subject".into(),
                 model: None,
                 llm_base_url: None,

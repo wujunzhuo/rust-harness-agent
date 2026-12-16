@@ -1,7 +1,7 @@
 //! Rust replacement for `web/serve.py`: static demo page, browser-facing
 //! token broker and REST helpers, plus the ACP endpoint in one process.
 //!
-//! The app key never leaves this process. The browser only gets a short-lived
+//! The agent key never leaves this process. The browser only gets a short-lived
 //! JWT bound to its cookie subject.
 
 use std::path::Path;
@@ -19,8 +19,8 @@ use serde_json::json;
 use uuid::Uuid;
 
 use harness_agent::agent::ServerCtx;
+use harness_agent::agent_config::load_by_api_key;
 use harness_agent::api::{self, ApiState};
-use harness_agent::app::load_by_api_key;
 use harness_agent::auth::{DEV_JWT_SECRET, issue_access_token};
 use harness_agent::chat_proxy;
 use harness_agent::config::ServerLimits;
@@ -32,9 +32,9 @@ const SUBJECT_COOKIE: &str = "ha_sub";
 #[derive(Parser)]
 #[command(about = "Browser demo: static page + ACP + /api broker")]
 struct Args {
-    /// Tenant app key; supplied to this process only, never to the browser.
+    /// Tenant agent key; supplied to this process only, never to the browser.
     #[arg(long)]
-    app_key: String,
+    agent_key: String,
     /// ACP WebSocket URL handed to the page.
     #[arg(long, default_value = "ws://127.0.0.1:8080/acp")]
     ws_url: String,
@@ -42,7 +42,7 @@ struct Args {
     host: String,
     #[arg(long, default_value_t = 8000)]
     port: u16,
-    /// SQLite file holding the demo app row and sessions.
+    /// SQLite file holding the demo agent row and sessions.
     #[arg(long, default_value = "data/demo.db")]
     db_path: String,
 }
@@ -50,7 +50,7 @@ struct Args {
 #[derive(Clone)]
 struct DemoState {
     api: ApiState,
-    app_key: String,
+    agent_key: String,
     ws_url: String,
 }
 
@@ -90,7 +90,7 @@ impl DemoState {
     async fn issue(&self, subject: &str) -> Result<(String, i64), &'static str> {
         let admin = self
             .api
-            .admin_apps
+            .admin_agents
             .as_ref()
             .ok_or("token_issuance_disabled")?;
         let secret = self
@@ -98,16 +98,16 @@ impl DemoState {
             .signing_secret
             .as_ref()
             .ok_or("token_issuance_disabled")?;
-        let app = load_by_api_key(
+        let agent = load_by_api_key(
             admin.as_ref(),
             &ServerLimits::default(),
             &DefaultModelLimits,
-            &self.app_key,
+            &self.agent_key,
         )
         .await
-        .map_err(|_| "apps_file_error")?
-        .ok_or("invalid_app_key")?;
-        let issued = issue_access_token(secret, self.api.jwt_ttl, &app.agent_id, subject)
+        .map_err(|_| "agent_profile_error")?
+        .ok_or("invalid_agent_key")?;
+        let issued = issue_access_token(secret, self.api.jwt_ttl, &agent.agent_id, subject)
             .map_err(|_| "signing_error")?;
         Ok((issued.access_token, issued.expires_at))
     }
@@ -148,12 +148,12 @@ async fn access_token(State(state): State<DemoState>, headers: HeaderMap) -> Res
     }
 }
 
-async fn app_info(State(state): State<DemoState>, headers: HeaderMap) -> Response {
+async fn agent_info(State(state): State<DemoState>, headers: HeaderMap) -> Response {
     let (headers, new_cookie) = match state.bearer_headers(&headers).await {
         Ok(value) => value,
         Err(response) => return response,
     };
-    let response = api::app_info(State(state.api.clone()), headers).await;
+    let response = api::agent_info(State(state.api.clone()), headers).await;
     with_subject_cookie(response, new_cookie)
 }
 
@@ -193,7 +193,7 @@ fn demo_router(state: DemoState) -> Router {
         .route("/vendor/markdown-it.min.js", get(vendor))
         .route("/api/config", get(config))
         .route("/api/access_token", get(access_token))
-        .route("/api/app", get(app_info))
+        .route("/api/agent", get(agent_info))
         .route("/api/v1/chat/completions", post(chat))
         .with_state(state)
 }
@@ -213,16 +213,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
     let state = DemoState {
         api: ApiState::from_ctx(&ctx, reqwest::Client::new()),
-        app_key: args.app_key,
+        agent_key: args.agent_key,
         ws_url: args.ws_url,
     };
-    let app = Router::new()
+    let agent = Router::new()
         .merge(build_router(ctx.clone()))
         .merge(demo_router(state));
     let bind = format!("{}:{}", args.host, args.port);
     println!("serving http://{bind} (ACP + demo /api)");
     let listener = tokio::net::TcpListener::bind(&bind).await?;
-    axum::serve(listener, app).await?;
+    axum::serve(listener, agent).await?;
     ctx.sessions.close().await?;
     Ok(())
 }

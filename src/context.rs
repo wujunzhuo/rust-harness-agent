@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::llm_token::{LlmTokenCounter, TokenizerKind};
 
-/// Default total context window assumed for an app that does not override it.
+/// Default total context window assumed for an agent that does not override it.
 pub const DEFAULT_MODEL_WINDOW: usize = 131_072;
 /// Default tokens reserved for the model's reply.
 pub const DEFAULT_MAX_OUTPUT_TOKENS: usize = 4_096;
@@ -192,7 +192,7 @@ impl ChatMessage {
     }
 }
 
-/// Context window policy, per app.
+/// Context window policy, per agent.
 #[derive(Debug, Clone)]
 pub struct ContextConfig {
     /// Model's total context window in tokens (e.g. 131072 for 128k models).

@@ -161,7 +161,7 @@ impl LlmClient {
         }
     }
 
-    /// Stream one chat completion under `deadline` with the app's configured
+    /// Stream one chat completion under `deadline` with the agent's configured
     /// output budget sent as `max_completion_tokens`.
     ///
     /// `tools` are pre-serialized OpenAI-format tool definitions (see
@@ -1093,14 +1093,14 @@ mod tests {
         H: Fn() -> F + Clone + Send + Sync + 'static,
         F: std::future::Future<Output = Response> + Send + 'static,
     {
-        let app = Router::new().route(
+        let agent = Router::new().route(
             "/chat/completions",
             post(move || async move { handler().await }),
         );
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
+            axum::serve(listener, agent).await.unwrap();
         });
         format!("http://{addr}")
     }

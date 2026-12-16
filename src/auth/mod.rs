@@ -23,7 +23,7 @@ pub use demo::{DEV_JWT_SECRET, HmacVerifier, issue_access_token, verify_access_t
 pub const MIN_SECRET_LEN: usize = 32;
 
 /// Claims carried by an access token. `sub` is the opaque tenant-side subject;
-/// `agent_id` selects the app configuration. Both are validated on verification.
+/// `agent_id` selects the agent configuration. Both are validated on verification.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccessTokenClaims {
     pub sub: String,
@@ -38,7 +38,7 @@ pub struct AccessTokenClaims {
     pub llm_base_url: Option<String>,
 }
 
-/// Verified identity and per-connection preferences passed to app resolution,
+/// Verified identity and per-connection preferences passed to agent resolution,
 /// tool factories and endpoint resolvers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthContext {
@@ -288,7 +288,7 @@ sQIDAQAB
         let claims = ClaimsWithAudience {
             base: AccessTokenClaims {
                 sub: "subject-1".into(),
-                agent_id: "app-1".into(),
+                agent_id: "agent-1".into(),
                 iat: now_secs(),
                 exp: now_secs() + 600,
                 model: Some("viv-fast".into()),
@@ -300,7 +300,7 @@ sQIDAQAB
         let token = signed_rs256(&claims);
         let verified = verifier.verify(&token).unwrap();
         assert_eq!(verified.sub, "subject-1");
-        assert_eq!(verified.agent_id, "app-1");
+        assert_eq!(verified.agent_id, "agent-1");
 
         // A token signed with the demo's HMAC secret is not accepted here:
         // the public-key verifier only trusts the tenant service's key.

@@ -33,7 +33,7 @@ use crate::llm::{LlmDelta, validate_completion};
 use crate::llm_token::LlmTokenCounter;
 use crate::prompt::{Prepared, build_prompt};
 use crate::session::SessionRegistry;
-use crate::tool::{AppContext, ToolResult};
+use crate::tool::{AgentContext, ToolResult};
 
 /// Why a turn ended. Maps 1:1 onto an ACP `StopReason`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -151,9 +151,9 @@ enum StreamEnd {
 /// Partial model streams are not appended. A tool batch is persisted only
 /// with a matching result for every call, including interrupted calls.
 ///
-/// All per-app state (LLM client, config, tool registry) travels in `bound`,
+/// All per-agent state (LLM client, config, tool registry) travels in `bound`,
 /// resolved from the config file when the connection authenticated; sessions
-/// are addressed by `(bound.agent_id, bound.subject_id, session_id)`. The per-turn [`AppContext`]
+/// are addressed by `(bound.agent_id, bound.subject_id, session_id)`. The per-turn [`AgentContext`]
 /// (session temp dir + tool registry) is built here from the session.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_turn(
@@ -189,8 +189,8 @@ pub async fn run_turn(
             request_model.clone(),
         )
         .await?;
-    // Per-turn tool context: the app's tool registry and execution backend.
-    let mut ctx = AppContext::with_execution(
+    // Per-turn tool context: the agent's tool registry and execution backend.
+    let mut ctx = AgentContext::with_execution(
         bound.tools.clone(),
         bound.execution.clone(),
         bound.tool_semaphore.clone(),
@@ -400,7 +400,7 @@ pub async fn run_turn(
                 arguments: call.arguments,
             })
             .collect();
-        // Calls run in parallel up to the app-wide semaphore limit. The same
+        // Calls run in parallel up to the agent-wide semaphore limit. The same
         // absolute deadline covers queueing and execution, and cancellation
         // stops them cooperatively.
         let tool_deadline = turn_deadline.min(Instant::now() + bound.state.config.tool_timeout);
@@ -453,7 +453,7 @@ const TITLE_MAX_CHARS: usize = 80;
 /// returned for persistence, with an error for each interrupted call.
 async fn run_tool_calls(
     notify: &TurnNotifier,
-    app: &AppContext,
+    agent: &AgentContext,
     session_id: &SessionId,
     calls: &[ToolCallRequest],
     token: &CancellationToken,
@@ -470,17 +470,17 @@ async fn run_tool_calls(
     let on_result = move |call: &ToolCallRequest, result: &Result<ToolResult, String>| {
         send_tool_call_finished(&notify_cx, &notify_session, call, result);
     };
-    execute_tool_calls(app, calls, token, deadline, on_result).await
+    execute_tool_calls(agent, calls, token, deadline, on_result).await
 }
 
-/// Fan out independent tool calls, bounded by the app semaphore and racing cancellation.
+/// Fan out independent tool calls, bounded by the agent semaphore and racing cancellation.
 ///
 /// Each call is bounded by one absolute `deadline`, including queue time
 /// (see [`execute_one`]). `on_result` is invoked per call as it finishes,
 /// including interrupted calls, so every announced call receives a terminal
 /// update. It is cloned into every task, so it must be `Clone + Send`.
 async fn execute_tool_calls<F>(
-    app: &AppContext,
+    agent: &AgentContext,
     calls: &[ToolCallRequest],
     token: &CancellationToken,
     deadline: Instant,
@@ -490,12 +490,12 @@ where
     F: Fn(&ToolCallRequest, &Result<ToolResult, String>) + Clone + Send,
 {
     let futures = calls.iter().map(|call| {
-        let app = app.clone();
+        let agent = agent.clone();
         let call = call.clone();
         let token = token.clone();
         let on_result = on_result.clone();
         async move {
-            let result = execute_one(&app, &call, deadline, &token).await;
+            let result = execute_one(&agent, &call, deadline, &token).await;
             on_result(&call, &result);
             result
         }
@@ -507,13 +507,13 @@ where
 /// covers both waiting for a concurrency slot and running the tool itself.
 /// Timeout and cancellation signal the backend and wait for its cleanup.
 async fn execute_one(
-    app: &AppContext,
+    agent: &AgentContext,
     call: &ToolCallRequest,
     deadline: Instant,
     cancellation: &CancellationToken,
 ) -> Result<ToolResult, String> {
     let arguments = parse_arguments(&call.arguments)?;
-    let Some(tool) = app.tools.get(&call.name) else {
+    let Some(tool) = agent.tools.get(&call.name) else {
         return Err(format!("unknown tool '{}'", call.name));
     };
     let child_token = cancellation.child_token();
@@ -523,11 +523,11 @@ async fn execute_one(
         biased;
         _ = cancellation.cancelled() => return Err(INTERRUPTED_TOOL_RESULT.into()),
         _ = &mut timer => return Err(tool_timeout_message(call)),
-        permit = app.tool_semaphore.clone().acquire_owned() => {
+        permit = agent.tool_semaphore.clone().acquire_owned() => {
             permit.map_err(|_| "tool execution limit is closed".to_string())?
         }
     };
-    let execution = tool.execute(arguments, app, &child_token);
+    let execution = tool.execute(arguments, agent, &child_token);
     tokio::pin!(execution);
     let result = tokio::select! {
         biased;
@@ -697,10 +697,10 @@ mod tests {
         }
     }
 
-    fn app_with(tool: impl crate::tool::Tool + 'static) -> AppContext {
+    fn agent_with(tool: impl crate::tool::Tool + 'static) -> AgentContext {
         let mut registry = ToolRegistry::new();
         registry.register(Arc::new(tool));
-        AppContext::new(Arc::new(registry))
+        AgentContext::new(Arc::new(registry))
     }
 
     /// Tool that sleeps forever unless the timeout drops it.
@@ -720,7 +720,7 @@ mod tests {
         async fn execute(
             &self,
             _args: serde_json::Value,
-            _ctx: &AppContext,
+            _ctx: &AgentContext,
             cancellation: &CancellationToken,
         ) -> Result<ToolResult, String> {
             tokio::select! {
@@ -747,7 +747,7 @@ mod tests {
         async fn execute(
             &self,
             _args: serde_json::Value,
-            _ctx: &AppContext,
+            _ctx: &AgentContext,
             _cancellation: &CancellationToken,
         ) -> Result<ToolResult, String> {
             tokio::time::timeout(Duration::from_secs(5), self.0.wait())
@@ -761,9 +761,9 @@ mod tests {
 
     #[tokio::test]
     async fn known_tool_result_is_returned() {
-        let app = app_with(crate::tool::EchoTool);
+        let agent = agent_with(crate::tool::EchoTool);
         let result = execute_one(
-            &app,
+            &agent,
             &call("c1", "echo", r#"{"message":"hi"}"#),
             Instant::now() + Duration::from_secs(5),
             &CancellationToken::new(),
@@ -775,9 +775,9 @@ mod tests {
 
     #[tokio::test]
     async fn unknown_tool_is_an_error() {
-        let app = app_with(crate::tool::EchoTool);
+        let agent = agent_with(crate::tool::EchoTool);
         let err = execute_one(
-            &app,
+            &agent,
             &call("c1", "missing", "{}"),
             Instant::now() + Duration::from_secs(5),
             &CancellationToken::new(),
@@ -789,10 +789,10 @@ mod tests {
 
     #[tokio::test]
     async fn argument_parsing_rules() {
-        let app = app_with(crate::tool::EchoTool);
+        let agent = agent_with(crate::tool::EchoTool);
         // Garbage JSON is an error, not a panic.
         let err = execute_one(
-            &app,
+            &agent,
             &call("c1", "echo", "{broken"),
             Instant::now() + Duration::from_secs(5),
             &CancellationToken::new(),
@@ -803,7 +803,7 @@ mod tests {
         // Empty arguments mean `{}` (valid for argument-less tools); echo
         // then rejects the missing `message`.
         let err = execute_one(
-            &app,
+            &agent,
             &call("c1", "echo", "  "),
             Instant::now() + Duration::from_secs(5),
             &CancellationToken::new(),
@@ -815,10 +815,10 @@ mod tests {
 
     #[tokio::test]
     async fn tool_timeout_fires_promptly() {
-        let app = app_with(SleepTool);
+        let agent = agent_with(SleepTool);
         let start = std::time::Instant::now();
         let err = execute_one(
-            &app,
+            &agent,
             &call("c1", "sleep", "{}"),
             Instant::now() + Duration::from_millis(100),
             &CancellationToken::new(),
@@ -848,7 +848,7 @@ mod tests {
             async fn execute(
                 &self,
                 _args: serde_json::Value,
-                _ctx: &AppContext,
+                _ctx: &AgentContext,
                 cancellation: &CancellationToken,
             ) -> Result<ToolResult, String> {
                 let active = self.0.fetch_add(1, Ordering::SeqCst) + 1;
@@ -866,7 +866,7 @@ mod tests {
         let peak = Arc::new(AtomicUsize::new(0));
         let mut registry = ToolRegistry::new();
         registry.register(Arc::new(ActiveTool(active, peak.clone())));
-        let app = AppContext::with_execution(
+        let agent = AgentContext::with_execution(
             Arc::new(registry),
             Arc::new(crate::execution::SubprocessBackend),
             Arc::new(tokio::sync::Semaphore::new(2)),
@@ -875,7 +875,7 @@ mod tests {
             .map(|i| call(&format!("c{i}"), "active", "{}"))
             .collect();
         let outcomes = execute_tool_calls(
-            &app,
+            &agent,
             &calls,
             &CancellationToken::new(),
             Instant::now() + Duration::from_secs(3),
@@ -888,16 +888,16 @@ mod tests {
 
     #[tokio::test]
     async fn queue_wait_counts_toward_the_tool_deadline() {
-        let base = app_with(SleepTool);
+        let base = agent_with(SleepTool);
         // No permits are ever released, so the call can only leave by timeout.
-        let app = AppContext::with_execution(
+        let agent = AgentContext::with_execution(
             base.tools.clone(),
             base.execution.clone(),
             Arc::new(tokio::sync::Semaphore::new(0)),
         );
         let start = Instant::now();
         let err = execute_one(
-            &app,
+            &agent,
             &call("c1", "sleep", "{}"),
             Instant::now() + Duration::from_millis(100),
             &CancellationToken::new(),
@@ -925,7 +925,7 @@ mod tests {
             async fn execute(
                 &self,
                 _args: serde_json::Value,
-                _ctx: &AppContext,
+                _ctx: &AgentContext,
                 cancellation: &CancellationToken,
             ) -> Result<ToolResult, String> {
                 cancellation.cancelled().await;
@@ -936,15 +936,15 @@ mod tests {
         }
 
         let cleaned = Arc::new(AtomicUsize::new(0));
-        let base = app_with(CleanupTool(cleaned.clone()));
-        let app = AppContext::with_execution(
+        let base = agent_with(CleanupTool(cleaned.clone()));
+        let agent = AgentContext::with_execution(
             base.tools.clone(),
             base.execution.clone(),
             Arc::new(tokio::sync::Semaphore::new(1)),
         );
         let token = CancellationToken::new();
         let task_token = token.clone();
-        let task_app = app.clone();
+        let task_app = agent.clone();
         let task = tokio::spawn(async move {
             execute_one(
                 &task_app,
@@ -960,11 +960,11 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert!(!task.is_finished(), "turn must wait for backend cleanup");
         assert_eq!(cleaned.load(Ordering::SeqCst), 0);
-        assert_eq!(app.tool_semaphore.available_permits(), 0);
+        assert_eq!(agent.tool_semaphore.available_permits(), 0);
 
         assert!(task.await.unwrap().unwrap_err().contains("cancelled"));
         assert_eq!(cleaned.load(Ordering::SeqCst), 1);
-        assert_eq!(app.tool_semaphore.available_permits(), 1);
+        assert_eq!(agent.tool_semaphore.available_permits(), 1);
     }
 
     #[tokio::test]
@@ -972,11 +972,11 @@ mod tests {
         // Both calls wait on the same 2-party barrier: they only complete if
         // the loop actually runs them concurrently.
         let barrier = Arc::new(tokio::sync::Barrier::new(2));
-        let app = app_with(BarrierTool(barrier));
+        let agent = agent_with(BarrierTool(barrier));
         let calls = vec![call("c1", "barrier", "{}"), call("c2", "barrier", "{}")];
         let token = CancellationToken::new();
         let outcomes = execute_tool_calls(
-            &app,
+            &agent,
             &calls,
             &token,
             Instant::now() + Duration::from_secs(10),
@@ -991,7 +991,7 @@ mod tests {
 
     #[tokio::test]
     async fn cancelled_turn_reports_terminal_results_for_announced_calls() {
-        let app = app_with(SleepTool);
+        let agent = agent_with(SleepTool);
         let calls = vec![call("c1", "sleep", "{}")];
         let token = CancellationToken::new();
         token.cancel();
@@ -999,7 +999,7 @@ mod tests {
         let fired = Arc::new(AtomicUsize::new(0));
         let counter = fired.clone();
         let outcomes = execute_tool_calls(
-            &app,
+            &agent,
             &calls,
             &token,
             Instant::now() + Duration::from_secs(5),

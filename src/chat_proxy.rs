@@ -1,7 +1,7 @@
 //! OpenAI-compatible chat-completions proxy.
 //!
-//! Generic, production-safe capability: the caller's JWT selects the app, the
-//! provider key comes from that app's server-side config, and the request body
+//! Generic, production-safe capability: the caller's JWT selects the agent, the
+//! provider key comes from that agent's server-side config, and the request body
 //! is forwarded verbatim except for a missing `model`. SSE streams are relayed
 //! untouched. Unlike the demo REST API this module is always compiled.
 
@@ -17,11 +17,11 @@ use axum::routing::post;
 use serde_json::{Value, json};
 
 use crate::agent::ServerCtx;
-use crate::app::load_by_id;
-use crate::app_store::AgentProfileResolver;
+use crate::agent_config::load_by_id;
+use crate::agent_profile::AgentProfileResolver;
 use crate::auth::{AuthContext, TokenVerifier};
 use crate::config::ServerLimits;
-use crate::http_error::{app_error, error};
+use crate::http_error::{agent_error, error};
 use crate::model_limits::DefaultModelLimits;
 
 /// Bounds the wait for the provider's response headers. The body streams.
@@ -59,7 +59,7 @@ fn bearer_token(headers: &HeaderMap) -> Option<&str> {
         .filter(|token| !token.is_empty())
 }
 
-/// Proxy one chat-completions request to the app's provider.
+/// Proxy one chat-completions request to the agent's provider.
 pub async fn chat_completion(
     State(state): State<ChatProxyState>,
     headers: HeaderMap,
@@ -74,7 +74,7 @@ pub async fn chat_completion(
         Err(_) => return error(StatusCode::UNAUTHORIZED, "invalid_access_token"),
     };
     let auth = AuthContext::from_claims(&claims);
-    let app = match load_by_id(
+    let agent = match load_by_id(
         state.store.as_ref(),
         &ServerLimits::default(),
         &DefaultModelLimits,
@@ -82,9 +82,9 @@ pub async fn chat_completion(
     )
     .await
     {
-        Ok(Some(app)) => app,
-        Ok(None) => return error(StatusCode::UNAUTHORIZED, "unknown_app"),
-        Err(err) => return app_error(&err, "chat_completion"),
+        Ok(Some(agent)) => agent,
+        Ok(None) => return error(StatusCode::UNAUTHORIZED, "unknown_agent"),
+        Err(err) => return agent_error(&err, "chat_completion"),
     };
 
     let body = match serde_json::from_slice::<Value>(&body) {
@@ -94,7 +94,7 @@ pub async fn chat_completion(
                     .get("model")
                     .and_then(Value::as_str)
                     .is_none_or(str::is_empty)
-                && let Some(model) = app.config.llm_model.as_deref()
+                && let Some(model) = agent.config.llm_model.as_deref()
             {
                 object.insert("model".to_string(), json!(model));
             }
@@ -105,11 +105,11 @@ pub async fn chat_completion(
 
     let mut request = state
         .http
-        .post(app.config.chat_completions_url())
+        .post(agent.config.chat_completions_url())
         .header(header::CONTENT_TYPE, "application/json")
         .body(body);
-    if !app.config.llm_api_key.is_empty() {
-        request = request.bearer_auth(&app.config.llm_api_key);
+    if !agent.config.llm_api_key.is_empty() {
+        request = request.bearer_auth(&agent.config.llm_api_key);
     }
 
     let provider = match tokio::time::timeout(LLM_DEADLINE, request.send()).await {

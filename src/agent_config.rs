@@ -1,96 +1,98 @@
-//! Tenant app lookup. Production deployments resolve apps through their own
+//! Tenant agent lookup. Production deployments resolve agents through their own
 //! service via [`AgentProfileResolver`]; the standalone demo reads a local SQLite table
 //! through [`AgentProfileStore`].
 //!
-//! Validated apps carry the LLM endpoint/model/credentials, system prompt and
+//! Validated agents carry the LLM endpoint/model/credentials, system prompt and
 //! context window. Budgets and limits come from [`ServerLimits`] and are not
-//! customer configurable. Each request reads only the app it needs: by API key
+//! customer configurable. Each request reads only the agent it needs: by API key
 //! when the demo exchanges a tenant secret for a JWT, by id for JWT-authenticated
-//! ACP and REST requests. Validation is per row — one broken app cannot block
+//! ACP and REST requests. Validation is per row — one broken agent cannot block
 //! any other tenant.
 
-use crate::app_store::{AgentProfile, AgentProfileResolver, AgentProfileStore};
+use crate::agent_profile::{AgentProfile, AgentProfileResolver, AgentProfileStore};
 use crate::auth::AuthContext;
 use crate::config::{AgentConfig, DEFAULT_SYSTEM_PROMPT, ServerLimits};
 use crate::context::ContextConfig;
 use crate::model_limits::ModelLimits;
 
-/// A validated app, ready to serve.
+/// A validated agent, ready to serve.
 #[derive(Debug, Clone)]
-pub struct LoadedApp {
+pub struct LoadedAgent {
     /// Agent identifier (unique, stable; scopes sessions with the subject).
     pub agent_id: String,
     /// Shared secret accepted only by `POST /api/access_token`; it is never
     /// sent to browsers or included in a JWT.
     pub api_key: String,
-    /// Runtime configuration for this app. When the app row has no stored
+    /// Runtime configuration for this agent. When the agent row has no stored
     /// window, `context.model_window` is a temporary default and the caller
     /// should discover the real value from the provider.
     pub config: AgentConfig,
-    /// Whether this app's sessions should outlive the connection.
+    /// Whether this agent's sessions should outlive the connection.
     pub persistent_session: bool,
 }
 
-/// Read the app presenting `api_key` at `POST /api/access_token`.
+/// Read the agent presenting `api_key` at `POST /api/access_token`.
 ///
 /// `Ok(None)` means the key is unknown. Only this row is read and validated;
-/// unrelated apps cannot affect the result.
+/// unrelated agents cannot affect the result.
 pub async fn load_by_api_key(
     store: &dyn AgentProfileStore,
     limits: &ServerLimits,
     model_limits: &dyn ModelLimits,
     api_key: &str,
-) -> Result<Option<LoadedApp>, AppError> {
+) -> Result<Option<LoadedAgent>, ProfileError> {
     let Some(row) = store
         .profile_by_api_key(api_key)
         .await
-        .map_err(|err| AppError::Storage(err.to_string()))?
+        .map_err(|err| ProfileError::Storage(err.to_string()))?
     else {
         return Ok(None);
     };
     // The demo's API key is the tenant secret; an external resolver never
     // supplies one, so it is only required on this path.
     if row.api_key.is_empty() {
-        return Err(AppError::BadApiKey { app: row.agent_id });
+        return Err(ProfileError::BadApiKey {
+            agent: row.agent_id,
+        });
     }
     Ok(Some(from_row(row, limits, model_limits)?))
 }
 
-/// Read the app named by a verified access token.
+/// Read the agent named by a verified access token.
 ///
-/// `Ok(None)` means the app was removed after the token was issued.
+/// `Ok(None)` means the agent was removed after the token was issued.
 pub async fn load_by_id(
     store: &dyn AgentProfileResolver,
     limits: &ServerLimits,
     model_limits: &dyn ModelLimits,
     auth: &AuthContext,
-) -> Result<Option<LoadedApp>, AppError> {
+) -> Result<Option<LoadedAgent>, ProfileError> {
     let Some(row) = store
         .profile_by_id(auth)
         .await
-        .map_err(|err| AppError::Storage(err.to_string()))?
+        .map_err(|err| ProfileError::Storage(err.to_string()))?
     else {
         return Ok(None);
     };
     Ok(Some(from_row(row, limits, model_limits)?))
 }
 
-/// Validate and build one app. Failures are scoped to this single row.
+/// Validate and build one agent. Failures are scoped to this single row.
 fn from_row(
     row: AgentProfile,
     limits: &ServerLimits,
     model_limits: &dyn ModelLimits,
-) -> Result<LoadedApp, AppError> {
-    let app = row.agent_id;
-    if app.is_empty() {
-        return Err(AppError::Invalid {
-            app,
+) -> Result<LoadedAgent, ProfileError> {
+    let agent = row.agent_id;
+    if agent.is_empty() {
+        return Err(ProfileError::Invalid {
+            agent,
             message: "id must not be empty".into(),
         });
     }
     if row.llm_base_url.trim().is_empty() {
-        return Err(AppError::Invalid {
-            app,
+        return Err(ProfileError::Invalid {
+            agent,
             message: "llm_base_url must not be empty".into(),
         });
     }
@@ -98,8 +100,8 @@ fn from_row(
     let (model_window, max_output_tokens) = model_limits.limits(llm_model.as_deref());
     let reserved = max_output_tokens.saturating_add(limits.safety_margin_tokens);
     if reserved >= model_window {
-        return Err(AppError::Invalid {
-            app,
+        return Err(ProfileError::Invalid {
+            agent,
             message: format!(
                 "model context window ({model_window}) must exceed \
                  max output tokens + safety margin ({reserved})"
@@ -132,23 +134,23 @@ fn from_row(
         max_tool_iterations: limits.max_tool_iterations,
         max_concurrent_tool_calls: limits.max_concurrent_tool_calls,
     };
-    Ok(LoadedApp {
-        agent_id: app,
+    Ok(LoadedAgent {
+        agent_id: agent,
         api_key: row.api_key,
         config,
         persistent_session: row.persistent_session,
     })
 }
 
-/// What went wrong looking up and validating one app row.
+/// What went wrong looking up and validating one agent row.
 #[derive(Debug, thiserror::Error)]
-pub enum AppError {
-    #[error("cannot load app record from storage: {0}")]
+pub enum ProfileError {
+    #[error("cannot load agent record from storage: {0}")]
     Storage(String),
-    #[error("app '{app}': API key must be present and non-empty")]
-    BadApiKey { app: String },
-    #[error("app '{app}': {message}")]
-    Invalid { app: String, message: String },
+    #[error("agent '{agent}': API key must be present and non-empty")]
+    BadApiKey { agent: String },
+    #[error("agent '{agent}': {message}")]
+    Invalid { agent: String, message: String },
 }
 
 #[cfg(test)]
@@ -163,7 +165,7 @@ mod tests {
             llm_base_url: None,
         }
     }
-    use crate::app_store::AgentProfileStore;
+    use crate::agent_profile::AgentProfileStore;
     use crate::context::DEFAULT_MODEL_WINDOW;
     use crate::llm_token::TokenizerKind;
     use crate::model_limits::DefaultModelLimits;
@@ -185,7 +187,7 @@ mod tests {
     async fn store_with(rows: Vec<AgentProfile>) -> Arc<SqliteStore> {
         let store = SqliteStore::memory();
         for row in rows {
-            store.insert_profile(row).await.expect("insert app");
+            store.insert_profile(row).await.expect("insert agent");
         }
         store
     }
@@ -244,7 +246,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_broken_app_does_not_block_another_tenant() {
+    async fn a_broken_agent_does_not_block_another_tenant() {
         let mut broken = profile_row("broken", "broken-key");
         broken.llm_base_url = String::new();
         let store = store_with(vec![profile_row("acme", "secret"), broken]).await;
@@ -274,11 +276,11 @@ mod tests {
                 &auth("broken")
             )
             .await,
-            Err(AppError::Invalid { .. })
+            Err(ProfileError::Invalid { .. })
         ));
         assert!(matches!(
             load_by_api_key(store.as_ref(), &limits, &DefaultModelLimits, "broken-key").await,
-            Err(AppError::Invalid { .. })
+            Err(ProfileError::Invalid { .. })
         ));
     }
 
@@ -287,7 +289,7 @@ mod tests {
         let mut row = profile_row("acme", "secret");
         row.system_prompt = Some("Be terse.".into());
         let store = store_with(vec![row]).await;
-        let app = load_by_id(
+        let agent = load_by_id(
             store.as_ref(),
             &ServerLimits::default(),
             &DefaultModelLimits,
@@ -296,7 +298,7 @@ mod tests {
         .await
         .unwrap()
         .unwrap();
-        assert_eq!(app.config.system_prompt, "Be terse.");
+        assert_eq!(agent.config.system_prompt, "Be terse.");
     }
 
     #[tokio::test]
@@ -304,7 +306,7 @@ mod tests {
         let mut row = profile_row("acme", "secret");
         row.persistent_session = false;
         let store = store_with(vec![row]).await;
-        let app = load_by_id(
+        let agent = load_by_id(
             store.as_ref(),
             &ServerLimits::default(),
             &DefaultModelLimits,
@@ -313,11 +315,11 @@ mod tests {
         .await
         .unwrap()
         .unwrap();
-        assert!(!app.persistent_session);
+        assert!(!agent.persistent_session);
     }
 
     #[tokio::test]
-    async fn invalid_field_is_rejected_for_that_app_only() {
+    async fn invalid_field_is_rejected_for_that_agent_only() {
         let mut row = profile_row("acme", "secret");
         row.api_key = String::new();
         let store = store_with(vec![row]).await;
@@ -326,7 +328,7 @@ mod tests {
         // resolver may leave the field empty when loading by id.
         assert!(matches!(
             load_by_api_key(store.as_ref(), &limits, &DefaultModelLimits, "").await,
-            Err(AppError::BadApiKey { .. })
+            Err(ProfileError::BadApiKey { .. })
         ));
         assert!(
             load_by_id(store.as_ref(), &limits, &DefaultModelLimits, &auth("acme"))
@@ -357,7 +359,7 @@ mod tests {
     #[tokio::test]
     async fn injected_model_limits_are_used() {
         let store = store_with(vec![profile_row("acme", "secret")]).await;
-        let app = load_by_id(
+        let agent = load_by_id(
             store.as_ref(),
             &ServerLimits::default(),
             &FixedLimits,
@@ -366,8 +368,8 @@ mod tests {
         .await
         .unwrap()
         .unwrap();
-        assert_eq!(app.config.context.model_window, 65_536);
-        assert_eq!(app.config.context.max_output_tokens, 4_096);
+        assert_eq!(agent.config.context.model_window, 65_536);
+        assert_eq!(agent.config.context.max_output_tokens, 4_096);
     }
 
     #[tokio::test]
@@ -376,7 +378,7 @@ mod tests {
         store
             .insert_profile(profile_row("acme", "a"))
             .await
-            .expect("insert app");
+            .expect("insert agent");
         assert!(
             store
                 .insert_profile(profile_row("acme", "b"))

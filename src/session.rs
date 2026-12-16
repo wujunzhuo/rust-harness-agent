@@ -1,6 +1,6 @@
 //! Session registry backed by SQLite.
 //!
-//! Sessions — not apps — are the unit of isolation, and are keyed by
+//! Sessions — not agents — are the unit of isolation, and are keyed by
 //! `(agent_id, subject_id, session_id)`: `agent_id` is the tenant, `subject_id` is
 //! the tenant's opaque end-user identity from the access token, and
 //! `session_id` names a conversation within that scope. Rust never interprets
@@ -115,11 +115,11 @@ type Key = (String, String, String);
 pub struct SessionRegistry {
     /// Default (persistent) session store.
     store: Arc<dyn SessionStore>,
-    /// Shared ephemeral store for apps that asked for ephemeral sessions.
+    /// Shared ephemeral store for agents that asked for ephemeral sessions.
     memory_store: Arc<dyn SessionStore>,
     /// Persistence semantics chosen per agent. The platform maps these to a
     /// store in `store_for`; separate from `inner` so routing needs no await.
-    persistent_apps: Arc<std::sync::RwLock<HashSet<String>>>,
+    persistent_agents: Arc<std::sync::RwLock<HashSet<String>>>,
     inner: Arc<Mutex<RegistryInner>>,
 }
 
@@ -151,7 +151,7 @@ impl SessionRegistry {
         Self {
             store,
             memory_store,
-            persistent_apps: Arc::new(std::sync::RwLock::new(HashSet::new())),
+            persistent_agents: Arc::new(std::sync::RwLock::new(HashSet::new())),
             inner: Arc::new(Mutex::new(RegistryInner::default())),
         }
     }
@@ -165,7 +165,7 @@ impl SessionRegistry {
     /// Route the agent's persistence flag to a concrete store. This is the
     /// platform's choice; tenants only say whether sessions should persist.
     fn store_for(&self, agent: &str) -> Arc<dyn SessionStore> {
-        if self.persistent_apps.read().unwrap().contains(agent) {
+        if self.persistent_agents.read().unwrap().contains(agent) {
             self.store.clone()
         } else {
             self.memory_store.clone()
@@ -174,16 +174,16 @@ impl SessionRegistry {
 
     /// Record the semantics an agent selected when it authenticated.
     pub fn set_persistent_session(&self, agent: &str, persistent: bool) {
-        let mut apps = self.persistent_apps.write().unwrap();
+        let mut agents = self.persistent_agents.write().unwrap();
         if persistent {
-            apps.insert(agent.to_string());
+            agents.insert(agent.to_string());
         } else {
-            apps.remove(agent);
+            agents.remove(agent);
         }
     }
 
     fn is_ephemeral(&self, agent: &str) -> bool {
-        !self.persistent_apps.read().unwrap().contains(agent)
+        !self.persistent_agents.read().unwrap().contains(agent)
     }
 
     /// List sessions through this agent's configured store.
@@ -511,7 +511,7 @@ impl SessionRegistry {
             .is_none_or(|owner| owner == owner_id)
     }
 
-    /// Release all sessions held by a terminated connection. For apps using
+    /// Release all sessions held by a terminated connection. For agents using
     /// the memory engine, the session and its messages are dropped as well.
     pub async fn release_owner(&self, owner_id: &str) {
         let owned: Vec<Key> = {
@@ -710,22 +710,22 @@ fn interrupted_turn(messages: &[ChatMessage]) -> bool {
 mod tests {
     use super::*;
 
-    const APP: &str = "agent";
+    const AGENT: &str = "agent";
     const SUBJECT: &str = "subject";
 
     #[tokio::test]
     async fn create_returns_unique_ids() {
         let registry = SessionRegistry::new();
-        let a = registry.create(APP, SUBJECT).await.unwrap();
-        let b = registry.create(APP, SUBJECT).await.unwrap();
+        let a = registry.create(AGENT, SUBJECT).await.unwrap();
+        let b = registry.create(AGENT, SUBJECT).await.unwrap();
         assert_ne!(a, b);
-        assert!(registry.history(APP, SUBJECT, &a).await.is_some());
+        assert!(registry.history(AGENT, SUBJECT, &a).await.is_some());
     }
 
     #[tokio::test]
     async fn session_ids_are_uuid_v7_without_hyphens() {
         let registry = SessionRegistry::new();
-        let id = registry.create(APP, SUBJECT).await.unwrap();
+        let id = registry.create(AGENT, SUBJECT).await.unwrap();
         assert_eq!(id.len(), 32, "simple UUID format: {id}");
         assert!(!id.contains('-'), "{id}");
         let parsed = uuid::Uuid::try_parse(&id).expect("valid UUID");
@@ -736,18 +736,24 @@ mod tests {
     async fn messages_carry_turn_id_seq_and_utc_timestamp() {
         let store = SqliteStore::memory();
         let registry = SessionRegistry::with_store(store.clone());
-        registry.set_persistent_session(APP, true);
-        let id = registry.create(APP, SUBJECT).await.unwrap();
+        registry.set_persistent_session(AGENT, true);
+        let id = registry.create(AGENT, SUBJECT).await.unwrap();
 
-        let first = registry.begin_turn(APP, SUBJECT, &id).await.unwrap();
+        let first = registry.begin_turn(AGENT, SUBJECT, &id).await.unwrap();
         assert_eq!(first.turn_id(), 1);
         registry
-            .append(APP, SUBJECT, &id, first.turn_id(), ChatMessage::user("q1"))
+            .append(
+                AGENT,
+                SUBJECT,
+                &id,
+                first.turn_id(),
+                ChatMessage::user("q1"),
+            )
             .await
             .unwrap();
         registry
             .append(
-                APP,
+                AGENT,
                 SUBJECT,
                 &id,
                 first.turn_id(),
@@ -755,17 +761,23 @@ mod tests {
             )
             .await
             .unwrap();
-        registry.end_turn(APP, SUBJECT, &id, &first).await;
+        registry.end_turn(AGENT, SUBJECT, &id, &first).await;
 
-        let second = registry.begin_turn(APP, SUBJECT, &id).await.unwrap();
+        let second = registry.begin_turn(AGENT, SUBJECT, &id).await.unwrap();
         assert_eq!(second.turn_id(), 2);
         registry
-            .append(APP, SUBJECT, &id, second.turn_id(), ChatMessage::user("q2"))
+            .append(
+                AGENT,
+                SUBJECT,
+                &id,
+                second.turn_id(),
+                ChatMessage::user("q2"),
+            )
             .await
             .unwrap();
 
         let history = store
-            .load_message_history(APP, SUBJECT, &id, None, usize::MAX)
+            .load_message_history(AGENT, SUBJECT, &id, None, usize::MAX)
             .await
             .unwrap();
         assert_eq!(
@@ -782,27 +794,27 @@ mod tests {
     #[tokio::test]
     async fn append_preserves_order() {
         let registry = SessionRegistry::new();
-        let id = registry.create(APP, SUBJECT).await.unwrap();
+        let id = registry.create(AGENT, SUBJECT).await.unwrap();
         registry
-            .append(APP, SUBJECT, &id, 1, ChatMessage::user("q1"))
+            .append(AGENT, SUBJECT, &id, 1, ChatMessage::user("q1"))
             .await
             .unwrap();
         registry
-            .append(APP, SUBJECT, &id, 1, ChatMessage::assistant("a1"))
+            .append(AGENT, SUBJECT, &id, 1, ChatMessage::assistant("a1"))
             .await
             .unwrap();
         registry
-            .append(APP, SUBJECT, &id, 1, ChatMessage::user("q2"))
+            .append(AGENT, SUBJECT, &id, 1, ChatMessage::user("q2"))
             .await
             .unwrap();
-        let history = registry.history(APP, SUBJECT, &id).await.unwrap();
+        let history = registry.history(AGENT, SUBJECT, &id).await.unwrap();
         assert_eq!(history.len(), 3);
         assert_eq!(history[0].content, "q1");
         assert_eq!(history[2].content, "q2");
     }
 
     #[tokio::test]
-    async fn sessions_are_scoped_per_app_and_subject() {
+    async fn sessions_are_scoped_per_agent_and_subject() {
         let registry = SessionRegistry::new();
         let id = registry.create("agent-a", "s1").await.unwrap();
         assert!(registry.history("agent-b", "s1", &id).await.is_none());
@@ -891,13 +903,13 @@ mod tests {
     async fn snapshot_reads_only_events_after_the_latest_checkpoint() {
         let store = RecordingStore::default();
         let registry = SessionRegistry::with_store(Arc::new(store.clone()));
-        registry.set_persistent_session(APP, true);
-        let id = registry.create(APP, SUBJECT).await.unwrap();
+        registry.set_persistent_session(AGENT, true);
+        let id = registry.create(AGENT, SUBJECT).await.unwrap();
 
         for i in 0..300 {
             registry
                 .append(
-                    APP,
+                    AGENT,
                     SUBJECT,
                     &id,
                     1,
@@ -908,7 +920,7 @@ mod tests {
         }
         registry
             .set_checkpoint(
-                APP,
+                AGENT,
                 SUBJECT,
                 &id,
                 SummaryCheckpoint {
@@ -921,13 +933,13 @@ mod tests {
             .unwrap();
         for text in ["after-1", "after-2"] {
             registry
-                .append(APP, SUBJECT, &id, 2, ChatMessage::user(text))
+                .append(AGENT, SUBJECT, &id, 2, ChatMessage::user(text))
                 .await
                 .unwrap();
         }
         store.reads.lock().unwrap().clear();
 
-        let (messages, checkpoint) = registry.snapshot(APP, SUBJECT, &id).await.unwrap();
+        let (messages, checkpoint) = registry.snapshot(AGENT, SUBJECT, &id).await.unwrap();
         assert_eq!(checkpoint.unwrap().summary, "earlier");
         let texts: Vec<&str> = messages.iter().map(|m| m.content.as_str()).collect();
         assert_eq!(texts, vec!["after-1", "after-2"]);
@@ -943,28 +955,28 @@ mod tests {
     #[tokio::test]
     async fn release_session_keeps_history_and_drops_ownership() {
         let registry = SessionRegistry::new();
-        let id = registry.create(APP, SUBJECT).await.unwrap();
+        let id = registry.create(AGENT, SUBJECT).await.unwrap();
         registry
-            .claim_session(APP, SUBJECT, &id, SUBJECT)
+            .claim_session(AGENT, SUBJECT, &id, SUBJECT)
             .await
             .unwrap();
         registry
-            .append(APP, SUBJECT, &id, 1, ChatMessage::user("keep me"))
+            .append(AGENT, SUBJECT, &id, 1, ChatMessage::user("keep me"))
             .await
             .unwrap();
 
-        registry.release_session(APP, SUBJECT, &id).await.unwrap();
+        registry.release_session(AGENT, SUBJECT, &id).await.unwrap();
 
         // History is untouched; the session can be claimed again by its owner.
-        let history = registry.history(APP, SUBJECT, &id).await.unwrap();
+        let history = registry.history(AGENT, SUBJECT, &id).await.unwrap();
         assert_eq!(history.len(), 1);
         assert_eq!(history[0].content, "keep me");
         registry
-            .claim_session(APP, SUBJECT, &id, SUBJECT)
+            .claim_session(AGENT, SUBJECT, &id, SUBJECT)
             .await
             .unwrap();
         assert!(matches!(
-            registry.release_session(APP, SUBJECT, "unknown").await,
+            registry.release_session(AGENT, SUBJECT, "unknown").await,
             Err(SessionError::NotFound(_))
         ));
     }
@@ -972,14 +984,14 @@ mod tests {
     #[tokio::test]
     async fn checkpoint_round_trips_with_the_session() {
         let registry = SessionRegistry::new();
-        let id = registry.create(APP, SUBJECT).await.unwrap();
-        let (history, checkpoint) = registry.snapshot(APP, SUBJECT, &id).await.unwrap();
+        let id = registry.create(AGENT, SUBJECT).await.unwrap();
+        let (history, checkpoint) = registry.snapshot(AGENT, SUBJECT, &id).await.unwrap();
         assert!(history.is_empty());
         assert!(checkpoint.is_none());
 
         registry
             .set_checkpoint(
-                APP,
+                AGENT,
                 SUBJECT,
                 &id,
                 SummaryCheckpoint {
@@ -990,13 +1002,13 @@ mod tests {
             )
             .await
             .unwrap();
-        let (_, checkpoint) = registry.snapshot(APP, SUBJECT, &id).await.unwrap();
+        let (_, checkpoint) = registry.snapshot(AGENT, SUBJECT, &id).await.unwrap();
         assert_eq!(checkpoint.unwrap().covered_messages, 3);
 
         // Appending to an unknown session is an error; rows are scoped.
         assert_eq!(
             registry
-                .append(APP, SUBJECT, "nope", 1, ChatMessage::user("x"))
+                .append(AGENT, SUBJECT, "nope", 1, ChatMessage::user("x"))
                 .await,
             Err(SessionError::NotFound("nope".into()))
         );
@@ -1007,13 +1019,16 @@ mod tests {
         let registry = SessionRegistry::new();
         assert_eq!(
             registry
-                .append(APP, SUBJECT, "nope", 1, ChatMessage::user("x"))
+                .append(AGENT, SUBJECT, "nope", 1, ChatMessage::user("x"))
                 .await,
             Err(SessionError::NotFound("nope".into()))
         );
-        assert!(registry.history(APP, SUBJECT, "nope").await.is_none());
+        assert!(registry.history(AGENT, SUBJECT, "nope").await.is_none());
         assert_eq!(
-            registry.begin_turn(APP, SUBJECT, "nope").await.unwrap_err(),
+            registry
+                .begin_turn(AGENT, SUBJECT, "nope")
+                .await
+                .unwrap_err(),
             SessionError::NotFound("nope".into())
         );
     }
@@ -1021,65 +1036,77 @@ mod tests {
     #[tokio::test]
     async fn second_concurrent_turn_is_rejected() {
         let registry = SessionRegistry::new();
-        let id = registry.create(APP, SUBJECT).await.unwrap();
-        let first = registry.begin_turn(APP, SUBJECT, &id).await.unwrap();
+        let id = registry.create(AGENT, SUBJECT).await.unwrap();
+        let first = registry.begin_turn(AGENT, SUBJECT, &id).await.unwrap();
         assert!(!first.token().is_cancelled());
         assert_eq!(
-            registry.begin_turn(APP, SUBJECT, &id).await.unwrap_err(),
+            registry.begin_turn(AGENT, SUBJECT, &id).await.unwrap_err(),
             SessionError::TurnInProgress
         );
 
-        registry.end_turn(APP, SUBJECT, &id, &first).await;
-        assert!(registry.begin_turn(APP, SUBJECT, &id).await.is_ok());
+        registry.end_turn(AGENT, SUBJECT, &id, &first).await;
+        assert!(registry.begin_turn(AGENT, SUBJECT, &id).await.is_ok());
     }
 
     #[tokio::test]
     async fn cancelled_turn_keeps_slot_until_task_finishes() {
         let registry = SessionRegistry::new();
-        let id = registry.create(APP, SUBJECT).await.unwrap();
-        let first = registry.begin_turn(APP, SUBJECT, &id).await.unwrap();
+        let id = registry.create(AGENT, SUBJECT).await.unwrap();
+        let first = registry.begin_turn(AGENT, SUBJECT, &id).await.unwrap();
         first.token().cancel();
         assert_eq!(
-            registry.begin_turn(APP, SUBJECT, &id).await.unwrap_err(),
+            registry.begin_turn(AGENT, SUBJECT, &id).await.unwrap_err(),
             SessionError::TurnInProgress
         );
         registry
-            .append(APP, SUBJECT, &id, first.turn_id(), ChatMessage::user("q"))
+            .append(AGENT, SUBJECT, &id, first.turn_id(), ChatMessage::user("q"))
             .await
             .unwrap();
-        registry.end_turn(APP, SUBJECT, &id, &first).await;
-        let second = registry.begin_turn(APP, SUBJECT, &id).await.unwrap();
+        registry.end_turn(AGENT, SUBJECT, &id, &first).await;
+        let second = registry.begin_turn(AGENT, SUBJECT, &id).await.unwrap();
         assert!(second.turn_id() > first.turn_id());
     }
 
     #[tokio::test]
     async fn end_turn_only_clears_its_own_turn() {
         let registry = SessionRegistry::new();
-        let id = registry.create(APP, SUBJECT).await.unwrap();
-        let first = registry.begin_turn(APP, SUBJECT, &id).await.unwrap();
+        let id = registry.create(AGENT, SUBJECT).await.unwrap();
+        let first = registry.begin_turn(AGENT, SUBJECT, &id).await.unwrap();
         first.token().cancel();
         registry
-            .append(APP, SUBJECT, &id, first.turn_id(), ChatMessage::user("q1"))
+            .append(
+                AGENT,
+                SUBJECT,
+                &id,
+                first.turn_id(),
+                ChatMessage::user("q1"),
+            )
             .await
             .unwrap();
-        registry.end_turn(APP, SUBJECT, &id, &first).await;
+        registry.end_turn(AGENT, SUBJECT, &id, &first).await;
 
-        let second = registry.begin_turn(APP, SUBJECT, &id).await.unwrap();
+        let second = registry.begin_turn(AGENT, SUBJECT, &id).await.unwrap();
         assert!(second.turn_id() > first.turn_id());
         registry
-            .append(APP, SUBJECT, &id, second.turn_id(), ChatMessage::user("q2"))
+            .append(
+                AGENT,
+                SUBJECT,
+                &id,
+                second.turn_id(),
+                ChatMessage::user("q2"),
+            )
             .await
             .unwrap();
         // Stale end_turn must not clear the newer turn's slot.
-        registry.end_turn(APP, SUBJECT, &id, &first).await;
+        registry.end_turn(AGENT, SUBJECT, &id, &first).await;
         assert_eq!(
-            registry.begin_turn(APP, SUBJECT, &id).await.unwrap_err(),
+            registry.begin_turn(AGENT, SUBJECT, &id).await.unwrap_err(),
             SessionError::TurnInProgress
         );
-        registry.end_turn(APP, SUBJECT, &id, &second).await;
+        registry.end_turn(AGENT, SUBJECT, &id, &second).await;
         assert!(
             registry
-                .begin_turn(APP, SUBJECT, &id)
+                .begin_turn(AGENT, SUBJECT, &id)
                 .await
                 .unwrap()
                 .turn_id()
@@ -1090,38 +1117,38 @@ mod tests {
     #[tokio::test]
     async fn releasing_an_owner_drops_only_ephemeral_sessions() {
         let ephemeral = SessionRegistry::new();
-        ephemeral.set_persistent_session(APP, false);
-        let id = ephemeral.create(APP, SUBJECT).await.unwrap();
+        ephemeral.set_persistent_session(AGENT, false);
+        let id = ephemeral.create(AGENT, SUBJECT).await.unwrap();
         ephemeral
-            .claim_session(APP, SUBJECT, &id, "owner-1")
+            .claim_session(AGENT, SUBJECT, &id, "owner-1")
             .await
             .unwrap();
-        assert!(ephemeral.history(APP, SUBJECT, &id).await.is_some());
+        assert!(ephemeral.history(AGENT, SUBJECT, &id).await.is_some());
         ephemeral.release_owner("owner-1").await;
-        assert!(ephemeral.history(APP, SUBJECT, &id).await.is_none());
+        assert!(ephemeral.history(AGENT, SUBJECT, &id).await.is_none());
 
         let persistent = SessionRegistry::new();
-        persistent.set_persistent_session(APP, true);
-        let id = persistent.create(APP, SUBJECT).await.unwrap();
+        persistent.set_persistent_session(AGENT, true);
+        let id = persistent.create(AGENT, SUBJECT).await.unwrap();
         persistent
-            .claim_session(APP, SUBJECT, &id, "owner-2")
+            .claim_session(AGENT, SUBJECT, &id, "owner-2")
             .await
             .unwrap();
         persistent.release_owner("owner-2").await;
-        assert!(persistent.history(APP, SUBJECT, &id).await.is_some());
+        assert!(persistent.history(AGENT, SUBJECT, &id).await.is_some());
     }
 
     #[tokio::test]
     async fn cancel_fires_inflight_token() {
         let registry = SessionRegistry::new();
-        let id = registry.create(APP, SUBJECT).await.unwrap();
-        let turn = registry.begin_turn(APP, SUBJECT, &id).await.unwrap();
-        assert!(registry.cancel(APP, SUBJECT, &id).await);
+        let id = registry.create(AGENT, SUBJECT).await.unwrap();
+        let turn = registry.begin_turn(AGENT, SUBJECT, &id).await.unwrap();
+        assert!(registry.cancel(AGENT, SUBJECT, &id).await);
         assert!(turn.token().is_cancelled());
-        assert!(registry.cancel(APP, SUBJECT, &id).await);
-        registry.end_turn(APP, SUBJECT, &id, &turn).await;
-        assert!(!registry.cancel(APP, SUBJECT, &id).await);
-        assert!(!registry.cancel(APP, SUBJECT, "unknown").await);
+        assert!(registry.cancel(AGENT, SUBJECT, &id).await);
+        registry.end_turn(AGENT, SUBJECT, &id, &turn).await;
+        assert!(!registry.cancel(AGENT, SUBJECT, &id).await);
+        assert!(!registry.cancel(AGENT, SUBJECT, "unknown").await);
     }
 
     // -- persistence --------------------------------------------------------
@@ -1132,15 +1159,15 @@ mod tests {
         let path = dir.path().join("sessions.db");
         let id = {
             let registry = SessionRegistry::open(&path).unwrap();
-            registry.set_persistent_session(APP, true);
-            let id = registry.create(APP, SUBJECT).await.unwrap();
+            registry.set_persistent_session(AGENT, true);
+            let id = registry.create(AGENT, SUBJECT).await.unwrap();
             registry
-                .append(APP, SUBJECT, &id, 1, ChatMessage::user("before restart"))
+                .append(AGENT, SUBJECT, &id, 1, ChatMessage::user("before restart"))
                 .await
                 .unwrap();
             registry
                 .set_checkpoint(
-                    APP,
+                    AGENT,
                     SUBJECT,
                     &id,
                     SummaryCheckpoint {
@@ -1155,8 +1182,8 @@ mod tests {
             id
         };
         let registry = SessionRegistry::open(&path).unwrap();
-        registry.set_persistent_session(APP, true);
-        let history = registry.history(APP, SUBJECT, &id).await.unwrap();
+        registry.set_persistent_session(AGENT, true);
+        let history = registry.history(AGENT, SUBJECT, &id).await.unwrap();
         assert_eq!(history.len(), 1);
         assert_eq!(history[0].content, "before restart");
     }
@@ -1167,28 +1194,28 @@ mod tests {
         let path = dir.path().join("sessions.db");
         let id = {
             let registry = SessionRegistry::open(&path).unwrap();
-            registry.set_persistent_session(APP, true);
-            let id = registry.create(APP, SUBJECT).await.unwrap();
+            registry.set_persistent_session(AGENT, true);
+            let id = registry.create(AGENT, SUBJECT).await.unwrap();
             // A crash after the user message but before the answer.
             registry
-                .append(APP, SUBJECT, &id, 1, ChatMessage::user("unanswered"))
+                .append(AGENT, SUBJECT, &id, 1, ChatMessage::user("unanswered"))
                 .await
                 .unwrap();
             registry.close().await.unwrap();
             id
         };
         let registry = SessionRegistry::open(&path).unwrap();
-        registry.set_persistent_session(APP, true);
-        let (history, _) = registry.snapshot(APP, SUBJECT, &id).await.unwrap();
+        registry.set_persistent_session(AGENT, true);
+        let (history, _) = registry.snapshot(AGENT, SUBJECT, &id).await.unwrap();
         assert_eq!(history.len(), 2);
         assert_eq!(history[1].role, Role::Assistant);
         assert_eq!(history[1].content, INTERRUPTED_TURN_NOTICE);
 
         // The repair is not written back to SQLite.
-        let raw = registry.history(APP, SUBJECT, &id).await.unwrap();
+        let raw = registry.history(AGENT, SUBJECT, &id).await.unwrap();
         assert_eq!(raw.len(), 1);
         // It is not injected again on later snapshots (one marker per restart).
-        let (again, _) = registry.snapshot(APP, SUBJECT, &id).await.unwrap();
+        let (again, _) = registry.snapshot(AGENT, SUBJECT, &id).await.unwrap();
         assert_eq!(again.len(), 1);
     }
 }

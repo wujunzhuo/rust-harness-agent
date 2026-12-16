@@ -1,7 +1,7 @@
 //! Exact token counting for context budgeting.
 //!
 //! tiktoken-rs exposes several BPE encodings. OpenAI-compatible providers do
-//! not all share one tokenizer, so the encoding is per-app configurable; counts
+//! not all share one tokenizer, so the encoding is per-agent configurable; counts
 //! are exact for the selected encoding plus the usual chat-framing overhead.
 //! The tokenizer data is embedded in the crate and the singleton accessors
 //! initialise lazily, so constructing an [`LlmTokenCounter`] is cheap.

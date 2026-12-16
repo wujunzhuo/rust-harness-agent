@@ -571,13 +571,13 @@ mod tests {
     #[tokio::test]
     async fn fast_path_returns_system_plus_history() {
         let sessions = SessionRegistry::new();
-        let id = sessions.create("app", "subject").await.unwrap();
+        let id = sessions.create("agent", "subject").await.unwrap();
         sessions
-            .append("app", "subject", &id, 1, ChatMessage::user("hello"))
+            .append("agent", "subject", &id, 1, ChatMessage::user("hello"))
             .await
             .unwrap();
         sessions
-            .append("app", "subject", &id, 1, ChatMessage::assistant("hi"))
+            .append("agent", "subject", &id, 1, ChatMessage::assistant("hi"))
             .await
             .unwrap();
 
@@ -588,7 +588,7 @@ mod tests {
             &test_llm(),
             Duration::from_secs(5),
             &sessions,
-            "app",
+            "agent",
             "subject",
             &id,
             &CancellationToken::new(),
@@ -607,14 +607,20 @@ mod tests {
     #[tokio::test]
     async fn checkpoint_summary_is_prepended_without_resending_covered_messages() {
         let sessions = SessionRegistry::new();
-        let id = sessions.create("app", "subject").await.unwrap();
+        let id = sessions.create("agent", "subject").await.unwrap();
         sessions
-            .append("app", "subject", &id, 1, ChatMessage::user("old question"))
+            .append(
+                "agent",
+                "subject",
+                &id,
+                1,
+                ChatMessage::user("old question"),
+            )
             .await
             .unwrap();
         sessions
             .append(
-                "app",
+                "agent",
                 "subject",
                 &id,
                 1,
@@ -624,7 +630,7 @@ mod tests {
             .unwrap();
         sessions
             .set_checkpoint(
-                "app",
+                "agent",
                 "subject",
                 &id,
                 SummaryCheckpoint {
@@ -643,7 +649,7 @@ mod tests {
             &test_llm(),
             Duration::from_secs(5),
             &sessions,
-            "app",
+            "agent",
             "subject",
             &id,
             &CancellationToken::new(),
@@ -662,7 +668,7 @@ mod tests {
     #[tokio::test]
     async fn fixed_parts_that_do_not_fit_are_reported_as_overflow() {
         let sessions = SessionRegistry::new();
-        let id = sessions.create("app", "subject").await.unwrap();
+        let id = sessions.create("agent", "subject").await.unwrap();
         let cfg = ContextConfig {
             model_window: 100,
             max_output_tokens: 50,
@@ -676,7 +682,7 @@ mod tests {
             &test_llm(),
             Duration::from_secs(5),
             &sessions,
-            "app",
+            "agent",
             "subject",
             &id,
             &CancellationToken::new(),
@@ -689,10 +695,10 @@ mod tests {
     #[tokio::test]
     async fn oversized_newest_turn_is_reported_instead_of_truncated() {
         let sessions = SessionRegistry::new();
-        let id = sessions.create("app", "subject").await.unwrap();
+        let id = sessions.create("agent", "subject").await.unwrap();
         sessions
             .append(
-                "app",
+                "agent",
                 "subject",
                 &id,
                 1,
@@ -714,7 +720,7 @@ mod tests {
             &test_llm(),
             Duration::from_secs(5),
             &sessions,
-            "app",
+            "agent",
             "subject",
             &id,
             &CancellationToken::new(),
@@ -731,10 +737,10 @@ mod tests {
     #[tokio::test]
     async fn small_explicit_budget_does_not_reject_a_newest_turn_that_fits_the_window() {
         let sessions = SessionRegistry::new();
-        let id = sessions.create("app", "subject").await.unwrap();
+        let id = sessions.create("agent", "subject").await.unwrap();
         sessions
             .append(
-                "app",
+                "agent",
                 "subject",
                 &id,
                 1,
@@ -756,7 +762,7 @@ mod tests {
             &test_llm(),
             Duration::from_secs(5),
             &sessions,
-            "app",
+            "agent",
             "subject",
             &id,
             &CancellationToken::new(),

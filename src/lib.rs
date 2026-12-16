@@ -5,10 +5,10 @@
 //!
 
 pub mod agent;
+pub mod agent_config;
+pub mod agent_profile;
 #[cfg(feature = "demo")]
 pub mod api;
-pub mod app;
-pub mod app_store;
 pub mod auth;
 #[cfg(feature = "demo")]
 pub mod builtin;

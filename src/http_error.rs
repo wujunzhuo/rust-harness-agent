@@ -9,7 +9,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde_json::json;
 
-use crate::app::AppError;
+use crate::agent_config::ProfileError;
 use crate::session::SessionError;
 
 /// Return `{ "error": reason }` with an explicit HTTP status.
@@ -17,11 +17,11 @@ pub fn error(status: StatusCode, reason: &'static str) -> Response {
     (status, Json(json!({ "error": reason }))).into_response()
 }
 
-/// An app row could not be loaded or validated. This is a server-side
+/// An agent row could not be loaded or validated. This is a server-side
 /// configuration/storage problem, never a bad request from the caller.
-pub fn app_error(err: &AppError, context: &'static str) -> Response {
-    tracing::error!(err = %err, context, "app lookup failed");
-    error(StatusCode::INTERNAL_SERVER_ERROR, "apps_file_error")
+pub fn agent_error(err: &ProfileError, context: &'static str) -> Response {
+    tracing::error!(err = %err, context, "agent lookup failed");
+    error(StatusCode::INTERNAL_SERVER_ERROR, "agent_profile_error")
 }
 
 /// Map a session failure to the matching HTTP status and stable reason.
@@ -40,7 +40,7 @@ pub fn session_error(err: &SessionError) -> Response {
     }
 }
 
-/// A tool set could not be assembled for the app.
+/// A tool set could not be assembled for the agent.
 pub fn tools_error(err: &str) -> Response {
     tracing::error!(err = %err, "tool binding failed");
     error(StatusCode::INTERNAL_SERVER_ERROR, "tools_error")
@@ -83,12 +83,12 @@ mod tests {
 
     #[tokio::test]
     async fn internal_error_text_is_not_exposed() {
-        let (status, reason) = status_and_reason(app_error(
-            &AppError::Storage("secret path: /etc/passwd".into()),
+        let (status, reason) = status_and_reason(agent_error(
+            &ProfileError::Storage("secret path: /etc/passwd".into()),
             "test",
         ))
         .await;
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
-        assert_eq!(reason, "apps_file_error");
+        assert_eq!(reason, "agent_profile_error");
     }
 }

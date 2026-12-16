@@ -848,11 +848,11 @@ async fn initialize_advertises_minimal_capabilities() {
             // Protocol version 1.
             assert_eq!(init.protocol_version, ProtocolVersion::V1);
 
-            // loadSession/session/list are advertised; promptCapabilities all false.
+            // loadSession/session/list are advertised; images enabled, others false.
             let caps = &init.agent_capabilities;
             assert!(caps.load_session, "loadSession must be true");
             assert!(caps.session_capabilities.list.is_some());
-            assert!(!caps.prompt_capabilities.image);
+            assert!(caps.prompt_capabilities.image);
             assert!(!caps.prompt_capabilities.audio);
             assert!(!caps.prompt_capabilities.embedded_context);
 

@@ -737,9 +737,12 @@ function handleUpdate(params) {
       // request itself. Recording it here lets us title restored sessions.
       const c = u.content;
       const t = c && c.type === "text" ? c.text : "";
-      if (!t) break;
+      if (!t && !(Array.isArray(c) ? c : [c]).some((b) => b && b.type === "image" && b.uri)) break;
       const follow = isNearBottom();
-      addMsg("user", t, s);
+      if (t) addMsg("user", t, s);
+      for (const b of (Array.isArray(c) ? c : [c])) {
+        if (b && b.type === "image" && b.uri) addImageMsg("user", b.uri, s);
+      }
       if (follow) scrollToBottom();
       break;
     }
@@ -767,7 +770,8 @@ function handleUpdate(params) {
     case "agent_message_chunk": {
       const c = u.content;
       const t = c && c.type === "text" ? c.text : "";
-      if (!t) break;
+      const imageBlocks = (Array.isArray(c) ? c : [c]).filter((b) => b && b.type === "image" && b.uri);
+      if (!t && !imageBlocks.length) break;
       collapseThoughts(s);
       const key = u.messageId || "assistant";
       let seg = s.assistantEls.get(key);
@@ -778,6 +782,14 @@ function handleUpdate(params) {
         s.assistantEls.set(key, seg);
       }
       seg._raw += t;
+      for (const b of imageBlocks) {
+        const img = document.createElement("img");
+        img.src = b.uri;
+        img.alt = "image";
+        img.style.maxWidth = "320px";
+        img.style.borderRadius = "8px";
+        seg.appendChild(img);
+      }
       s.lastAssistantEl = seg;
       queueAssistantRender(seg);
       break;
@@ -1206,10 +1218,16 @@ async function openConnection(reuse) {
 
 // ---- sending turns -------------------------------------------------------
 function promptOnce(text, sid) {
-  return request("session/prompt", {
-    sessionId: sid,
-    prompt: [{ type: "text", text }],
-  });
+  const prompt = [{ type: "text", text }];
+  const imageUrl = $("imageUrl");
+  const url = imageUrl ? imageUrl.value.trim() : "";
+  if (url) {
+    // ACP image blocks carry base64 in `data`; our engine treats `uri` as the
+    // authoritative image address and ignores `data`.
+    prompt.push({ type: "image", data: "AA==", mimeType: "image/png", uri: url });
+    imageUrl.value = "";
+  }
+  return request("session/prompt", { sessionId: sid, prompt });
 }
 async function send() {
   const text = $("input").value.trim();

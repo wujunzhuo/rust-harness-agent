@@ -245,6 +245,7 @@ mod tests {
                 role: Role::User,
                 turn_id: 1,
                 content: content.into(),
+                images: Vec::new(),
                 tool_calls: Vec::new(),
                 tool_call_id: None,
                 tool_name: None,

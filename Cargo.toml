@@ -12,6 +12,11 @@ license = "Apache-2.0"
 default = ["demo"]
 demo = []
 
+[[bin]]
+name = "web-demo"
+path = "src/bin/web-demo.rs"
+required-features = ["demo"]
+
 [dependencies]
 # Async trait objects for the Tool trait (object-safe async fn).
 async-trait = "0.1"

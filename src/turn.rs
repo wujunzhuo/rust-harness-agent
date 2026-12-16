@@ -29,7 +29,7 @@ use agent_client_protocol::v1::schema::{
 };
 
 use crate::agent::BoundApp;
-use crate::context::{ChatMessage, ToolCallRequest};
+use crate::context::{ChatMessage, ImageRef, ToolCallRequest};
 use crate::error::AgentError;
 use crate::llm::{LlmDelta, validate_completion};
 use crate::llm_token::LlmTokenCounter;
@@ -160,6 +160,7 @@ pub async fn run_turn(
     subject_id: &str,
     session_id: &str,
     user_text: &str,
+    images: Vec<ImageRef>,
     bound: &BoundApp,
     turn_id: u64,
     token: CancellationToken,
@@ -182,7 +183,7 @@ pub async fn run_turn(
             subject_id,
             session_id,
             turn_id,
-            counted(ChatMessage::user(user_text), &counter),
+            counted(ChatMessage::user(user_text).with_images(images), &counter),
             request_model.clone(),
         )
         .await?;

@@ -355,20 +355,43 @@ fn classify_transport(err: reqwest::Error) -> AgentError {
 // Request serialization
 // ---------------------------------------------------------------------------
 
+/// Build the OpenAI `content` field. Text-only messages stay strings; images
+/// are appended as standard `image_url` parts pointing at their URLs.
+fn wire_content(msg: &ChatMessage) -> Value {
+    if msg.images.is_empty() {
+        return json!(msg.content);
+    }
+    let mut parts = Vec::new();
+    if !msg.content.is_empty() {
+        parts.push(json!({ "type": "text", "text": msg.content }));
+    }
+    for image in &msg.images {
+        parts.push(json!({
+            "type": "image_url",
+            "image_url": { "url": image.url },
+        }));
+    }
+    json!(parts)
+}
+
 /// Map one internal message onto the OpenAI chat-completions wire format.
 pub fn message_to_wire(msg: &ChatMessage) -> Value {
     match msg.role {
-        Role::System => json!({ "role": "system", "content": msg.content }),
-        Role::Developer => json!({ "role": "developer", "content": msg.content }),
-        Role::User => json!({ "role": "user", "content": msg.content }),
+        Role::System => json!({ "role": "system", "content": wire_content(msg) }),
+        Role::Developer => json!({ "role": "developer", "content": wire_content(msg) }),
+        Role::User => json!({ "role": "user", "content": wire_content(msg) }),
         Role::Assistant => {
             if msg.tool_calls.is_empty() {
-                json!({ "role": "assistant", "content": msg.content })
+                json!({ "role": "assistant", "content": wire_content(msg) })
             } else {
                 json!({
                     "role": "assistant",
                     // OpenAI expects null content when only tool calls.
-                    "content": if msg.content.is_empty() { Value::Null } else { json!(msg.content) },
+                    "content": if msg.content.is_empty() && msg.images.is_empty() {
+                        Value::Null
+                    } else {
+                        wire_content(msg)
+                    },
                     "tool_calls": msg.tool_calls.iter().map(|call| json!({
                         "id": call.id,
                         "type": "function",
@@ -383,7 +406,7 @@ pub fn message_to_wire(msg: &ChatMessage) -> Value {
         Role::Tool => json!({
             "role": "tool",
             "tool_call_id": msg.tool_call_id,
-            "content": msg.content,
+            "content": wire_content(msg),
         }),
     }
 }
@@ -977,6 +1000,24 @@ mod tests {
         assert_eq!(value["messages"].as_array().unwrap().len(), 3);
         assert_eq!(value["messages"][1]["content"], json!("hello"));
         assert_eq!(value["tools"][0]["function"]["name"], json!("bash"));
+    }
+
+    #[test]
+    fn message_to_wire_emits_image_url_parts() {
+        let message =
+            crate::context::ChatMessage::user("look").with_images(vec![crate::context::ImageRef {
+                url: "https://img.example/a.png".into(),
+                mime: "image/png".into(),
+            }]);
+        let wire = message_to_wire(&message);
+        assert_eq!(wire["role"], json!("user"));
+        assert_eq!(wire["content"][0]["type"], json!("text"));
+        assert_eq!(wire["content"][0]["text"], json!("look"));
+        assert_eq!(wire["content"][1]["type"], json!("image_url"));
+        assert_eq!(
+            wire["content"][1]["image_url"]["url"],
+            json!("https://img.example/a.png")
+        );
     }
 
     #[tokio::test]

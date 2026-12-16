@@ -24,8 +24,9 @@
 - `GET /api/app`：Bearer JWT 返回 app 表里的请求模型名、`contextModelWindow`（NULL 表示自动发现）和 `contextMaxOutputTokens`，供页面标题栏展示
 - `POST /api/v1/chat/completions`：OpenAI 兼容的无状态透传代理，Bearer JWT 选择 app；请求体原样转发（仅在缺少 `model` 时补上服务端记录的值），响应含 SSE 原样回传，不写库
 
-Python 服务 `web/serve.py` 对外暴露同源的 `/api/config`（返回 wsUrl）、
-`/api/access_token`、`/api/app` 与 `/api/v1/chat/completions`；后三者转发到 agent API 服务，浏览器不需要任何凭证。
+浏览器 demo 由 `web-demo` bin 提供（无 Python 依赖）：静态页面、同源的 `/api/config`
+（返回 wsUrl）、`/api/access_token`、`/api/app` 与 `/api/v1/chat/completions`，以及 ACP
+端点都在同一个进程里。app-key 只留在该进程，浏览器通过 cookie subject 换取短期 JWT。
 
 ## 功能
 
@@ -35,7 +36,8 @@ Python 服务 `web/serve.py` 对外暴露同源的 `/api/config`（返回 wsUrl�
 - 上下文：精确 token 计数，超预算时依次省略旧工具结果、摘要压缩、硬裁剪
 - 内置 `bash` 工具，同一消息里的多个工具调用并行执行
 - 前端多会话分 pane 渲染；会话标题由一次补全生成并只存本地，空会话显示「新会话」
-- 页面自动使用 Python 返回的 wsUrl 连接，失败每 5 秒重连
+- 页面自动使用 `/api/config` 返回的 wsUrl 连接，失败每 5 秒重连
+- 可在输入框填图片 URL，以 ACP image block 发给模型；URL 存入事件日志并在回放时渲染
 - 最新回复下方显示 provider 报告的 model 与 token 用量（标准 ACP `usage` 字段；provider 未返回则不显示）
 
 ## 配置与运行
@@ -43,7 +45,8 @@ Python 服务 `web/serve.py` 对外暴露同源的 `/api/config`（返回 wsUrl�
 ```bash
 cp config.example.yaml config.yaml
 cargo run -- serve
-python3 web/serve.py --app-key <API key>
+# 另一个终端（同一个 dbPath；app-key 由 create-app 生成）
+cargo run --bin web-demo -- --app-key <API key> --db-path <dbPath>
 ```
 
 创建 app 使用 `create-app` 子命令

@@ -14,7 +14,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::context::{Role, ToolCallRequest};
+use crate::context::{ImageRef, Role, ToolCallRequest};
 
 pub fn now_millis() -> i64 {
     SystemTime::now()
@@ -155,6 +155,8 @@ pub struct MessageData {
     pub role: Role,
     pub turn_id: u64,
     pub content: String,
+    #[serde(default)]
+    pub images: Vec<ImageRef>,
     #[serde(default)]
     pub tool_calls: Vec<ToolCallRequest>,
     #[serde(default)]

@@ -108,7 +108,7 @@ struct AppInfoResponse {
 
 /// Return the app's configured model and context budgets. The JWT selects the
 /// app; nothing is discovered or persisted here.
-async fn app_info(State(state): State<ApiState>, headers: HeaderMap) -> Response {
+pub async fn app_info(State(state): State<ApiState>, headers: HeaderMap) -> Response {
     let access_token = match bearer_token(&headers) {
         Some(token) => token,
         None => return error(StatusCode::UNAUTHORIZED, "missing_access_token"),
@@ -201,7 +201,7 @@ fn bearer_token(headers: &HeaderMap) -> Option<&str> {
 /// The caller's JWT is used only to resolve the app and its provider config;
 /// the provider receives the app's API key, never the caller's token. Nothing
 /// is persisted: the demo uses the reply as a local session title.
-async fn chat_completion(
+pub async fn chat_completion(
     State(state): State<ApiState>,
     headers: HeaderMap,
     body: Bytes,

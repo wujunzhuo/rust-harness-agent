@@ -29,7 +29,7 @@ use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
     AgentCapabilities, AuthMethod, AuthMethodAgent, AuthMethodId, AuthenticateRequest,
     AuthenticateResponse, CancelNotification, Content, ContentBlock, ContentChunk,
-    DeleteSessionRequest, DeleteSessionResponse, Implementation, InitializeRequest,
+    DeleteSessionRequest, DeleteSessionResponse, ImageContent, Implementation, InitializeRequest,
     InitializeResponse, ListSessionsRequest, ListSessionsResponse, LoadSessionRequest,
     LoadSessionResponse, MessageId, NewSessionRequest, NewSessionResponse, PromptCapabilities,
     PromptRequest, PromptResponse, SessionCapabilities, SessionDeleteCapabilities, SessionId,
@@ -48,7 +48,7 @@ use crate::app::{LoadedApp, load_by_id};
 use crate::app_store::AppResolver;
 use crate::auth::{AuthContext, TokenVerifier};
 use crate::config::{AppConfig, ServerLimits};
-use crate::context::{ChatMessage, Role};
+use crate::context::{ChatMessage, ImageRef, Role};
 use crate::error::AgentError;
 use crate::execution::{ExecutionBackend, SubprocessBackend};
 use crate::llm::LlmClient;
@@ -342,12 +342,38 @@ fn replay_history(cx: &ConnectionTo<Client>, session_id: &SessionId, history: &[
         ContentChunk::new(ContentBlock::Text(TextContent::new(text)))
             .message_id(MessageId::from(Uuid::now_v7().simple().to_string()))
     };
+    let image_blocks = |msg: &ChatMessage| -> Vec<ContentBlock> {
+        msg.images
+            .iter()
+            .map(|image| {
+                ContentBlock::Image(
+                    ImageContent::new("AA==", image.mime.clone()).uri(image.url.clone()),
+                )
+            })
+            .collect()
+    };
     for msg in history {
         match msg.role {
-            Role::User => send(SessionUpdate::UserMessageChunk(chunk(&msg.content))),
+            Role::User => {
+                if !msg.content.is_empty() {
+                    send(SessionUpdate::UserMessageChunk(chunk(&msg.content)));
+                }
+                for block in image_blocks(msg) {
+                    send(SessionUpdate::UserMessageChunk(
+                        ContentChunk::new(block)
+                            .message_id(MessageId::from(Uuid::now_v7().simple().to_string())),
+                    ));
+                }
+            }
             Role::Assistant => {
                 if !msg.content.is_empty() {
                     send(SessionUpdate::AgentMessageChunk(chunk(&msg.content)));
+                }
+                for block in image_blocks(msg) {
+                    send(SessionUpdate::AgentMessageChunk(
+                        ContentChunk::new(block)
+                            .message_id(MessageId::from(Uuid::now_v7().simple().to_string())),
+                    ));
                 }
                 for call in &msg.tool_calls {
                     let raw_input = serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
@@ -451,7 +477,7 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
                     )
                     .prompt_capabilities(
                         PromptCapabilities::new()
-                            .image(false)
+                            .image(true)
                             .audio(false)
                             .embedded_context(false),
                     );
@@ -782,7 +808,7 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
                     );
                     return Ok(());
                 };
-                let text = extract_prompt_text(&req.prompt);
+                let (text, images) = extract_prompt_content(&req.prompt);
                 if text.trim().is_empty() {
                     let _ = responder.respond_with_error(AgentError::EmptyPrompt.into());
                     return Ok(());
@@ -848,6 +874,7 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
                         &task_subject_id,
                         &task_session_id,
                         &text,
+                        images.clone(),
                         &task_bound,
                         task_turn.turn_id(),
                         task_token,
@@ -961,17 +988,34 @@ pub fn build_agent(server: ServerCtx) -> impl ConnectTo<Client> {
         )
 }
 
-/// Concatenate the text blocks of a prompt (images/audio/embedded resources
-/// are not advertised capabilities, so anything else is ignored).
-fn extract_prompt_text(blocks: &[ContentBlock]) -> String {
-    blocks
+/// Split a prompt into text and image references. ACP image blocks carry
+/// base64 in `data`; we treat `uri` as authoritative and ignore `data`.
+fn extract_prompt_content(blocks: &[ContentBlock]) -> (String, Vec<ImageRef>) {
+    let text = blocks
         .iter()
         .filter_map(|block| match block {
             ContentBlock::Text(text) => Some(text.text.as_str()),
             _ => None,
         })
         .collect::<Vec<_>>()
-        .join("\n")
+        .join("\n");
+    let images = blocks
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Image(image) => {
+                let url = image.uri.as_ref()?;
+                if url.is_empty() {
+                    return None;
+                }
+                Some(ImageRef {
+                    url: url.clone(),
+                    mime: image.mime_type.clone(),
+                })
+            }
+            _ => None,
+        })
+        .collect();
+    (text, images)
 }
 
 #[cfg(test)]
@@ -1022,11 +1066,11 @@ mod tests {
             ContentBlock::Text(TextContent::new("hello")),
             ContentBlock::Text(TextContent::new("world")),
         ];
-        assert_eq!(extract_prompt_text(&blocks), "hello\nworld");
+        assert_eq!(extract_prompt_content(&blocks).0, "hello\nworld");
     }
 
     #[test]
     fn empty_prompt_has_no_text() {
-        assert_eq!(extract_prompt_text(&[]), "");
+        assert_eq!(extract_prompt_content(&[]).0, "");
     }
 }

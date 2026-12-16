@@ -92,6 +92,15 @@ pub struct ToolCallRequest {
     pub arguments: String,
 }
 
+/// A reference to an image the model should see. The URL is authoritative;
+/// callers send ACP `ImageContent.data` as a placeholder and put the real
+/// address in `uri`, so no image bytes are stored or forwarded by the engine.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageRef {
+    pub url: String,
+    pub mime: String,
+}
+
 /// One message in a session's history.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ChatMessage {
@@ -110,6 +119,9 @@ pub struct ChatMessage {
     pub tokenizer: Option<TokenizerKind>,
     pub role: Role,
     pub content: String,
+    /// Images referenced by this message, carried as URLs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<ImageRef>,
     /// Assistant messages only: tool calls requested by the model.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tool_calls: Vec<ToolCallRequest>,
@@ -130,10 +142,17 @@ impl ChatMessage {
             tokenizer: None,
             role,
             content,
+            images: Vec::new(),
             tool_calls: Vec::new(),
             tool_call_id: None,
             tool_name: None,
         }
+    }
+
+    /// Attach image references to this message (URLs only, no bytes).
+    pub fn with_images(mut self, images: Vec<ImageRef>) -> Self {
+        self.images = images;
+        self
     }
 
     pub fn system(content: impl Into<String>) -> Self {

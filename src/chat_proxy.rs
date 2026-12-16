@@ -12,7 +12,7 @@ use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode, header};
-use axum::response::{IntoResponse, Response};
+use axum::response::Response;
 use axum::routing::post;
 use serde_json::{Value, json};
 
@@ -21,6 +21,7 @@ use crate::app::load_by_id;
 use crate::app_store::AppResolver;
 use crate::auth::{AuthContext, TokenVerifier};
 use crate::config::ServerLimits;
+use crate::http_error::{app_error, error};
 use crate::model_limits::DefaultModelLimits;
 
 /// Bounds the wait for the provider's response headers. The body streams.
@@ -47,10 +48,6 @@ pub fn router(state: ChatProxyState) -> Router {
     Router::new()
         .route("/api/v1/chat/completions", post(chat_completion))
         .with_state(state)
-}
-
-fn error(status: StatusCode, reason: &'static str) -> Response {
-    (status, axum::Json(json!({ "error": reason }))).into_response()
 }
 
 fn bearer_token(headers: &HeaderMap) -> Option<&str> {
@@ -87,10 +84,7 @@ pub async fn chat_completion(
     {
         Ok(Some(app)) => app,
         Ok(None) => return error(StatusCode::UNAUTHORIZED, "unknown_app"),
-        Err(err) => {
-            tracing::error!(err = %err, "app lookup failed during chat completion");
-            return error(StatusCode::INTERNAL_SERVER_ERROR, "apps_file_error");
-        }
+        Err(err) => return app_error(&err, "chat_completion"),
     };
 
     let body = match serde_json::from_slice::<Value>(&body) {

@@ -22,13 +22,13 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 
 use crate::agent::ServerCtx;
 use crate::app::{load_by_api_key, load_by_id};
 use crate::app_store::{AppResolver, AppStore};
 use crate::auth::{AuthContext, TokenVerifier, issue_access_token};
 use crate::config::ServerLimits;
+use crate::http_error::{app_error, error};
 use crate::model_limits::DefaultModelLimits;
 
 /// Maximum length of the opaque subject supplied by the tenant server.
@@ -84,10 +84,6 @@ struct IssueResponse {
     expires_at: i64,
 }
 
-fn error(status: StatusCode, reason: &'static str) -> Response {
-    (status, Json(json!({ "error": reason }))).into_response()
-}
-
 /// Configuration stored on the app row, for the browser header. These are the
 /// *request* settings, not the model a provider may report on a response.
 #[derive(Debug, Serialize)]
@@ -122,10 +118,7 @@ pub async fn app_info(State(state): State<ApiState>, headers: HeaderMap) -> Resp
     {
         Ok(Some(app)) => app,
         Ok(None) => return error(StatusCode::UNAUTHORIZED, "unknown_app"),
-        Err(err) => {
-            tracing::error!(err = %err, "app lookup failed during app info");
-            return error(StatusCode::INTERNAL_SERVER_ERROR, "apps_file_error");
-        }
+        Err(err) => return app_error(&err, "app_info"),
     };
     Json(AppInfoResponse {
         app_id: app.id,
@@ -158,10 +151,7 @@ async fn access_token(State(state): State<ApiState>, Json(body): Json<IssueReque
     {
         Ok(Some(app)) => app,
         Ok(None) => return error(StatusCode::UNAUTHORIZED, "invalid_app_key"),
-        Err(err) => {
-            tracing::error!(err = %err, "app lookup failed during access_token issue");
-            return error(StatusCode::INTERNAL_SERVER_ERROR, "apps_file_error");
-        }
+        Err(err) => return app_error(&err, "access_token"),
     };
     let issued = match issue_access_token(signing_secret, state.jwt_ttl, &app.id, &body.subject) {
         Ok(issued) => issued,

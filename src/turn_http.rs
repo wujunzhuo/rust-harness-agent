@@ -9,16 +9,26 @@
 //! claims the session, runs one turn and closes. No cross-request state is
 //! required, which suits serverless deployments. The session belongs to the
 //! JWT's `(app_id, sub)`; a foreign `X-Session-Id` is rejected.
+//!
+//! Error semantics (JSON `{ "error": reason }`, reasons match the ACP
+//! taxonomy in `error.rs`):
+//! - `400 invalid_request` / `empty_prompt` / `unsupported_protocol`: bad input
+//! - `401 missing_access_token` / `invalid_access_token` / `unknown_app`
+//! - `404 session_not_found`: the id does not exist for this `(app_id, sub)`
+//! - `409 session_in_use` / `turn_in_progress`: concurrent use of a session
+//! - `500 apps_file_error` / `storage_error` / `tools_error`: server-side faults
+//!
+//! Once the SSE response has started, a turn failure is reported in-band as
+//! `e: { "reason": ... }` followed by `h: error` and `p: finish`.
 
 use std::sync::Arc;
 
 use agent_client_protocol::v1::schema::{ContentBlock, SessionUpdate};
-use axum::Json;
 use axum::Router;
 use axum::body::Body;
 use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
-use axum::response::{IntoResponse, Response};
+use axum::response::Response;
 use axum::routing::post;
 use bytes::Bytes;
 use futures::stream::unfold;
@@ -31,6 +41,7 @@ use crate::app::load_by_id;
 use crate::auth::AuthContext;
 use crate::config::ServerLimits;
 use crate::context::ImageRef;
+use crate::http_error::{app_error, error, session_error, tools_error};
 use crate::model_limits::DefaultModelLimits;
 use crate::turn::{TurnNotifier, run_turn};
 
@@ -46,6 +57,7 @@ const PREFIX_TOOL_RESULT: &str = "r: ";
 const PREFIX_USAGE: &str = "u: ";
 const PREFIX_FINISH_REASON: &str = "h: ";
 const PREFIX_FINISH: &str = "p: ";
+const PREFIX_ERROR: &str = "e: ";
 
 #[derive(Clone)]
 pub struct TurnHttpState {
@@ -67,10 +79,6 @@ struct TurnRequest {
     developer_prompt: Option<String>,
     #[serde(default)]
     images: Vec<ImageRef>,
-}
-
-fn error(status: StatusCode, reason: &str) -> Response {
-    (status, Json(json!({ "error": reason }))).into_response()
 }
 
 fn line(prefix: &str, payload: &str) -> Bytes {
@@ -145,11 +153,7 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
         .filter(|t| !t.is_empty())
 }
 
-async fn turn(
-    State(state): State<TurnHttpState>,
-    headers: HeaderMap,
-    Json(body): Json<TurnRequest>,
-) -> Response {
+async fn turn(State(state): State<TurnHttpState>, headers: HeaderMap, body: Bytes) -> Response {
     if headers
         .get(PROTOCOL_HEADER)
         .and_then(|v| v.to_str().ok())
@@ -158,6 +162,13 @@ async fn turn(
     {
         return error(StatusCode::BAD_REQUEST, "unsupported_protocol");
     }
+    let body: TurnRequest = match serde_json::from_slice(&body) {
+        Ok(body) => body,
+        Err(err) => {
+            tracing::warn!(err = %err, "invalid turn request body");
+            return error(StatusCode::BAD_REQUEST, "invalid_request");
+        }
+    };
     if body.prompt.trim().is_empty() {
         return error(StatusCode::BAD_REQUEST, "empty_prompt");
     }
@@ -183,7 +194,7 @@ async fn turn(
     {
         Ok(Some(app)) => app,
         Ok(None) => return error(StatusCode::UNAUTHORIZED, "unknown_app"),
-        Err(err) => return error(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
+        Err(err) => return app_error(&err, "turn"),
     };
 
     // Per-request prompt overrides. Developer text is folded into the system
@@ -202,17 +213,16 @@ async fn turn(
         Some(id) if !id.is_empty() => id.to_string(),
         _ => match state.ctx.sessions.create(&app_id, &subject).await {
             Ok(id) => id,
-            Err(err) => return error(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
+            Err(err) => return session_error(&err),
         },
     };
-    if state
+    if let Err(err) = state
         .ctx
         .sessions
         .claim_session(&app_id, &subject, &session_id, &subject)
         .await
-        .is_err()
     {
-        return error(StatusCode::FORBIDDEN, "session_not_owned");
+        return session_error(&err);
     }
     let turn_handle = match state
         .ctx
@@ -221,7 +231,7 @@ async fn turn(
         .await
     {
         Ok(handle) => handle,
-        Err(err) => return error(StatusCode::CONFLICT, &err.to_string()),
+        Err(err) => return session_error(&err),
     };
 
     let bound = match BoundApp::from_loaded(
@@ -235,7 +245,7 @@ async fn turn(
     .await
     {
         Ok(bound) => bound,
-        Err(err) => return error(StatusCode::INTERNAL_SERVER_ERROR, &err),
+        Err(err) => return tools_error(&err),
     };
 
     let (tx, rx) = mpsc::unbounded_channel::<Bytes>();
@@ -272,20 +282,27 @@ async fn turn(
             .sessions
             .end_turn(&run_app, &run_sub, &run_sid, &turn_handle)
             .await;
-        if let Ok(result) = result {
-            if let Some(usage) = result.usage {
-                let payload = json!({
-                    "prompt_tokens": usage.input_tokens,
-                    "completion_tokens": usage.output_tokens,
-                    "total_tokens": usage.total_tokens,
-                });
-                let _ = final_tx.send(line_json(PREFIX_USAGE, &payload));
+        match result {
+            Ok(result) => {
+                if let Some(usage) = result.usage {
+                    let payload = json!({
+                        "prompt_tokens": usage.input_tokens,
+                        "completion_tokens": usage.output_tokens,
+                        "total_tokens": usage.total_tokens,
+                    });
+                    let _ = final_tx.send(line_json(PREFIX_USAGE, &payload));
+                }
+                let stop = serde_json::to_value(result.outcome.to_stop_reason())
+                    .ok()
+                    .and_then(|value| value.as_str().map(str::to_string))
+                    .unwrap_or_else(|| "end_turn".into());
+                let _ = final_tx.send(line(PREFIX_FINISH_REASON, &stop));
             }
-            let stop = serde_json::to_value(result.outcome.to_stop_reason())
-                .ok()
-                .and_then(|value| value.as_str().map(str::to_string))
-                .unwrap_or_else(|| "end_turn".into());
-            let _ = final_tx.send(line(PREFIX_FINISH_REASON, &stop));
+            Err(err) => {
+                tracing::error!(err = %err, "turn failed");
+                let _ = final_tx.send(line_json(PREFIX_ERROR, &json!({ "reason": err.reason() })));
+                let _ = final_tx.send(line(PREFIX_FINISH_REASON, "error"));
+            }
         }
         let _ = final_tx.send(line(PREFIX_FINISH, "finish"));
     });
@@ -332,6 +349,14 @@ mod tests {
             text(SessionUpdate::AgentThoughtChunk(content)),
             "g: hello\n\n"
         );
+    }
+
+    #[test]
+    fn maps_turn_failure_event() {
+        let line =
+            String::from_utf8(line_json(PREFIX_ERROR, &json!({ "reason": "llm_error" })).to_vec())
+                .unwrap();
+        assert_eq!(line, "e: {\"reason\":\"llm_error\"}\n\n");
     }
 
     #[test]

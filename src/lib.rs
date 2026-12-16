@@ -17,6 +17,7 @@ pub mod config;
 pub mod context;
 pub mod error;
 pub mod execution;
+pub mod http_error;
 pub mod llm;
 pub mod llm_token;
 pub mod mcp;

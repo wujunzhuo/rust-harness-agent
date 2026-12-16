@@ -9,11 +9,14 @@
 //! one learns the other's id; the claim is released when that connection
 //! terminates.
 //!
-//! History and the compression checkpoint live in SQLite and are read on every
-//! access — there is no in-memory history cache. The only process-local state
-//! is live turn handles (a cancellation token cannot be persisted). Tools get
-//! their own temporary directories per call; sessions own no filesystem.
-//! A session therefore survives both disconnects and process restarts.
+//! History and the compression checkpoint live in the store and are read on
+//! every access — there is no in-memory history cache. A turn's snapshot seeks
+//! to the newest checkpoint with a bounded backward scan and only loads the
+//! events after it, so long sessions never replay the whole event log. The only
+//! process-local state is live turn handles (a cancellation token cannot be
+//! persisted). Tools get their own temporary directories per call; sessions own
+//! no filesystem. A session therefore survives both disconnects and process
+//! restarts.
 //!
 //! This registry deliberately has no expiry/GC policy. A real deployment can
 //! back the store with Redis and let its own key TTL reclaim idle sessions;
@@ -315,16 +318,57 @@ impl SessionRegistry {
         subject_id: &str,
         session_id: &str,
     ) -> Option<(Vec<ChatMessage>, Option<SummaryCheckpoint>)> {
-        let history = self
-            .store_for(app_id)
-            .load_message_history(app_id, subject_id, session_id, None, usize::MAX)
+        let store = self.store_for(app_id);
+        let latest = store.version(app_id, subject_id, session_id).await.ok()?;
+
+        // Find the newest checkpoint by scanning bounded windows backwards from
+        // the tail. Compaction writes checkpoints periodically, so the usual
+        // case is one small read. A session with no checkpoint costs one window
+        // per CHECKPOINT_SCAN_WINDOW events instead of one unbounded full-log
+        // read on every turn.
+        const CHECKPOINT_SCAN_WINDOW: u64 = 256;
+        let mut end = latest;
+        let mut checkpoint_event: Option<StoredMessage> = None;
+        loop {
+            let start = end.saturating_sub(CHECKPOINT_SCAN_WINDOW);
+            let window = store
+                .load_message_history(
+                    app_id,
+                    subject_id,
+                    session_id,
+                    Some(start),
+                    (end - start) as usize,
+                )
+                .await
+                .ok()?;
+            if let Some(event) = window
+                .iter()
+                .rev()
+                .find(|event| event.kind == MessageKind::Checkpoint)
+            {
+                checkpoint_event = Some(event.clone());
+                break;
+            }
+            if start == 0 {
+                break;
+            }
+            end = start;
+        }
+
+        let checkpoint = checkpoint_event
+            .as_ref()
+            .and_then(|event| serde_json::from_str::<SummaryCheckpoint>(&event.data.content).ok());
+        // Everything up to the checkpoint is already covered by its summary.
+        let history = store
+            .load_message_history(
+                app_id,
+                subject_id,
+                session_id,
+                checkpoint_event.as_ref().map(|event| event.seq),
+                usize::MAX,
+            )
             .await
             .ok()?;
-        let checkpoint = history
-            .iter()
-            .rev()
-            .find(|event| event.kind == MessageKind::Checkpoint)
-            .and_then(|event| serde_json::from_str::<SummaryCheckpoint>(&event.data.content).ok());
         let mut messages = decode_messages(history)?;
 
         let key = key(app_id, subject_id, session_id);
@@ -745,6 +789,131 @@ mod tests {
             Err(SessionError::NotFound(id.clone()))
         );
         assert!(registry.history("app-a", "s1", &id).await.is_some());
+    }
+
+    /// Store wrapper that records `after_seq` for each history read so tests
+    /// can assert that `snapshot()` seeks to the checkpoint instead of reading
+    /// the whole event log on every turn.
+    #[derive(Clone, Default)]
+    struct RecordingStore {
+        inner: Arc<MemorySessionStore>,
+        reads: Arc<std::sync::Mutex<Vec<Option<u64>>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl SessionStore for RecordingStore {
+        async fn create_session(
+            &self,
+            app: &str,
+            subject: &str,
+            session: &str,
+        ) -> crate::store::Result<()> {
+            self.inner.create_session(app, subject, session).await
+        }
+        async fn list_sessions(
+            &self,
+            app: &str,
+            subject: &str,
+            after: Option<&str>,
+            limit: usize,
+        ) -> crate::store::Result<Vec<SessionMeta>> {
+            self.inner.list_sessions(app, subject, after, limit).await
+        }
+        async fn delete_session(
+            &self,
+            app: &str,
+            subject: &str,
+            session: &str,
+        ) -> crate::store::Result<bool> {
+            self.inner.delete_session(app, subject, session).await
+        }
+        async fn version(
+            &self,
+            app: &str,
+            subject: &str,
+            session: &str,
+        ) -> crate::store::Result<u64> {
+            self.inner.version(app, subject, session).await
+        }
+        async fn append_message(
+            &self,
+            app: &str,
+            subject: &str,
+            session: &str,
+            expected_version: Option<u64>,
+            message: &StoredMessage,
+        ) -> crate::store::Result<u64> {
+            self.inner
+                .append_message(app, subject, session, expected_version, message)
+                .await
+        }
+        async fn load_message_history(
+            &self,
+            app: &str,
+            subject: &str,
+            session: &str,
+            after_seq: Option<u64>,
+            limit: usize,
+        ) -> crate::store::Result<Vec<StoredMessage>> {
+            self.reads.lock().unwrap().push(after_seq);
+            self.inner
+                .load_message_history(app, subject, session, after_seq, limit)
+                .await
+        }
+    }
+
+    #[tokio::test]
+    async fn snapshot_reads_only_events_after_the_latest_checkpoint() {
+        let store = RecordingStore::default();
+        let registry = SessionRegistry::with_store(Arc::new(store.clone()));
+        registry.set_persistent_session(APP, true);
+        let id = registry.create(APP, SUBJECT).await.unwrap();
+
+        for i in 0..300 {
+            registry
+                .append(
+                    APP,
+                    SUBJECT,
+                    &id,
+                    1,
+                    ChatMessage::user(format!("before-{i}")),
+                )
+                .await
+                .unwrap();
+        }
+        registry
+            .set_checkpoint(
+                APP,
+                SUBJECT,
+                &id,
+                SummaryCheckpoint {
+                    covered_messages: 300,
+                    summary: "earlier".into(),
+                    turn_id: 1,
+                },
+            )
+            .await
+            .unwrap();
+        for text in ["after-1", "after-2"] {
+            registry
+                .append(APP, SUBJECT, &id, 2, ChatMessage::user(text))
+                .await
+                .unwrap();
+        }
+        store.reads.lock().unwrap().clear();
+
+        let (messages, checkpoint) = registry.snapshot(APP, SUBJECT, &id).await.unwrap();
+        assert_eq!(checkpoint.unwrap().summary, "earlier");
+        let texts: Vec<&str> = messages.iter().map(|m| m.content.as_str()).collect();
+        assert_eq!(texts, vec!["after-1", "after-2"]);
+
+        let reads = store.reads.lock().unwrap();
+        // One bounded window finds the checkpoint; the final read seeks past it.
+        assert!(
+            reads.len() <= 2,
+            "unexpected number of history reads: {reads:?}"
+        );
+        assert!(reads.last().unwrap().is_some_and(|seq| seq >= 300));
     }
 
     #[tokio::test]

@@ -12,6 +12,7 @@ pub mod app_store;
 pub mod auth;
 #[cfg(feature = "demo")]
 pub mod builtin;
+pub mod chat_proxy;
 pub mod config;
 pub mod context;
 pub mod error;

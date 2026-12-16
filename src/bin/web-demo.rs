@@ -22,6 +22,7 @@ use harness_agent::agent::ServerCtx;
 use harness_agent::api::{self, ApiState};
 use harness_agent::app::load_by_api_key;
 use harness_agent::auth::{DEV_JWT_SECRET, issue_access_token};
+use harness_agent::chat_proxy;
 use harness_agent::config::ServerLimits;
 use harness_agent::model_limits::DefaultModelLimits;
 use harness_agent::server::build_router;
@@ -161,7 +162,12 @@ async fn chat(State(state): State<DemoState>, headers: HeaderMap, body: Bytes) -
         Ok(value) => value,
         Err(response) => return response,
     };
-    let response = api::chat_completion(State(state.api.clone()), headers, body).await;
+    let proxy = chat_proxy::ChatProxyState {
+        store: state.api.store.clone(),
+        verifier: state.api.verifier.clone(),
+        http: state.api.http.clone(),
+    };
+    let response = chat_proxy::chat_completion(State(proxy), headers, body).await;
     with_subject_cookie(response, new_cookie)
 }
 

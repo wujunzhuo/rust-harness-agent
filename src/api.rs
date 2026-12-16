@@ -17,13 +17,12 @@ use std::time::Duration;
 
 use axum::Json;
 use axum::Router;
-use axum::body::{Body, Bytes};
 use axum::extract::State;
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::json;
 
 use crate::agent::ServerCtx;
 use crate::app::{load_by_api_key, load_by_id};
@@ -34,10 +33,6 @@ use crate::model_limits::DefaultModelLimits;
 
 /// Maximum length of the opaque subject supplied by the tenant server.
 const MAX_SUBJECT_LEN: usize = 256;
-/// Bounds the wait for the provider's response headers. The response body is
-/// streamed back without buffering or parsing.
-const LLM_DEADLINE: Duration = Duration::from_secs(15);
-
 #[derive(Clone)]
 pub struct ApiState {
     /// App config for already verified tokens. In production this resolves
@@ -74,7 +69,6 @@ pub fn router(state: ApiState) -> Router {
     Router::new()
         .route("/api/access_token", post(access_token))
         .route("/api/app", get(app_info))
-        .route("/api/v1/chat/completions", post(chat_completion))
         .with_state(state)
 }
 
@@ -194,88 +188,4 @@ fn bearer_token(headers: &HeaderMap) -> Option<&str> {
     value
         .strip_prefix("Bearer ")
         .filter(|token| !token.is_empty())
-}
-
-/// Proxy an OpenAI-compatible chat completion to the app's provider.
-///
-/// The caller's JWT is used only to resolve the app and its provider config;
-/// the provider receives the app's API key, never the caller's token. Nothing
-/// is persisted: the demo uses the reply as a local session title.
-pub async fn chat_completion(
-    State(state): State<ApiState>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    let access_token = match bearer_token(&headers) {
-        Some(token) => token,
-        None => return error(StatusCode::UNAUTHORIZED, "missing_access_token"),
-    };
-    let claims = match state.verifier.verify(access_token) {
-        Ok(claims) => claims,
-        Err(_) => return error(StatusCode::UNAUTHORIZED, "invalid_access_token"),
-    };
-    let auth = AuthContext::from_claims(&claims);
-    let app = match load_by_id(
-        state.store.as_ref(),
-        &ServerLimits::default(),
-        &DefaultModelLimits,
-        &auth,
-    )
-    .await
-    {
-        Ok(Some(app)) => app,
-        Ok(None) => return error(StatusCode::UNAUTHORIZED, "unknown_app"),
-        Err(err) => {
-            tracing::error!(err = %err, "app lookup failed during chat completion");
-            return error(StatusCode::INTERNAL_SERVER_ERROR, "apps_file_error");
-        }
-    };
-
-    // The only intervention in the request body: supply the configured model
-    // when the caller did not name one. Messages, tools, streaming options and
-    // unknown provider extensions are passed through untouched.
-    let body = match serde_json::from_slice::<Value>(&body) {
-        Ok(mut value) => {
-            if let Some(object) = value.as_object_mut()
-                && object
-                    .get("model")
-                    .and_then(Value::as_str)
-                    .is_none_or(str::is_empty)
-                && let Some(model) = app.config.llm_model.as_deref()
-            {
-                object.insert("model".to_string(), json!(model));
-            }
-            Bytes::from(serde_json::to_vec(&value).unwrap_or_else(|_| body.to_vec()))
-        }
-        Err(_) => body,
-    };
-
-    let mut request = state
-        .http
-        .post(app.config.chat_completions_url())
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(body);
-    if !app.config.llm_api_key.is_empty() {
-        request = request.bearer_auth(&app.config.llm_api_key);
-    }
-
-    let provider = match tokio::time::timeout(LLM_DEADLINE, request.send()).await {
-        Ok(Ok(response)) => response,
-        Ok(Err(err)) => {
-            tracing::warn!(err = %err, "chat completion proxy request failed");
-            return error(StatusCode::BAD_GATEWAY, "llm_error");
-        }
-        Err(_) => return error(StatusCode::GATEWAY_TIMEOUT, "llm_timeout"),
-    };
-
-    // Relay status, content type and body as-is. In particular an SSE stream
-    // is never parsed or reassembled here, so stream:true works unchanged.
-    let status = provider.status();
-    let content_type = provider.headers().get(header::CONTENT_TYPE).cloned();
-    let mut response = Response::new(Body::from_stream(provider.bytes_stream()));
-    *response.status_mut() = status;
-    if let Some(value) = content_type {
-        response.headers_mut().insert(header::CONTENT_TYPE, value);
-    }
-    response
 }

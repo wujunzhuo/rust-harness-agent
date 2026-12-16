@@ -19,9 +19,12 @@
 //! - `500 apps_file_error` / `storage_error` / `tools_error`: server-side faults
 //!
 //! Once the SSE response has started, a turn failure is reported in-band as
-//! `e: { "reason": ... }` followed by `h: error` and `p: finish`.
+//! `e: { "reason": ... }` followed by `h: error` and `p: finish`. A `: ping`
+//! comment is sent periodically to keep proxies and Safari's fetch stream from
+//! buffering a quiet turn.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use agent_client_protocol::v1::schema::{ContentBlock, SessionUpdate};
 use axum::Router;
@@ -35,6 +38,8 @@ use futures::stream::unfold;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
+use tokio::time::sleep;
+use tokio_util::sync::CancellationToken;
 
 use crate::agent::{BoundApp, ServerCtx};
 use crate::app::load_by_id;
@@ -58,6 +63,8 @@ const PREFIX_USAGE: &str = "u: ";
 const PREFIX_FINISH_REASON: &str = "h: ";
 const PREFIX_FINISH: &str = "p: ";
 const PREFIX_ERROR: &str = "e: ";
+const HEARTBEAT: &[u8] = b": ping\n\n";
+const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
 
 #[derive(Clone)]
 pub struct TurnHttpState {
@@ -262,6 +269,25 @@ async fn turn(State(state): State<TurnHttpState>, headers: HeaderMap, body: Byte
     let run_sid = session_id.clone();
     let run_prompt = body.prompt.clone();
     let run_images = body.images;
+
+    // Keep the stream warm during long, quiet LLM/tool phases. The heartbeat
+    // is an SSE comment, ignored by clients that only understand m/c/g/f/r/u/h/p.
+    let heartbeat = CancellationToken::new();
+    let heartbeat_stop = heartbeat.clone();
+    let heartbeat_tx = final_tx.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = sleep(HEARTBEAT_INTERVAL) => {
+                    if heartbeat_tx.send(Bytes::from_static(HEARTBEAT)).is_err() {
+                        break;
+                    }
+                }
+                _ = heartbeat_stop.cancelled() => break,
+            }
+        }
+    });
+
     tokio::spawn(async move {
         if let Some(model) = bound.state.llm.model() {
             let _ = final_tx.send(line(PREFIX_MODEL, model));
@@ -304,6 +330,7 @@ async fn turn(State(state): State<TurnHttpState>, headers: HeaderMap, body: Byte
                 let _ = final_tx.send(line(PREFIX_FINISH_REASON, "error"));
             }
         }
+        heartbeat.cancel();
         let _ = final_tx.send(line(PREFIX_FINISH, "finish"));
     });
 
@@ -349,6 +376,11 @@ mod tests {
             text(SessionUpdate::AgentThoughtChunk(content)),
             "g: hello\n\n"
         );
+    }
+
+    #[test]
+    fn heartbeat_is_an_sse_comment() {
+        assert_eq!(HEARTBEAT, b": ping\n\n");
     }
 
     #[test]

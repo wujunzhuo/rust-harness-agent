@@ -854,11 +854,14 @@
       if (!text || sending || !token) return;
       $("input").value = "";
       addMessage("user", text);
-      if (!$("title").textContent || $("title").textContent === "New conversation") {
-        const title = text.replace(/\s+/g, " ").slice(0, 32);
-        $("title").textContent = title;
-        sessionStorage.setItem(TITLE_KEY, title);
+      function setTitle(force) {
+        if (force || !$("title").textContent || $("title").textContent === "New conversation") {
+          const title = text.replace(/\s+/g, " ").slice(0, 32);
+          $("title").textContent = title;
+          sessionStorage.setItem(TITLE_KEY, title);
+        }
       }
+      setTitle();
       sending = true;
       $("send").disabled = true; $("cancel").disabled = false;
       controller = new AbortController();
@@ -876,13 +879,25 @@
                      Authorization: "Bearer " + token },
           body: JSON.stringify(body), signal: controller.signal,
         });
+        const headers = { "Content-Type": "application/json", Accept: "text/event-stream",
+                          Authorization: "Bearer " + token };
         if (res.status === 401) {
           await getToken();
+          headers.Authorization = "Bearer " + token;
           res = await fetch("/v1/turn", {
-            method: "POST",
-            headers: { "Content-Type": "application/json", Accept: "text/event-stream",
-                       Authorization: "Bearer " + token },
-            body: JSON.stringify(body), signal: controller.signal,
+            method: "POST", headers, body: JSON.stringify(body), signal: controller.signal,
+          });
+        }
+        if (res.status === 404 || res.status === 403) {
+          // The session was lost (e.g. server restart). Start a new one.
+          sessionStorage.removeItem(SESSION_KEY);
+          sessionStorage.removeItem(TITLE_KEY);
+          threadId = "";
+          $("title").textContent = "New conversation";
+          setTitle(true);
+          res = await fetch("/v1/turn", {
+            method: "POST", headers, body: JSON.stringify({ ...body, threadId: "" }),
+            signal: controller.signal,
           });
         }
         if (!res.ok) {

@@ -1,6 +1,6 @@
 //! HMAC access tokens for the standalone demo only.
 //!
-//! Kept in a separate module so a shim built with `default-features = false`
+//! Compiled only with the `demo` feature, so it can be excluded from a build
 //! does not compile any signing key or HMAC code at all.
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -35,8 +35,8 @@ fn decoding_key(secret: &str) -> Result<DecodingKey, AuthError> {
 }
 
 /// Issue a long-lived access token for `(agent_id, subject)`.
-/// Only compiled for the standalone demo; production tokens come from the
-/// tenant service.
+/// Only compiled for the standalone demo; other tokens come from the configured
+/// configured issuer.
 pub fn issue_access_token(
     secret: &str,
     ttl: Duration,
@@ -88,7 +88,7 @@ pub fn verify_access_token(
 
 /// HS256 verifier for the standalone demo and tests.
 ///
-/// This is the only verifier that can also issue tokens. Production should
+/// This is the only verifier that can also issue tokens. Other setups should
 /// use [`AsymmetricVerifier`] so the agent never holds a signing key.
 #[derive(Clone)]
 pub struct HmacVerifier {

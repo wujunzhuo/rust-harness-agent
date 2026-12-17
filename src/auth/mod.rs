@@ -1,9 +1,9 @@
-//! Access tokens used by AG-UI and REST connections.
+//! Access token issuance and verification.
 //!
 //! The Rust service never knows what a `subject` is: it is an opaque identity
-//! chosen by the tenant's own server and carried in the JWT's standard `sub`
+//! chosen by the token issuer and carried in the JWT's standard `sub`
 //! claim. Rust only verifies the token and uses `sub` / `agent_id` as namespace
-//! keys. Production uses [`AsymmetricVerifier`] with the tenant's public key,
+//! keys. [`AsymmetricVerifier`] verifies tokens with a public key,
 //! so the agent holds no signing key. HMAC issuance lives in the gated `demo`
 //! submodule.
 
@@ -22,7 +22,7 @@ pub use demo::{DEV_JWT_SECRET, HmacVerifier, issue_access_token, verify_access_t
 /// offline brute force of the HMAC key practical.
 pub const MIN_SECRET_LEN: usize = 32;
 
-/// Claims carried by an access token. `sub` is the opaque tenant-side subject;
+/// Claims carried by an access token. `sub` is the opaque end-user subject;
 /// `agent_id` selects the agent configuration. Both are validated on verification.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccessTokenClaims {
@@ -33,7 +33,7 @@ pub struct AccessTokenClaims {
     /// Optional provider model. `None` lets the LLM server choose.
     #[serde(default)]
     pub model: Option<String>,
-    /// Optional per-tenant LLM endpoint. `None` uses the deployment default.
+    /// Optional LLM endpoint. `None` uses the configured default.
     #[serde(default)]
     pub llm_base_url: Option<String>,
 }
@@ -103,7 +103,7 @@ impl fmt::Display for AuthError {
 
 impl std::error::Error for AuthError {}
 
-/// Validate the configured secret once at startup so a bad deployment fails
+/// Validate the configured secret once at startup so a bad key fails
 /// fast instead of handing out tokens that no connection can verify.
 pub fn validate_secret(secret: &str) -> Result<(), AuthError> {
     if secret.len() < MIN_SECRET_LEN {
@@ -129,15 +129,15 @@ fn map_decode_error(err: &jsonwebtoken::errors::Error) -> AuthError {
 
 /// Verifies the `access_token` presented on AG-UI and REST connections.
 ///
-/// The agent never decides who a tenant's users are: it only verifies the
-/// token and uses `agent_id` / `sub` as namespace keys. Production deployments
-/// use [`AsymmetricVerifier`] with the tenant service's public key; the
+/// The engine never decides who the users are: it only verifies the
+/// token and uses `agent_id` / `sub` as namespace keys. External issuers
+/// use [`AsymmetricVerifier`] with a configured public key; the
 /// standalone demo and tests use [`HmacVerifier`].
 pub trait TokenVerifier: Send + Sync {
     fn verify(&self, access_token: &str) -> Result<AccessTokenClaims, AuthError>;
 }
 
-/// Public-key verifier for tokens issued by the tenant's own service.
+/// Public-key verifier for tokens issued by a configured issuer.
 ///
 /// The agent holds only the public key, so it can verify tokens but cannot
 /// mint them. `iss` and `aud` are checked when configured; they prevent a
@@ -150,7 +150,7 @@ pub struct AsymmetricVerifier {
 }
 
 impl AsymmetricVerifier {
-    /// Verify RS256 tokens signed by the tenant service's private key.
+    /// Verify RS256 tokens signed by the matching private key.
     /// `public_key_pem` is a PEM-encoded RSA public key.
     pub fn rs256(public_key_pem: &[u8]) -> Result<Self, AuthError> {
         let key = DecodingKey::from_rsa_pem(public_key_pem).map_err(|_| AuthError::InvalidKey)?;
@@ -221,7 +221,7 @@ mod tests {
             .as_secs() as i64
     }
 
-    // A fixed test keypair. It is never used to issue tokens in production:
+    // A fixed test keypair, used only by the demo:
     // the agent holds only the public half.
     const TEST_PRIVATE_PEM: &[u8] = br#"-----BEGIN PRIVATE KEY-----
 MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQCp2kCc87KX8gAv
@@ -303,7 +303,7 @@ sQIDAQAB
         assert_eq!(verified.agent_id, "agent-1");
 
         // A token signed with the demo's HMAC secret is not accepted here:
-        // the public-key verifier only trusts the tenant service's key.
+        // the public-key verifier only trusts the configured key.
         let hs256 = encode(
             &Header::new(Algorithm::HS256),
             &claims,

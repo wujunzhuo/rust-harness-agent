@@ -1,4 +1,4 @@
-//! HTTP [`SessionStore`] for deployments that keep history in their own
+//! HTTP [`SessionStore`] for services that keep history in their own
 //! service. Each trait method maps to one REST call; the wire format uses
 //! plain JSON, so the backend needs no engine internals.
 //!

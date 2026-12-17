@@ -1,12 +1,10 @@
 //! Assemble and run the HTTP server from a [`ServerCtx`].
 //!
-//! Keeping this in the library lets a deployment depend on `harness-agent` as
-//! a crate, wire its own [`AgentProfileResolver`] and [`TokenVerifier`], and start the
-//! server without copying the router setup or changing this repository.
+//! `build_router` can be merged into another router by library users.
 //!
 //! The standalone demo's `/api/*` routes live behind the `demo` feature. A
-//! shim built with `default-features = false` gets only AG-UI and `/health`: no
-//! demo REST endpoints and no local token issuance are compiled into it.
+//! With `default-features = false`, the demo REST routes and local token
+//! issuance are not compiled.
 
 use std::error::Error;
 
@@ -15,7 +13,7 @@ use axum::routing::get;
 
 use crate::agent::ServerCtx;
 
-/// Build the base router (`/health`) so a deployment can merge its own routes
+/// Build the base router (`/health`) so callers can merge other routes
 /// into the same listener. HTTP turn routes are added by `serve`.
 pub fn build_router(_ctx: ServerCtx) -> Router {
     Router::new().route("/health", get(|| async { "ok" }))

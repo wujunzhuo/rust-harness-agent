@@ -1,9 +1,7 @@
 //! Business REST API mounted under `/api/`.
 //!
-//! `POST /api/access_token` is demo-only: the standalone Python server presents
-//! the agent's API key and the opaque `subject` it has authenticated, and the
-//! agent signs a JWT. Production deployments issue tokens in their own service
-//! and this endpoint is disabled; the agent only verifies public-key tokens.
+//! `POST /api/access_token` is demo-only: a caller presents the agent key and
+//! an opaque `subject`, and the engine signs a JWT.
 //! The API key never reaches the browser in either mode.
 //!
 use std::sync::Arc;
@@ -25,12 +23,11 @@ use crate::config::ServerLimits;
 use crate::http_error::{agent_error, error};
 use crate::model_limits::DefaultModelLimits;
 
-/// Maximum length of the opaque subject supplied by the tenant server.
+/// Maximum length of the opaque subject supplied by the caller.
 const MAX_SUBJECT_LEN: usize = 256;
 #[derive(Clone)]
 pub struct ApiState {
-    /// App config for already verified tokens. In production this resolves
-    /// agents through the tenant's own service.
+    /// Profile lookup for already verified tokens.
     pub store: Arc<dyn AgentProfileResolver>,
     /// The single configured agent, used by the standalone demo token exchange.
     pub profile: AgentProfile,
@@ -39,6 +36,8 @@ pub struct ApiState {
     /// HMAC secret used only by the demo's token exchange.
     pub signing_secret: Option<String>,
     pub jwt_ttl: Duration,
+    /// Secret accepted by the demo token exchange.
+    pub demo_api_key: String,
     /// HTTP client used to reach the agent's provider.
     pub http: reqwest::Client,
 }
@@ -53,6 +52,7 @@ impl ApiState {
             verifier: ctx.verifier.clone(),
             signing_secret: ctx.demo.signing_secret.clone(),
             jwt_ttl: ctx.demo.jwt_ttl,
+            demo_api_key: ctx.demo.demo_api_key.clone(),
             http,
         }
     }
@@ -125,7 +125,7 @@ pub async fn agent_info(State(state): State<ApiState>, headers: HeaderMap) -> Re
 
 /// Exchange an agent API key + subject for a signed access token.
 ///
-/// Demo-only: production deployments issue tokens in their own service and
+/// Demo-only: other setups issue tokens separately and
 /// this endpoint is disabled because the agent holds no signing key.
 async fn access_token(State(state): State<ApiState>, Json(body): Json<IssueRequest>) -> Response {
     let signing_secret = match &state.signing_secret {
@@ -136,7 +136,7 @@ async fn access_token(State(state): State<ApiState>, Json(body): Json<IssueReque
     {
         return error(StatusCode::BAD_REQUEST, "invalid_request");
     }
-    if body.agent_key != state.profile.api_key {
+    if body.agent_key != state.demo_api_key {
         return error(StatusCode::UNAUTHORIZED, "invalid_agent_key");
     }
     let issued = match issue_access_token(

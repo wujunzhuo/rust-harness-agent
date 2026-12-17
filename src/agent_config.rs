@@ -1,13 +1,8 @@
-//! Tenant agent lookup. Production deployments resolve agents through their own
-//! service via [`AgentProfileResolver`]; the standalone demo reads a local SQLite table
-//! through [`AgentProfileStore`].
+//! Agent lookup and validation.
 //!
-//! Validated agents carry the LLM endpoint/model/credentials, system prompt and
-//! context window. Budgets and limits come from [`ServerLimits`] and are not
-//! customer configurable. Each request reads only the agent it needs: by API key
-//! when the demo exchanges a tenant secret for a JWT, by id for JWT-authenticated
-//! AG-UI and REST requests. Validation is per row — one broken agent cannot block
-//! any other tenant.
+//! `load_by_id` resolves a profile through [`AgentProfileResolver`] and builds a
+//! [`LoadedAgent`] with server-enforced limits. Validation applies to the
+//! resolved row only.
 
 use crate::agent_profile::{AgentProfile, AgentProfileResolver};
 use crate::auth::AuthContext;
@@ -20,9 +15,6 @@ use crate::model_limits::ModelLimits;
 pub struct LoadedAgent {
     /// Agent identifier (unique, stable; scopes sessions with the subject).
     pub agent_id: String,
-    /// Shared secret accepted only by `POST /api/access_token`; it is never
-    /// sent to browsers or included in a JWT.
-    pub api_key: String,
     /// Runtime configuration for this agent. When the agent row has no stored
     /// window, `context.model_window` is a temporary default and the caller
     /// should discover the real value from the provider.
@@ -109,7 +101,6 @@ fn from_row(
     };
     Ok(LoadedAgent {
         agent_id: agent,
-        api_key: row.api_key,
         config,
         persistent_session: row.persistent_session,
     })
@@ -144,7 +135,6 @@ mod tests {
     fn profile() -> AgentProfile {
         AgentProfile {
             agent_id: "agent".into(),
-            api_key: "secret".into(),
             llm_base_url: "http://127.0.0.1:9/v1".into(),
             llm_model: Some("m".into()),
             llm_api_key: "provider-key".into(),

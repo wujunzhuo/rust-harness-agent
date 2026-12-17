@@ -1,8 +1,8 @@
 //! Session registry backed by SQLite.
 //!
 //! Sessions — not agents — are the unit of isolation, and are keyed by
-//! `(agent_id, subject_id, session_id)`: `agent_id` is the tenant, `subject_id` is
-//! the tenant's opaque end-user identity from the access token, and
+//! `(agent_id, subject_id, session_id)`: `agent_id` names the agent,
+//! `subject_id` is the opaque end-user identity from the access token, and
 //! `session_id` names a conversation within that scope. Rust never interprets
 //! the subject: it is only a namespace. A session is claimed by one live
 //! connection at a time, so two connections cannot blend conversations even if
@@ -18,9 +18,8 @@
 //! no filesystem. A session therefore survives both disconnects and process
 //! restarts.
 //!
-//! This registry deliberately has no expiry/GC policy. A real deployment can
-//! back the store with Redis and let its own key TTL reclaim idle sessions;
-//! soft-deleted rows are likewise reclaimed by that external service.
+//! This registry has no expiry or garbage-collection policy. Session lifetime
+//! is determined by the store implementation.
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -97,11 +96,8 @@ struct RegistryInner {
     turn_counters: HashMap<Key, u64>,
 }
 
-/// Optional deployment hook invoked when a client explicitly closes a turn
-/// session. The engine knows nothing about external per-session resources
-/// (sandboxes, scratch files, etc.), so a deployment registers a best-effort
-/// cleanup closure here. It must NOT delete the message log: closing a turn
-/// session keeps the conversation history, unlike `delete_session`.
+/// Hook invoked when a client closes a session. It releases external
+/// resources and does not delete the stored message log.
 pub type SessionCloseHook = Arc<
     dyn Fn(String, String, String) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>>
         + Send
@@ -163,7 +159,7 @@ impl SessionRegistry {
     }
 
     /// Route the agent's persistence flag to a concrete store. This is the
-    /// platform's choice; tenants only say whether sessions should persist.
+    /// server's choice; profiles only say whether sessions should persist.
     fn store_for(&self, agent: &str) -> Arc<dyn SessionStore> {
         if self.persistent_agents.read().unwrap().contains(agent) {
             self.store.clone()
@@ -576,7 +572,7 @@ impl SessionRegistry {
     /// Finish the current turn, clearing the slot only if it still owns it.
     /// Release a session without deleting its stored history. Used by the
     /// explicit HTTP close endpoint: process-local ownership is dropped and a
-    /// deployment hook can free external resources.
+    /// cleanup hook can free external resources.
     pub async fn release_session(
         &self,
         agent_id: &str,

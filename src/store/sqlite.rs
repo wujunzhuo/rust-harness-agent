@@ -1,5 +1,5 @@
 //! SQLite [`SessionStore`]: append-only DSH-style events plus session metadata.
-//! Agent configuration is supplied by the deployment through `AgentProfileResolver`.
+//! Sessions are stored here; agent profiles are supplied through `AgentProfileResolver`.
 
 use async_trait::async_trait;
 use rusqlite::{Connection, OptionalExtension, params};

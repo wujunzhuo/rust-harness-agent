@@ -1,24 +1,26 @@
 # harness-agent server configuration. Copy to config.yaml and edit.
 
 # HTTP listen address.
-bindAddr: 127.0.0.1:8080
+bind_addr: 127.0.0.1:8080
 
 # SQLite file holding sessions and checkpoints.
-dbPath: data/sessions.db
+db_path: data/sessions.db
 
 # Persistent HMAC secret used to sign access_token JWTs.
 # Generate one with: openssl rand -hex 16
-jwtSecret: REPLACE_WITH_A_RANDOM_SECRET_AT_LEAST_32_BYTES_LONG
+jwt_secret: REPLACE_WITH_A_RANDOM_SECRET_AT_LEAST_32_BYTES_LONG
 
 # Lifetime of an access_token in seconds.
-jwtTtlSecs: 604800
+jwt_ttl_secs: 604800
+
+# Secret accepted by the standalone demo token exchange.
+demo_api_key: REPLACE_WITH_A_DEMO_API_KEY
 
 # The single agent served by this engine.
-agentProfile:
-  agentId: demo-agent
-  apiKey: REPLACE_WITH_A_DEMO_API_KEY
-  llmBaseUrl: http://127.0.0.1:8080/v1
-  llmModel: default-model
-  llmApiKey: ""
-  systemPrompt: ""
-  persistentSession: false
+agent_profile:
+  agent_id: demo-agent
+  llm_base_url: http://127.0.0.1:8080/v1
+  llm_model: default-model
+  llm_api_key: ""
+  system_prompt: ""
+  persistent_session: false

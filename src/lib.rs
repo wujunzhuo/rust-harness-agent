@@ -1,7 +1,7 @@
 //! # harness-agent
 //!
-//! A minimal server-side agent runtime. Deployments expose AG-UI over HTTP + SSE;
-//! the engine itself is transport-agnostic and keeps DSH events in its store.
+//! A server-side agent runtime. HTTP + SSE carries AG-UI; DSH events are kept
+//! in the session store.
 //!
 
 pub mod agent;

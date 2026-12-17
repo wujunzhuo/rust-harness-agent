@@ -27,7 +27,7 @@ const SUBJECT_COOKIE: &str = "ha_sub";
 #[derive(Parser)]
 #[command(about = "Browser demo: static page + AG-UI + /api broker")]
 struct Args {
-    /// Tenant agent key; supplied to this process only, never to the browser.
+    /// Demo agent key; supplied to this process only, never to the browser.
     #[arg(long)]
     agent_key: String,
     #[arg(long, default_value = "127.0.0.1")]
@@ -84,7 +84,7 @@ impl DemoState {
             .signing_secret
             .as_ref()
             .ok_or("token_issuance_disabled")?;
-        if self.agent_key != self.api.profile.api_key {
+        if self.agent_key != self.api.demo_api_key {
             return Err("invalid_agent_key");
         }
         let issued = issue_access_token(
@@ -175,7 +175,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let profile = harness_agent::agent_profile::AgentProfile {
         agent_id: "demo-agent".into(),
-        api_key: args.agent_key.clone(),
         llm_base_url: "http://127.0.0.1:8080/v1".into(),
         llm_api_key: String::new(),
         llm_model: None,
@@ -187,7 +186,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         DEV_JWT_SECRET.to_string(),
         Duration::from_secs(3600),
         profile,
-    )?;
+    )?
+    .with_demo_api_key(args.agent_key.clone());
     let state = DemoState {
         api: ApiState::from_ctx(&ctx, reqwest::Client::new()),
         agent_key: args.agent_key,

@@ -1,7 +1,7 @@
 //! Pluggable command execution backends.
 //!
-//! The prototype ships with a local subprocess implementation. Production
-//! deployments can inject a sandbox or remote execution service by implementing
+//! The local subprocess implementation is the default. Another backend can be
+//! supplied by implementing
 //! [`ExecutionBackend`]. Implementations own their workspace lifecycle; the
 //! default backend creates one temporary directory per call. Implementations
 //! should react to cancellation; the default stops its local subprocess group
@@ -42,7 +42,7 @@ pub trait ExecutionBackend: Send + Sync {
 /// Demo backend: runs `bash -c` as a local subprocess.
 ///
 /// This is deliberately not a security sandbox. Replace it with a container,
-/// VM, or remote execution backend before serving untrusted tenants.
+/// VM, or remote execution backend before running untrusted code.
 #[derive(Debug, Default)]
 pub struct SubprocessBackend;
 

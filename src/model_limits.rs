@@ -1,6 +1,6 @@
 //! Model context/output limits.
 //!
-//! `/v1/models` does not report context size in the OpenAI spec. Deployments
+//! `/v1/models` does not report context size in the OpenAI spec. Callers
 //! that know their models provide a lookup; the default is deliberately
 //! conservative so unknown models still get a usable budget.
 

@@ -3,7 +3,7 @@
 //! This module is a thin adapter over the official `rmcp` client: it resolves
 //! an endpoint + credential for each agent, lists the remote tools once per
 //! cache window, and exposes each of them as a [`crate::tool::Tool`]. No
-//! deployment-specific notion (spaces, keys, skills) lives here — the caller
+//! space, key and skill handling lives here — the caller
 //! supplies an [`EndpointResolver`] closure for that.
 
 use std::collections::HashMap;
@@ -27,7 +27,7 @@ use serde_json::{Value, json};
 
 use crate::tool::{AgentBinding, AgentContext, Tool, ToolFactory, ToolRegistry, ToolResult};
 
-/// Where a deployment's MCP server lives and which credential to present.
+/// Where an MCP server lives and which credential to present.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct McpEndpoint {
     pub url: String,
@@ -39,7 +39,7 @@ pub struct McpEndpoint {
     pub headers: Vec<(String, String)>,
 }
 
-/// Resolves the MCP endpoint for an agent. Deployments implement this by
+/// Resolves the MCP endpoint for an agent. Implementations do this by
 /// looking up their own binding/credential store (typically over HTTP); the
 /// agent never sees how that mapping works.
 #[async_trait]
@@ -167,7 +167,7 @@ impl Tool for McpTool {
         };
 
         let mut meta = RequestMetaObject::new();
-        // Deployment-supplied metadata first; reserved keys below win so a
+        // Supplied metadata first; reserved keys below win so a
         // tool cannot spoof the session or subject identity.
         for (key, value) in &ctx.metadata {
             meta.insert(key.clone(), value.clone());
@@ -468,7 +468,7 @@ mod tests {
     #[async_trait::async_trait]
     impl EndpointResolver for AsyncResolver {
         async fn resolve(&self, agent: &AgentBinding) -> Result<McpEndpoint, String> {
-            // A real deployment awaits its internal HTTP lookup here.
+            // An implementation awaits its internal HTTP lookup here.
             tokio::time::sleep(Duration::from_millis(1)).await;
             if agent.agent_id == "agent" {
                 Ok(McpEndpoint {

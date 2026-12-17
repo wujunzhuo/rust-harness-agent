@@ -39,7 +39,7 @@ pub struct AgentBinding {
 /// Creates the tool set for one connection.
 ///
 /// A fresh registry must be produced for every call: registries are per
-/// connection and never shared between tenants. Deployments implement this
+/// connection and is not shared between connections. Implementations provide
 /// trait to provide their own tools, including MCP-backed ones (see
 /// [`crate::mcp`]). Execution itself is independent — see [`ExecutionBackend`].
 #[async_trait]
@@ -47,7 +47,7 @@ pub trait ToolFactory: Send + Sync {
     async fn build(&self, agent: &AgentBinding) -> Result<ToolRegistry, String>;
 }
 
-/// Default factory with no tools. A deployment must opt in to any capability
+/// Default factory with no tools. Callers opt in to capabilities by supplying
 /// it wants to expose to the model.
 #[derive(Debug, Default)]
 pub struct EmptyToolFactory;
@@ -73,7 +73,7 @@ pub struct AgentContext {
     pub session_id: String,
     /// Verified end-user id from the access token, available to every tool.
     pub subject_id: String,
-    /// Extra `_meta` merged into MCP `tools/call` requests. Deployment-specific
+    /// Extra `_meta` merged into MCP `tools/call` requests. Supplied by
     /// keys must be namespaced to avoid colliding with reserved MCP metadata.
     pub metadata: Map<String, Value>,
 }

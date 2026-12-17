@@ -1,12 +1,8 @@
-//! Configuration: process-level settings and per-agent runtime settings.
+//! Process configuration and the agent profile.
 //!
-//! Architecture: [`ServerConfig`] (bind address, SQLite path, persistent JWT
-//! secret and token lifetime) is read once at startup from the mandatory
-//! `config.yaml` by the standalone demo binary. In production a deployment
-//! supplies its own agent resolver and token verifier and skips this file.
-//! Everything except the per-agent customer settings is a server-enforced limit
-//! from [`ServerLimits`], re-assembled into [`AgentConfig`] on every
-//! `authenticate` and access-token issue.
+//! [`ServerConfig`] holds the bind address, database path, token settings and
+//! one agent profile, read from `config.yaml` at startup. Server-enforced
+//! limits live in [`ServerLimits`].
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -23,7 +19,7 @@ pub const DEFAULT_SYSTEM_PROMPT: &str = "You are a general-purpose agent running
 /// Default path of the server config file (relative to the cwd).
 pub const DEFAULT_CONFIG_PATH: &str = "config.yaml";
 
-/// Default lifetime of an issued `access_token`: one week. The tenant server
+/// Default lifetime of an issued `access_token`: one week. The token holder
 /// caches the token until shortly before expiry, so a long TTL is safe.
 pub const DEFAULT_JWT_TTL_SECS: u64 = 604_800;
 
@@ -40,7 +36,7 @@ pub const DEFAULT_MAX_TOOL_ITERATIONS: usize = 32;
 pub const DEFAULT_MAX_CONCURRENT_TOOL_CALLS: usize = 4;
 
 /// Limits and policy knobs the server enforces for every agent. Not customer
-/// configurable; later they can come from server config or a tenant tier.
+/// configurable; later they can come from server config.
 #[derive(Debug, Clone)]
 pub struct ServerLimits {
     pub llm_timeout: Duration,
@@ -90,6 +86,8 @@ pub struct ServerConfig {
     pub jwt_secret: String,
     /// Lifetime of an issued `access_token`.
     pub jwt_ttl: Duration,
+    /// Secret accepted by the standalone demo's local token exchange.
+    pub demo_api_key: String,
     /// The single agent this engine serves.
     pub profile: AgentProfile,
 }
@@ -97,7 +95,7 @@ pub struct ServerConfig {
 impl ServerConfig {
     /// Load from `path`. The file is mandatory: it holds the persistent JWT
     /// secret. A missing or malformed file is a hard error (fail fast); agents
-    /// and sessions live in the SQLite database named by `dbPath`.
+    /// and sessions live in the SQLite database named by `db_path`.
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
         let file: ServerConfigFile = match std::fs::read_to_string(path) {
             Ok(text) => serde_yaml_ng::from_str(&text).map_err(|source| ConfigError::Parse {
@@ -123,9 +121,9 @@ impl ServerConfig {
             db_path: file.db_path,
             jwt_secret: file.jwt_secret,
             jwt_ttl: Duration::from_secs(file.jwt_ttl_secs),
+            demo_api_key: file.demo_api_key,
             profile: AgentProfile {
                 agent_id: file.agent_profile.agent_id,
-                api_key: file.agent_profile.api_key,
                 llm_base_url: file.agent_profile.llm_base_url,
                 llm_model: (!file.agent_profile.llm_model.is_empty())
                     .then_some(file.agent_profile.llm_model),
@@ -140,26 +138,27 @@ impl ServerConfig {
 
 /// Wire format of the config file (camelCase, unknown fields rejected).
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
 struct ServerConfigFile {
     #[serde(default = "default_bind_addr")]
     bind_addr: String,
     #[serde(default = "default_db_path")]
     db_path: PathBuf,
-    /// Persistent signing secret. No default: a deployment must supply one.
+    /// Persistent signing secret. No default value.
     jwt_secret: String,
     #[serde(default = "default_jwt_ttl_secs")]
     jwt_ttl_secs: u64,
+    #[serde(default)]
+    demo_api_key: String,
     #[serde(default)]
     agent_profile: AgentProfileFile,
 }
 
 /// Single agent profile in the config file.
 #[derive(Debug, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
+#[serde(default, rename_all = "snake_case")]
 struct AgentProfileFile {
     agent_id: String,
-    api_key: String,
     llm_base_url: String,
     llm_model: String,
     llm_api_key: String,
@@ -171,7 +170,6 @@ impl Default for AgentProfileFile {
     fn default() -> Self {
         Self {
             agent_id: String::new(),
-            api_key: String::new(),
             llm_base_url: String::new(),
             llm_model: String::new(),
             llm_api_key: String::new(),
@@ -188,6 +186,7 @@ impl Default for ServerConfigFile {
             db_path: default_db_path(),
             jwt_secret: String::new(),
             jwt_ttl_secs: default_jwt_ttl_secs(),
+            demo_api_key: String::new(),
             agent_profile: AgentProfileFile::default(),
         }
     }
@@ -209,7 +208,7 @@ fn default_db_path() -> PathBuf {
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
     /// `config.yaml` is mandatory now: it holds the persistent JWT secret.
-    #[error("missing config file {}: copy config.example.yaml and set jwtSecret", path.display())]
+    #[error("missing config file {}: copy config.example.yaml and set jwt_secret", path.display())]
     Missing { path: PathBuf },
     #[error("invalid JWT signing secret: {0}")]
     WeakSecret(String),
@@ -294,9 +293,9 @@ mod tests {
             &path,
             r#"
 # server
-bindAddr: 0.0.0.0:9000
-jwtSecret: abcdef0123456789abcdef0123456789
-jwtTtlSecs: 3600
+bind_addr: 0.0.0.0:9000
+jwt_secret: abcdef0123456789abcdef0123456789
+jwt_ttl_secs: 3600
 "#,
         )
         .unwrap();
@@ -319,7 +318,7 @@ jwtTtlSecs: 3600
     fn weak_jwt_secret_is_rejected() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.yaml");
-        std::fs::write(&path, "jwtSecret: too-short\n").unwrap();
+        std::fs::write(&path, "jwt_secret: too-short\n").unwrap();
         assert!(matches!(
             ServerConfig::load(&path),
             Err(ConfigError::WeakSecret(_))
@@ -330,7 +329,7 @@ jwtTtlSecs: 3600
     fn malformed_yaml_is_a_parse_error() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.yaml");
-        std::fs::write(&path, "bindAddr: [unclosed").unwrap();
+        std::fs::write(&path, "bind_addr: [unclosed").unwrap();
         assert!(matches!(
             ServerConfig::load(&path),
             Err(ConfigError::Parse { .. })

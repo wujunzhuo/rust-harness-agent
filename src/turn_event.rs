@@ -1,9 +1,8 @@
 //! Transport-agnostic live events emitted while a turn runs.
 //!
 //! These describe observable facts about the turn, not a wire protocol. A
-//! transport adapter maps them onto its own event format (AG-UI, a shim's
-//! private format, etc.). Durable, message-level events live in the store and
-//! are intentionally separate from these streaming chunks.
+//! transport adapter maps them onto its wire format. Durable, message-level
+//! events live in the store and are separate from these streaming chunks.
 
 use serde_json::Value;
 

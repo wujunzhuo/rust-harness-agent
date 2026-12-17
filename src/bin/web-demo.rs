@@ -190,9 +190,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?
     .with_demo_api_key(args.agent_key.clone());
     if let Ok(config) = ServerConfig::load(Path::new(ServerConfig::DEFAULT_CONFIG_PATH))
-        && let Some(endpoint) = config.mcp
+        && !config.mcp_endpoints.is_empty()
     {
-        ctx = ctx.with_mcp_tools(endpoint, config.mcp_ttl);
+        ctx = ctx.with_mcp_tools(config.mcp_endpoints, config.mcp_ttl);
     }
     let state = DemoState {
         api: ApiState::from_ctx(&ctx, reqwest::Client::new()),

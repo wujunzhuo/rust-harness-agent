@@ -44,25 +44,25 @@ pub struct McpEndpoint {
 /// agent never sees how that mapping works.
 #[async_trait]
 pub trait EndpointResolver: Send + Sync {
-    async fn resolve(&self, agent: &AgentBinding) -> Result<McpEndpoint, String>;
+    async fn resolve(&self, agent: &AgentBinding) -> Result<Vec<McpEndpoint>, String>;
 }
 
-/// Resolver that always returns the same endpoint.
+/// Resolver that always returns the same set of endpoints.
 #[derive(Clone)]
-pub struct StaticEndpoint {
-    endpoint: McpEndpoint,
+pub struct StaticEndpoints {
+    endpoints: Vec<McpEndpoint>,
 }
 
-impl StaticEndpoint {
-    pub fn new(endpoint: McpEndpoint) -> Self {
-        Self { endpoint }
+impl StaticEndpoints {
+    pub fn new(endpoints: Vec<McpEndpoint>) -> Self {
+        Self { endpoints }
     }
 }
 
 #[async_trait]
-impl EndpointResolver for StaticEndpoint {
-    async fn resolve(&self, _agent: &AgentBinding) -> Result<McpEndpoint, String> {
-        Ok(self.endpoint.clone())
+impl EndpointResolver for StaticEndpoints {
+    async fn resolve(&self, _agent: &AgentBinding) -> Result<Vec<McpEndpoint>, String> {
+        Ok(self.endpoints.clone())
     }
 }
 
@@ -71,9 +71,9 @@ impl EndpointResolver for StaticEndpoint {
 #[async_trait]
 impl<F> EndpointResolver for F
 where
-    F: Fn(&AgentBinding) -> Result<McpEndpoint, String> + Send + Sync,
+    F: Fn(&AgentBinding) -> Result<Vec<McpEndpoint>, String> + Send + Sync,
 {
-    async fn resolve(&self, agent: &AgentBinding) -> Result<McpEndpoint, String> {
+    async fn resolve(&self, agent: &AgentBinding) -> Result<Vec<McpEndpoint>, String> {
         self(agent)
     }
 }
@@ -294,15 +294,17 @@ impl McpToolFactory {
 #[async_trait]
 impl ToolFactory for McpToolFactory {
     async fn build(&self, agent: &AgentBinding) -> Result<ToolRegistry, String> {
-        let endpoint = self.resolver.resolve(agent).await?;
-        let cached = self.cached(&endpoint).await?;
+        let endpoints = self.resolver.resolve(agent).await?;
         let mut registry = ToolRegistry::new();
-        for spec in &cached.specs {
-            registry.register(Arc::new(McpTool {
-                client: cached.client.clone(),
-                spec: spec.clone(),
-                timeout: agent.config.tool_timeout,
-            }));
+        for endpoint in &endpoints {
+            let cached = self.cached(endpoint).await?;
+            for spec in &cached.specs {
+                registry.register(Arc::new(McpTool {
+                    client: cached.client.clone(),
+                    spec: spec.clone(),
+                    timeout: agent.config.tool_timeout,
+                }));
+            }
         }
         Ok(registry)
     }
@@ -486,15 +488,15 @@ mod tests {
 
     #[async_trait::async_trait]
     impl EndpointResolver for AsyncResolver {
-        async fn resolve(&self, agent: &AgentBinding) -> Result<McpEndpoint, String> {
+        async fn resolve(&self, agent: &AgentBinding) -> Result<Vec<McpEndpoint>, String> {
             // An implementation awaits its internal HTTP lookup here.
             tokio::time::sleep(Duration::from_millis(1)).await;
             if agent.agent_id == "agent" {
-                Ok(McpEndpoint {
+                Ok(vec![McpEndpoint {
                     url: self.url.clone(),
                     token: "secret".into(),
                     headers: vec![],
-                })
+                }])
             } else {
                 Err(format!("unknown agent {}", agent.agent_id))
             }
@@ -514,11 +516,11 @@ mod tests {
         let (url, recorded) = spawn_mock().await;
         let factory = McpToolFactory::with_ttl(
             Arc::new(move |_: &AgentBinding| {
-                Ok(McpEndpoint {
+                Ok(vec![McpEndpoint {
                     url: url.clone(),
                     token: "secret".into(),
                     headers: vec![],
-                })
+                }])
             }),
             Duration::from_secs(60),
         );
@@ -555,11 +557,11 @@ mod tests {
         let (url, recorded) = spawn_mock().await;
         let factory = McpToolFactory::with_ttl(
             Arc::new(move |_: &AgentBinding| {
-                Ok(McpEndpoint {
+                Ok(vec![McpEndpoint {
                     url: url.clone(),
                     token: "secret".into(),
                     headers: vec![],
-                })
+                }])
             }),
             Duration::from_secs(60),
         );
@@ -591,11 +593,11 @@ mod tests {
         let (url, _) = spawn_mock().await;
         let factory = McpToolFactory::with_ttl(
             Arc::new(move |_: &AgentBinding| {
-                Ok(McpEndpoint {
+                Ok(vec![McpEndpoint {
                     url: url.clone(),
                     token: "secret".into(),
                     headers: vec![],
-                })
+                }])
             }),
             Duration::from_secs(60),
         );

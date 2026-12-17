@@ -91,8 +91,8 @@ pub struct ServerConfig {
     pub demo_api_key: String,
     /// The single agent this engine serves.
     pub profile: AgentProfile,
-    /// Optional static MCP endpoint.
-    pub mcp: Option<McpEndpoint>,
+    /// Optional static MCP endpoints.
+    pub mcp_endpoints: Vec<McpEndpoint>,
     /// Cache lifetime for MCP tool listings.
     pub mcp_ttl: Duration,
 }
@@ -130,7 +130,7 @@ impl ServerConfig {
             jwt_secret: file.jwt_secret,
             jwt_ttl: Duration::from_secs(file.jwt_ttl_secs),
             demo_api_key: file.demo_api_key,
-            mcp: file.mcp.endpoint(),
+            mcp_endpoints: file.mcp.endpoints(),
             mcp_ttl: Duration::from_secs(file.mcp.tools_cache_ttl_secs),
             profile: AgentProfile {
                 agent_id: file.agent_profile.agent_id,
@@ -166,44 +166,6 @@ struct ServerConfigFile {
     mcp: McpFile,
 }
 
-/// Optional static MCP endpoint. An empty `endpoint` disables MCP tools.
-#[derive(Debug, Deserialize)]
-#[serde(default, rename_all = "snake_case")]
-struct McpFile {
-    endpoint: String,
-    token: String,
-    headers: std::collections::HashMap<String, String>,
-    tools_cache_ttl_secs: u64,
-}
-
-impl McpFile {
-    fn endpoint(&self) -> Option<McpEndpoint> {
-        if self.endpoint.trim().is_empty() {
-            return None;
-        }
-        Some(McpEndpoint {
-            url: self.endpoint.clone(),
-            token: self.token.clone(),
-            headers: self
-                .headers
-                .iter()
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect(),
-        })
-    }
-}
-
-impl Default for McpFile {
-    fn default() -> Self {
-        Self {
-            endpoint: String::new(),
-            token: String::new(),
-            headers: std::collections::HashMap::new(),
-            tools_cache_ttl_secs: 60,
-        }
-    }
-}
-
 /// Single agent profile in the config file.
 #[derive(Debug, Deserialize)]
 #[serde(default, rename_all = "snake_case")]
@@ -225,6 +187,59 @@ impl Default for AgentProfileFile {
             llm_api_key: String::new(),
             system_prompt: String::new(),
             persistent_session: false,
+        }
+    }
+}
+
+/// Optional static MCP endpoints. An empty `servers` list disables MCP tools.
+#[derive(Debug, Deserialize)]
+#[serde(default, rename_all = "snake_case")]
+struct McpFile {
+    servers: Vec<McpServerFile>,
+    tools_cache_ttl_secs: u64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default, rename_all = "snake_case")]
+struct McpServerFile {
+    endpoint: String,
+    token: String,
+    headers: std::collections::HashMap<String, String>,
+}
+
+impl Default for McpServerFile {
+    fn default() -> Self {
+        Self {
+            endpoint: String::new(),
+            token: String::new(),
+            headers: std::collections::HashMap::new(),
+        }
+    }
+}
+
+impl McpFile {
+    fn endpoints(&self) -> Vec<McpEndpoint> {
+        self.servers
+            .iter()
+            .filter(|server| !server.endpoint.trim().is_empty())
+            .map(|server| McpEndpoint {
+                url: server.endpoint.clone(),
+                token: server.token.clone(),
+                headers: server
+                    .headers
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect(),
+            })
+            .collect()
+    }
+}
+
+impl Default for McpFile {
+    fn default() -> Self {
+        Self {
+            servers: Vec::new(),
+            tools_cache_ttl_secs: 60,
         }
     }
 }

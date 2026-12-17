@@ -11,7 +11,7 @@ use crate::agent_profile::AgentProfile;
 use crate::auth::{DEV_JWT_SECRET, HmacVerifier};
 use crate::builtin::BuiltinToolFactory;
 use crate::config::ServerLimits;
-use crate::mcp::{McpEndpoint, McpToolFactory, StaticEndpoint};
+use crate::mcp::{McpEndpoint, McpToolFactory, StaticEndpoints};
 use crate::session::SessionError;
 use crate::store::{SessionStore, SqliteStore};
 
@@ -101,9 +101,9 @@ impl ServerCtx {
     }
 
     /// Register tools from a static MCP endpoint.
-    pub fn with_mcp_tools(mut self, endpoint: McpEndpoint, ttl: Duration) -> Self {
+    pub fn with_mcp_tools(mut self, endpoints: Vec<McpEndpoint>, ttl: Duration) -> Self {
         self.tools = Arc::new(McpToolFactory::with_ttl(
-            Arc::new(StaticEndpoint::new(endpoint)),
+            Arc::new(StaticEndpoints::new(endpoints)),
             ttl,
         ));
         self

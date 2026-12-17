@@ -5,7 +5,6 @@
 //! JWT bound to its cookie subject.
 
 use std::path::Path;
-use std::time::Duration;
 
 use axum::Json;
 use axum::Router;
@@ -13,32 +12,16 @@ use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
-use clap::Parser;
 use serde_json::json;
 use uuid::Uuid;
 
 use harness_agent::agent::ServerCtx;
 use harness_agent::api::{self, ApiState};
-use harness_agent::auth::{DEV_JWT_SECRET, issue_access_token};
+use harness_agent::auth::issue_access_token;
 use harness_agent::config::ServerConfig;
 use harness_agent::server::build_router;
 
 const SUBJECT_COOKIE: &str = "ha_sub";
-
-#[derive(Parser)]
-#[command(about = "Browser demo: static page + AG-UI + /api broker")]
-struct Args {
-    /// Demo agent key; supplied to this process only, never to the browser.
-    #[arg(long)]
-    agent_key: String,
-    #[arg(long, default_value = "127.0.0.1")]
-    host: String,
-    #[arg(long, default_value_t = 8000)]
-    port: u16,
-    /// SQLite file holding the demo agent row and sessions.
-    #[arg(long, default_value = "data/demo.db")]
-    db_path: String,
-}
 
 #[derive(Clone)]
 struct DemoState {
@@ -168,43 +151,34 @@ fn demo_router(state: DemoState) -> Router {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let args = Args::parse();
-    if let Some(parent) = Path::new(&args.db_path).parent()
+    let config = ServerConfig::load(Path::new(ServerConfig::DEFAULT_CONFIG_PATH))?;
+    if let Some(parent) = config.db_path.parent()
         && !parent.as_os_str().is_empty()
     {
         std::fs::create_dir_all(parent)?;
     }
-    let profile = harness_agent::agent_profile::AgentProfile {
-        agent_id: "demo-agent".into(),
-        llm_base_url: "http://127.0.0.1:8080/v1".into(),
-        llm_api_key: String::new(),
-        llm_model: None,
-        system_prompt: None,
-        persistent_session: false,
-    };
+    let agent_key = config.demo_api_key;
     let mut ctx = ServerCtx::open(
-        Path::new(&args.db_path),
-        DEV_JWT_SECRET.to_string(),
-        Duration::from_secs(3600),
-        profile,
+        &config.db_path,
+        config.jwt_secret,
+        config.jwt_ttl,
+        config.profile,
     )?
-    .with_demo_api_key(args.agent_key.clone());
-    if let Ok(config) = ServerConfig::load(Path::new(ServerConfig::DEFAULT_CONFIG_PATH))
-        && !config.mcp_endpoints.is_empty()
-    {
+    .with_demo_api_key(agent_key.clone());
+    if !config.mcp_endpoints.is_empty() {
         ctx = ctx.with_mcp_tools(config.mcp_endpoints, config.mcp_ttl);
     }
     let state = DemoState {
         api: ApiState::from_ctx(&ctx, reqwest::Client::new()),
-        agent_key: args.agent_key,
+        agent_key,
     };
-    let agent = Router::new()
+    let app = Router::new()
         .merge(build_router(ctx.clone()))
         .merge(demo_router(state));
-    let bind = format!("{}:{}", args.host, args.port);
+    let bind = config.bind_addr;
     println!("serving http://{bind} (AG-UI + demo /api)");
     let listener = tokio::net::TcpListener::bind(&bind).await?;
-    axum::serve(listener, agent).await?;
+    axum::serve(listener, app).await?;
     ctx.sessions.close().await?;
     Ok(())
 }

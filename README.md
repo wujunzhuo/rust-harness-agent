@@ -33,5 +33,5 @@ Stored events have the shape `{seq, time, type, data}` with `type` values `user/
 
 ```bash
 cp config.example.yaml config.yaml
-cargo run --bin web-demo -- --agent-key <key> --db-path <path>
+cargo run --bin web-demo
 ```

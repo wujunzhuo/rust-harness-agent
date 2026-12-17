@@ -1,4 +1,4 @@
-//! Access tokens used by ACP and REST connections.
+//! Access tokens used by AG-UI and REST connections.
 //!
 //! The Rust service never knows what a `subject` is: it is an opaque identity
 //! chosen by the tenant's own server and carried in the JWT's standard `sub`
@@ -127,7 +127,7 @@ fn map_decode_error(err: &jsonwebtoken::errors::Error) -> AuthError {
     }
 }
 
-/// Verifies the `access_token` presented on ACP and REST connections.
+/// Verifies the `access_token` presented on AG-UI and REST connections.
 ///
 /// The agent never decides who a tenant's users are: it only verifies the
 /// token and uses `agent_id` / `sub` as namespace keys. Production deployments
@@ -291,7 +291,7 @@ sQIDAQAB
                 agent_id: "agent-1".into(),
                 iat: now_secs(),
                 exp: now_secs() + 600,
-                model: Some("viv-fast".into()),
+                model: Some("default-model".into()),
                 llm_base_url: None,
             },
             iss: "internal-service",

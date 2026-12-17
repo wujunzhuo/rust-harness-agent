@@ -1,5 +1,5 @@
 //! Rust replacement for `web/serve.py`: static demo page, browser-facing
-//! token broker and REST helpers, plus the ACP endpoint in one process.
+//! token broker and REST helpers, plus the AG-UI endpoint in one process.
 //!
 //! The agent key never leaves this process. The browser only gets a short-lived
 //! JWT bound to its cookie subject.
@@ -30,14 +30,11 @@ use harness_agent::server::build_router;
 const SUBJECT_COOKIE: &str = "ha_sub";
 
 #[derive(Parser)]
-#[command(about = "Browser demo: static page + ACP + /api broker")]
+#[command(about = "Browser demo: static page + AG-UI + /api broker")]
 struct Args {
     /// Tenant agent key; supplied to this process only, never to the browser.
     #[arg(long)]
     agent_key: String,
-    /// ACP WebSocket URL handed to the page.
-    #[arg(long, default_value = "ws://127.0.0.1:8080/acp")]
-    ws_url: String,
     #[arg(long, default_value = "127.0.0.1")]
     host: String,
     #[arg(long, default_value_t = 8000)]
@@ -51,7 +48,6 @@ struct Args {
 struct DemoState {
     api: ApiState,
     agent_key: String,
-    ws_url: String,
 }
 
 fn subject_from_headers(headers: &HeaderMap) -> (String, Option<String>) {
@@ -129,10 +125,6 @@ impl DemoState {
     }
 }
 
-async fn config(State(state): State<DemoState>) -> Json<serde_json::Value> {
-    Json(json!({ "wsUrl": state.ws_url }))
-}
-
 async fn access_token(State(state): State<DemoState>, headers: HeaderMap) -> Response {
     let (subject, new_cookie) = subject_from_headers(&headers);
     match state.issue(&subject).await {
@@ -172,7 +164,9 @@ async fn chat(State(state): State<DemoState>, headers: HeaderMap, body: Bytes) -
 }
 
 async fn index() -> Html<&'static str> {
-    Html(include_str!("../../web/index.html"))
+    Html(
+        "<!doctype html><html><body><h1>harness-agent demo</h1><p>POST /v1/turn with an AG-UI RunAgentInput body.</p></body></html>",
+    )
 }
 
 async fn vendor() -> Response {
@@ -191,7 +185,6 @@ fn demo_router(state: DemoState) -> Router {
     Router::new()
         .route("/", get(index))
         .route("/vendor/markdown-it.min.js", get(vendor))
-        .route("/api/config", get(config))
         .route("/api/access_token", get(access_token))
         .route("/api/agent", get(agent_info))
         .route("/api/v1/chat/completions", post(chat))
@@ -214,13 +207,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let state = DemoState {
         api: ApiState::from_ctx(&ctx, reqwest::Client::new()),
         agent_key: args.agent_key,
-        ws_url: args.ws_url,
     };
     let agent = Router::new()
         .merge(build_router(ctx.clone()))
         .merge(demo_router(state));
     let bind = format!("{}:{}", args.host, args.port);
-    println!("serving http://{bind} (ACP + demo /api)");
+    println!("serving http://{bind} (AG-UI + demo /api)");
     let listener = tokio::net::TcpListener::bind(&bind).await?;
     axum::serve(listener, agent).await?;
     ctx.sessions.close().await?;

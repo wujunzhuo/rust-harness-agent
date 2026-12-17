@@ -51,7 +51,7 @@ pub struct ApiState {
 
 impl ApiState {
     /// Build the REST state from a server context, using the same agent
-    /// resolver and token verifier as ACP connections.
+    /// resolver and token verifier as AG-UI connections.
     pub fn from_ctx(ctx: &ServerCtx, http: reqwest::Client) -> Self {
         Self {
             store: ctx.store.clone(),
@@ -64,7 +64,7 @@ impl ApiState {
     }
 }
 
-/// Build the `/api/*` router. Merge it with the ACP router in `main.rs`.
+/// Build the `/api/*` router. Merge it with the AG-UI router in `main.rs`.
 pub fn router(state: ApiState) -> Router {
     Router::new()
         .route("/api/access_token", post(access_token))

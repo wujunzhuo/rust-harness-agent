@@ -1,36 +1,27 @@
-//! Assemble and run the HTTP/WebSocket server from a [`ServerCtx`].
+//! Assemble and run the HTTP server from a [`ServerCtx`].
 //!
 //! Keeping this in the library lets a deployment depend on `harness-agent` as
 //! a crate, wire its own [`AgentProfileResolver`] and [`TokenVerifier`], and start the
 //! server without copying the router setup or changing this repository.
 //!
 //! The standalone demo's `/api/*` routes live behind the `demo` feature. A
-//! shim built with `default-features = false` gets only ACP and `/health`: no
+//! shim built with `default-features = false` gets only AG-UI and `/health`: no
 //! demo REST endpoints and no local token issuance are compiled into it.
 
 use std::error::Error;
 
-use agent_client_protocol_http::{AcpHttpServer, CorsOptions, ServerOptions};
 use axum::Router;
+use axum::routing::get;
 
-use crate::agent::{ServerCtx, build_agent};
+use crate::agent::ServerCtx;
 
-/// Build the ACP router (`/acp`, `/health`) so a deployment can merge its own
-/// routes into the same listener.
-pub fn build_router(ctx: ServerCtx) -> Router {
-    AcpHttpServer::new({
-        let ctx = ctx.clone();
-        move || build_agent(ctx.clone())
-    })
-    .with_options(
-        ServerOptions::default()
-            .with_cors(CorsOptions::allow_any_origin())
-            .with_health_endpoint(true),
-    )
-    .into_router()
+/// Build the base router (`/health`) so a deployment can merge its own routes
+/// into the same listener. HTTP turn routes are added by `serve`.
+pub fn build_router(_ctx: ServerCtx) -> Router {
+    Router::new().route("/health", get(|| async { "ok" }))
 }
 
-/// Serve ACP on `bind_addr` until Ctrl-C, then drain queued session writes.
+/// Serve HTTP on `bind_addr` until Ctrl-C, then drain queued session writes.
 ///
 /// With the `demo` feature the `/api/*` REST router is merged in as well.
 pub async fn serve(ctx: ServerCtx, bind_addr: &str) -> Result<(), Box<dyn Error>> {

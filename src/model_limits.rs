@@ -30,6 +30,6 @@ mod tests {
     fn default_limits_are_conservative() {
         let limits = DefaultModelLimits;
         assert_eq!(limits.limits(None), (131_072, 4_096));
-        assert_eq!(limits.limits(Some("viv-fast")), (131_072, 4_096));
+        assert_eq!(limits.limits(Some("default-model")), (131_072, 4_096));
     }
 }

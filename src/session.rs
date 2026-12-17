@@ -92,7 +92,7 @@ struct RegistryInner {
     /// Loaded sessions whose first snapshot has been checked already, so an
     /// interrupted-turn marker is never injected twice.
     repair_checked: HashSet<Key>,
-    /// Process-local sequential turn numbers. ACP sessions have one owner, so
+    /// Process-local sequential turn numbers. AG-UI sessions have one owner, so
     /// no history read is needed to allocate the next turn.
     turn_counters: HashMap<Key, u64>,
 }

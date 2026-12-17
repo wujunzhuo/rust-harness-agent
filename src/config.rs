@@ -80,7 +80,7 @@ impl Default for ServerLimits {
 /// Process-level configuration.
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
-    /// Address the HTTP/WebSocket server binds to.
+    /// Address the HTTP server binds to.
     pub bind_addr: String,
     /// Path of the SQLite file holding sessions, checkpoints and tool results.
     pub db_path: PathBuf,

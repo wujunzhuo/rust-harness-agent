@@ -1,11 +1,11 @@
 //! harness-agent entry point.
 //!
-//! CLI: `harness-agent` / `harness-agent serve` starts the ACP v1 agent server
+//! CLI: `harness-agent` / `harness-agent serve` starts the AG-UI agent server
 //! in standalone demo mode; `harness-agent create-agent` inserts a tenant agent
 //! into the SQLite file named by `config.yaml`. Production deployments depend
 //! on this crate as a library instead: they supply an [`AgentProfileResolver`](harness_agent::store::AgentProfileResolver)
 //! and a token verifier and call [`server::serve`](harness_agent::server::serve).
-//! The server exposes `/acp` (WebSocket + HTTP/SSE), `/health` and `/api/*`.
+//! The server exposes `/v1/turn` (AG-UI HTTP + SSE), `/health` and `/api/*`.
 
 use std::error::Error;
 use std::path::PathBuf;
@@ -19,10 +19,10 @@ use harness_agent::config::{DEFAULT_CONFIG_PATH, ServerConfig};
 use harness_agent::store::{SessionStore, SqliteStore};
 
 /// Default provider endpoint for new agents.
-const DEFAULT_BASE_URL: &str = "https://api.vivgrid.com/v1";
+const DEFAULT_BASE_URL: &str = "http://127.0.0.1:8080/v1";
 
 #[derive(Debug, Parser)]
-#[command(name = "harness-agent", version, about = "Multi-tenant ACP v1 agent")]
+#[command(name = "harness-agent", version, about = "Multi-tenant AG-UI agent")]
 struct Cli {
     /// Path of the server YAML config file (config.yaml by default).
     #[arg(long, global = true, value_name = "PATH", default_value = DEFAULT_CONFIG_PATH)]
@@ -42,7 +42,7 @@ enum Commands {
 #[derive(Debug, clap::Args)]
 struct CreateAgentArgs {
     /// Model name passed to the provider.
-    #[arg(long, default_value = "viv-fast")]
+    #[arg(long, default_value = "default-model")]
     model: String,
     /// OpenAI-compatible base URL, without `/chat/completions`.
     #[arg(long, default_value = DEFAULT_BASE_URL)]
@@ -154,7 +154,7 @@ mod tests {
         let cli = Cli::try_parse_from(["harness-agent", "create-agent"]).unwrap();
         match cli.command {
             Some(Commands::CreateAgent(args)) => {
-                assert_eq!(args.model, "viv-fast");
+                assert_eq!(args.model, "default-model");
                 assert_eq!(args.base_url, DEFAULT_BASE_URL);
                 assert!(!args.persistent_session);
             }

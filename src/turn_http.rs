@@ -1,36 +1,20 @@
-//! Stateless HTTP turn endpoint with DSH-compatible SSE output.
+//! Stateless HTTP turn endpoint speaking AG-UI 1.0 over HTTP + SSE.
 //!
-//! Request: `POST /v1/turn` with `X-Harness-Protocol: vivgrid-turn`, a Bearer
-//! JWT, optional `X-Session-Id`, and a JSON body `{ prompt, system_prompt?,
-//! developer_prompt?, images? }`. Response: `text/event-stream` using the
-//! Vivgrid event prefixes (m/c/g/f/r/u/h/p) used by the Vivgrid LLM gateway.
+//! Request: `POST /v1/turn` with a Bearer JWT, optional `X-Session-Id`, and an
+//! AG-UI `RunAgentInput` body. Response: `text/event-stream` with AG-UI events
+//! (`RUN_STARTED`, `TEXT_MESSAGE_*`, `REASONING_*`, `TOOL_CALL_*`,
+//! `RUN_FINISHED` / `RUN_ERROR`). `threadId` carries the session; when absent a
+//! new one is created and echoed in `RUN_STARTED`.
 //!
-//! Every request is self-contained: it creates a temporary ACP connection,
-//! claims the session, runs one turn and closes. No cross-request state is
-//! required, which suits serverless deployments. The session belongs to the
-//! JWT's `(agent_id, sub)`; a foreign `X-Session-Id` is rejected.
+//! Durable events stay in the append-only DSH store. The AG-UI stream is a
+//! projection of live [`TurnEvent`]s, not a second storage format.
 //!
-//! Error semantics (JSON `{ "error": reason }`, reasons match the ACP
-//! taxonomy in `error.rs`):
-//! - `400 invalid_request` / `empty_prompt` / `unsupported_protocol`: bad input
-//! - `401 missing_access_token` / `invalid_access_token` / `unknown_agent`
-//! - `404 session_not_found`: the id does not exist for this `(agent_id, sub)`
-//! - `409 session_in_use` / `turn_in_progress`: concurrent use of a session
-//! - `500 agent_profile_error` / `storage_error` / `tools_error`: server-side faults
-//!
-//! `POST /v1/turn/close` releases a session without deleting its message log:
-//! same protocol header, Bearer JWT and `X-Session-Id`. It drops process-local
-//! ownership and calls an optional deployment hook (e.g. sandbox cleanup).
-//!
-//! Once the SSE response has started, a turn failure is reported in-band as
-//! `e: { "reason": ... }` followed by `h: error` and `p: finish`. A `: ping`
-//! comment is sent periodically to keep proxies and Safari's fetch stream from
-//! buffering a quiet turn.
+//! `POST /v1/turn/close` releases a session without deleting its message log.
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use agent_client_protocol::v1::schema::{ContentBlock, SessionUpdate};
+use ag_ui::{Event, SseFormatter, TextMessageRole};
 use axum::Router;
 use axum::body::Body;
 use axum::extract::State;
@@ -39,8 +23,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use bytes::Bytes;
 use futures::stream::unfold;
-use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
@@ -53,20 +36,10 @@ use crate::context::ImageRef;
 use crate::http_error::{agent_error, error, session_error, tools_error};
 use crate::model_limits::DefaultModelLimits;
 use crate::turn::{TurnNotifier, run_turn};
+use crate::turn_event::TurnEvent;
 
-pub const PROTOCOL_HEADER: &str = "x-harness-protocol";
-pub const PROTOCOL_VALUE: &str = "vivgrid-turn";
 pub const SESSION_HEADER: &str = "x-session-id";
 
-const PREFIX_MODEL: &str = "m: ";
-const PREFIX_CONTENT: &str = "c: ";
-const PREFIX_REASONING: &str = "g: ";
-const PREFIX_TOOL_CALL: &str = "f: ";
-const PREFIX_TOOL_RESULT: &str = "r: ";
-const PREFIX_USAGE: &str = "u: ";
-const PREFIX_FINISH_REASON: &str = "h: ";
-const PREFIX_FINISH: &str = "p: ";
-const PREFIX_ERROR: &str = "e: ";
 const HEARTBEAT: &[u8] = b": ping\n\n";
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
 
@@ -82,93 +55,89 @@ pub fn router(state: TurnHttpState) -> Router {
         .with_state(state)
 }
 
-#[derive(Debug, Deserialize)]
-struct TurnRequest {
-    prompt: String,
-    #[serde(default)]
-    system_prompt: Option<String>,
-    #[serde(default)]
-    developer_prompt: Option<String>,
-    #[serde(default)]
-    images: Vec<ImageRef>,
+fn bearer(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(header::AUTHORIZATION)?
+        .to_str()
+        .ok()?
+        .strip_prefix("Bearer ")
+        .filter(|t| !t.is_empty())
 }
 
-fn line(prefix: &str, payload: &str) -> Bytes {
-    Bytes::from(format!("{prefix}{payload}\n\n"))
-}
-
-fn line_json(prefix: &str, payload: &Value) -> Bytes {
-    line(
-        prefix,
-        &serde_json::to_string(payload).unwrap_or_else(|_| "{}".into()),
-    )
-}
-
-/// Map one ACP turn event to a Vivgrid SSE line.
-fn event_line(update: SessionUpdate) -> Option<Bytes> {
-    match update {
-        SessionUpdate::AgentMessageChunk(chunk) => match chunk.content {
-            ContentBlock::Text(text) => Some(line(PREFIX_CONTENT, &text.text)),
-            _ => None,
-        },
-        SessionUpdate::AgentThoughtChunk(chunk) => match chunk.content {
-            ContentBlock::Text(text) => Some(line(PREFIX_REASONING, &text.text)),
-            _ => None,
-        },
-        SessionUpdate::ToolCall(call) => {
-            let value = serde_json::to_value(&call).ok()?;
-            let payload = json!({
-                "tool_call_id": value.get("toolCallId").cloned().unwrap_or(Value::Null),
-                "name": value.get("name").cloned().unwrap_or(Value::Null),
-                "arguments": value.get("rawInput").cloned().unwrap_or(Value::Null),
-            });
-            Some(line_json(PREFIX_TOOL_CALL, &payload))
+/// Extract the last user message: text plus standard `image_url` references.
+fn last_user_prompt(messages: &[ag_ui::Message]) -> (String, Vec<ImageRef>) {
+    for message in messages.iter().rev() {
+        let value = match serde_json::to_value(message) {
+            Ok(value) => value,
+            Err(_) => continue,
+        };
+        if value.get("role").and_then(Value::as_str) != Some("user") {
+            continue;
         }
-        SessionUpdate::ToolCallUpdate(update) => {
-            let value = serde_json::to_value(&update).ok()?;
-            let mut text = String::new();
-            if let Some(contents) = value.get("content").and_then(Value::as_array) {
-                for item in contents {
-                    if let Some(t) = item
-                        .get("content")
-                        .and_then(|c| c.get("text"))
-                        .and_then(Value::as_str)
-                    {
-                        text.push_str(t);
+        let mut text = String::new();
+        let mut images = Vec::new();
+        match value.get("content") {
+            Some(Value::String(content)) => text.push_str(content),
+            Some(Value::Array(parts)) => {
+                for part in parts {
+                    match part.get("type").and_then(Value::as_str) {
+                        Some("text") => {
+                            text.push_str(part.get("text").and_then(Value::as_str).unwrap_or(""));
+                        }
+                        Some("image_url") | Some("image") => {
+                            let url = part
+                                .get("image_url")
+                                .and_then(|image| image.get("url"))
+                                .and_then(Value::as_str)
+                                .or_else(|| part.get("url").and_then(Value::as_str));
+                            if let Some(url) = url {
+                                images.push(ImageRef {
+                                    url: url.to_string(),
+                                    mime: "image/png".into(),
+                                });
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
-            let status = value.get("status").and_then(Value::as_str).unwrap_or("");
-            let payload = if status.eq_ignore_ascii_case("failed") {
-                json!({
-                    "tool_call_id": value.get("toolCallId").cloned().unwrap_or(Value::Null),
-                    "error": text,
-                })
-            } else {
-                json!({
-                    "tool_call_id": value.get("toolCallId").cloned().unwrap_or(Value::Null),
-                    "result": text,
-                })
-            };
-            Some(line_json(PREFIX_TOOL_RESULT, &payload))
+            _ => {}
         }
-        _ => None,
+        return (text, images);
+    }
+    (String::new(), Vec::new())
+}
+
+/// Turn one live event into an AG-UI event. `None` events need no transport
+/// counterpart (e.g. a tool call with an empty name).
+fn event_line(event: TurnEvent) -> Option<Event> {
+    match event {
+        TurnEvent::Message { text } => Some(Event::text_message_content(MESSAGE_ID, text)),
+        TurnEvent::Thought { text } => Some(Event::reasoning_message_content(REASONING_ID, text)),
+        TurnEvent::ToolCall {
+            id,
+            name,
+            arguments,
+        } => {
+            let args = serde_json::to_string(&arguments).unwrap_or_else(|_| "{}".into());
+            Some(Event::tool_call_chunk(
+                Some(id.into()),
+                Some(name),
+                Some(args),
+            ))
+        }
+        TurnEvent::ToolResult { id, result, error } => {
+            let content = result.or(error).unwrap_or_default();
+            Some(Event::tool_call_result(MESSAGE_ID, id, content))
+        }
     }
 }
 
-fn protocol_ok(headers: &HeaderMap) -> bool {
-    headers
-        .get(PROTOCOL_HEADER)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.trim().eq_ignore_ascii_case(PROTOCOL_VALUE))
-}
+const MESSAGE_ID: &str = "assistant";
+const REASONING_ID: &str = "reasoning";
 
-/// Explicitly close a turn session. History is kept; only process-local state
-/// and deployment-specific per-session resources are released.
+/// Explicitly close a turn session without deleting its stored history.
 async fn close(State(state): State<TurnHttpState>, headers: HeaderMap) -> Response {
-    if !protocol_ok(&headers) {
-        return error(StatusCode::BAD_REQUEST, "unsupported_protocol");
-    }
     let claims = match bearer(&headers) {
         Some(token) => match state.ctx.verifier.verify(token) {
             Ok(claims) => claims,
@@ -201,37 +170,12 @@ async fn close(State(state): State<TurnHttpState>, headers: HeaderMap) -> Respon
         )
         .await
     {
-        // Cleanup is best-effort: a failed hook must not make the client think
-        // the session is still open. The store TTL is the fallback.
         tracing::error!(err = %err, "session close hook failed");
     }
     StatusCode::NO_CONTENT.into_response()
 }
 
-fn bearer(headers: &HeaderMap) -> Option<&str> {
-    headers
-        .get(header::AUTHORIZATION)?
-        .to_str()
-        .ok()?
-        .strip_prefix("Bearer ")
-        .filter(|t| !t.is_empty())
-}
-
 async fn turn(State(state): State<TurnHttpState>, headers: HeaderMap, body: Bytes) -> Response {
-    if !protocol_ok(&headers) {
-        return error(StatusCode::BAD_REQUEST, "unsupported_protocol");
-    }
-    let body: TurnRequest = match serde_json::from_slice(&body) {
-        Ok(body) => body,
-        Err(err) => {
-            tracing::warn!(err = %err, "invalid turn request body");
-            return error(StatusCode::BAD_REQUEST, "invalid_request");
-        }
-    };
-    if body.prompt.trim().is_empty() {
-        return error(StatusCode::BAD_REQUEST, "empty_prompt");
-    }
-
     let claims = match bearer(&headers) {
         Some(token) => match state.ctx.verifier.verify(token) {
             Ok(claims) => claims,
@@ -240,10 +184,33 @@ async fn turn(State(state): State<TurnHttpState>, headers: HeaderMap, body: Byte
         None => return error(StatusCode::UNAUTHORIZED, "missing_access_token"),
     };
     let auth = AuthContext::from_claims(&claims);
+
+    let input: ag_ui::RunAgentInput = match serde_json::from_slice(&body) {
+        Ok(input) => input,
+        Err(err) => {
+            tracing::warn!(err = %err, "invalid AG-UI run input");
+            return error(StatusCode::BAD_REQUEST, "invalid_request");
+        }
+    };
+    let input_value = serde_json::to_value(&input).unwrap_or(Value::Null);
+    let requested_thread = input_value
+        .get("threadId")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string);
+    let run_id = input_value
+        .get("runId")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let (prompt, images) = last_user_prompt(&input.messages);
+    if prompt.trim().is_empty() && images.is_empty() {
+        return error(StatusCode::BAD_REQUEST, "empty_prompt");
+    }
+
     let agent_id = auth.agent_id.clone();
     let subject = auth.subject_id.clone();
-
-    let mut loaded = match load_by_id(
+    let loaded = match load_by_id(
         state.ctx.store.as_ref(),
         &ServerLimits::default(),
         &DefaultModelLimits,
@@ -251,26 +218,20 @@ async fn turn(State(state): State<TurnHttpState>, headers: HeaderMap, body: Byte
     )
     .await
     {
-        Ok(Some(agent)) => agent,
+        Ok(Some(loaded)) => loaded,
         Ok(None) => return error(StatusCode::UNAUTHORIZED, "unknown_agent"),
         Err(err) => return agent_error(&err, "turn"),
     };
 
-    // Per-request prompt overrides. Developer text is folded into the system
-    // prompt because the engine has a single system role at prompt assembly.
-    let override_prompt = match (body.system_prompt, body.developer_prompt) {
-        (Some(s), Some(d)) => Some(format!("{s}\n\n[Developer]\n{d}")),
-        (Some(s), None) => Some(s),
-        (None, Some(d)) => Some(format!("[Developer]\n{d}")),
-        (None, None) => None,
-    };
-    if let Some(prompt) = override_prompt {
-        loaded.config.system_prompt = prompt;
-    }
-
-    let session_id = match headers.get(SESSION_HEADER).and_then(|v| v.to_str().ok()) {
-        Some(id) if !id.is_empty() => id.to_string(),
-        _ => match state.ctx.sessions.create(&agent_id, &subject).await {
+    let session_id = match requested_thread.or_else(|| {
+        headers
+            .get(SESSION_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .filter(|id| !id.is_empty())
+            .map(str::to_string)
+    }) {
+        Some(id) => id,
+        None => match state.ctx.sessions.create(&agent_id, &subject).await {
             Ok(id) => id,
             Err(err) => return session_error(&err),
         },
@@ -292,7 +253,6 @@ async fn turn(State(state): State<TurnHttpState>, headers: HeaderMap, body: Byte
         Ok(handle) => handle,
         Err(err) => return session_error(&err),
     };
-
     let bound = match BoundApp::from_loaded(
         &loaded,
         &auth,
@@ -307,26 +267,88 @@ async fn turn(State(state): State<TurnHttpState>, headers: HeaderMap, body: Byte
         Err(err) => return tools_error(&err),
     };
 
+    let formatter = Arc::new(SseFormatter::new());
+    let encode_event = |formatter: &SseFormatter, event: &Event| -> Option<Bytes> {
+        match formatter.encode_to_string(event) {
+            Ok(text) => Some(Bytes::from(text)),
+            Err(err) => {
+                tracing::warn!(err = %err, "failed to encode AG-UI event");
+                None
+            }
+        }
+    };
+
     let (tx, rx) = mpsc::unbounded_channel::<Bytes>();
     let final_tx = tx.clone();
-    let notify: TurnNotifier = Arc::new(move |update| {
-        if let Some(line) = event_line(update) {
-            let _ = tx.send(line);
+    let heartbeat_tx = final_tx.clone();
+    if let Some(line) = encode_event(
+        &formatter,
+        &Event::run_started(session_id.clone(), run_id.clone()),
+    ) {
+        let _ = tx.send(line);
+    }
+    if let Some(line) = encode_event(
+        &formatter,
+        &Event::text_message_start(MESSAGE_ID, TextMessageRole::Assistant),
+    ) {
+        let _ = tx.send(line);
+    }
+    if let Some(line) = encode_event(&formatter, &Event::reasoning_message_start(REASONING_ID)) {
+        let _ = tx.send(line);
+    }
+
+    let notify_formatter = formatter.clone();
+    let notify: TurnNotifier = Arc::new(move |event| {
+        if let Some(line) = event_line(event)
+            && let Some(bytes) = encode_event(&notify_formatter, &line)
+        {
+            let _ = tx.send(bytes);
         }
     });
 
     let run_ctx = state.ctx.clone();
-    let run_app = agent_id.clone();
+    let run_agent = agent_id.clone();
     let run_sub = subject.clone();
     let run_sid = session_id.clone();
-    let run_prompt = body.prompt.clone();
-    let run_images = body.images;
+    let run_rid = run_id.clone();
+    tokio::spawn(async move {
+        let result = run_turn(
+            &notify,
+            &run_ctx.sessions,
+            &run_sub,
+            &run_sid,
+            &prompt,
+            images,
+            &bound,
+            turn_handle.turn_id(),
+            turn_handle.token().clone(),
+        )
+        .await;
+        let _ = run_ctx
+            .sessions
+            .end_turn(&run_agent, &run_sub, &run_sid, &turn_handle)
+            .await;
+        if let Some(line) = encode_event(&formatter, &Event::text_message_end(MESSAGE_ID)) {
+            let _ = final_tx.send(line);
+        }
+        if let Some(line) = encode_event(&formatter, &Event::reasoning_message_end(REASONING_ID)) {
+            let _ = final_tx.send(line);
+        }
+        let finished = match result {
+            Ok(_) => Event::run_finished_success(run_sid.clone(), run_rid.clone()),
+            Err(err) => {
+                tracing::error!(err = %err, "turn failed");
+                Event::run_error(err.to_string())
+            }
+        };
+        if let Some(line) = encode_event(&formatter, &finished) {
+            let _ = final_tx.send(line);
+        }
+    });
 
-    // Keep the stream warm during long, quiet LLM/tool phases. The heartbeat
-    // is an SSE comment, ignored by clients that only understand m/c/g/f/r/u/h/p.
+    // Keep quiet turns warm for proxies and browser fetch streams.
     let heartbeat = CancellationToken::new();
     let heartbeat_stop = heartbeat.clone();
-    let heartbeat_tx = final_tx.clone();
     tokio::spawn(async move {
         loop {
             tokio::select! {
@@ -339,67 +361,21 @@ async fn turn(State(state): State<TurnHttpState>, headers: HeaderMap, body: Byte
             }
         }
     });
-
-    tokio::spawn(async move {
-        if let Some(model) = bound.state.llm.model() {
-            let _ = final_tx.send(line(PREFIX_MODEL, model));
+    // Stop the heartbeat when the stream body is dropped.
+    let stream = unfold((rx, heartbeat), |(mut rx, heartbeat)| async move {
+        let item = rx.recv().await;
+        if item.is_none() {
+            heartbeat.cancel();
         }
-        let result = run_turn(
-            &notify,
-            &run_ctx.sessions,
-            &run_sub,
-            &run_sid,
-            &run_prompt,
-            run_images,
-            &bound,
-            turn_handle.turn_id(),
-            turn_handle.token().clone(),
-        )
-        .await;
-        let _ = run_ctx
-            .sessions
-            .end_turn(&run_app, &run_sub, &run_sid, &turn_handle)
-            .await;
-        match result {
-            Ok(result) => {
-                if let Some(usage) = result.usage {
-                    let payload = json!({
-                        "prompt_tokens": usage.input_tokens,
-                        "completion_tokens": usage.output_tokens,
-                        "total_tokens": usage.total_tokens,
-                    });
-                    let _ = final_tx.send(line_json(PREFIX_USAGE, &payload));
-                }
-                let stop = serde_json::to_value(result.outcome.to_stop_reason())
-                    .ok()
-                    .and_then(|value| value.as_str().map(str::to_string))
-                    .unwrap_or_else(|| "end_turn".into());
-                let _ = final_tx.send(line(PREFIX_FINISH_REASON, &stop));
-            }
-            Err(err) => {
-                tracing::error!(err = %err, "turn failed");
-                let _ = final_tx.send(line_json(PREFIX_ERROR, &json!({ "reason": err.reason() })));
-                let _ = final_tx.send(line(PREFIX_FINISH_REASON, "error"));
-            }
-        }
-        heartbeat.cancel();
-        let _ = final_tx.send(line(PREFIX_FINISH, "finish"));
+        item.map(|bytes| (Ok::<Bytes, std::io::Error>(bytes), (rx, heartbeat)))
     });
 
-    let stream = unfold(rx, |mut rx| async move {
-        rx.recv()
-            .await
-            .map(|item| (Ok::<Bytes, std::io::Error>(item), rx))
-    });
     let mut response = Response::new(Body::from_stream(stream));
     *response.status_mut() = StatusCode::OK;
     response.headers_mut().insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("text/event-stream"),
     );
-    if let Ok(value) = HeaderValue::from_str(PROTOCOL_VALUE) {
-        response.headers_mut().insert(PROTOCOL_HEADER, value);
-    }
     if let Ok(value) = HeaderValue::from_str(&session_id) {
         response.headers_mut().insert(SESSION_HEADER, value);
     }
@@ -409,49 +385,43 @@ async fn turn(State(state): State<TurnHttpState>, headers: HeaderMap, body: Byte
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agent_client_protocol::v1::schema::{
-        ContentChunk, TextContent, ToolCall, ToolCallId, ToolCallStatus,
-    };
-
-    fn text(update: SessionUpdate) -> String {
-        String::from_utf8(event_line(update).unwrap().to_vec()).unwrap()
-    }
 
     #[test]
-    fn maps_text_and_thought_chunks() {
-        let content = ContentChunk::new(ContentBlock::Text(TextContent::new("hello")));
+    fn turn_events_map_to_ag_ui_events() {
+        let message = event_line(TurnEvent::Message { text: "hi".into() }).unwrap();
+        assert!(matches!(message, Event::TextMessageContent(_)));
+        assert_eq!(message.event_type(), ag_ui::EventType::TextMessageContent);
+
+        let thought = event_line(TurnEvent::Thought { text: "why".into() }).unwrap();
         assert_eq!(
-            text(SessionUpdate::AgentMessageChunk(content.clone())),
-            "c: hello\n\n"
+            thought.event_type(),
+            ag_ui::EventType::ReasoningMessageContent
         );
-        assert_eq!(
-            text(SessionUpdate::AgentThoughtChunk(content)),
-            "g: hello\n\n"
-        );
+
+        let call = event_line(TurnEvent::ToolCall {
+            id: "c1".into(),
+            name: "bash".into(),
+            arguments: serde_json::json!({"command": "ls"}),
+        })
+        .unwrap();
+        assert_eq!(call.event_type(), ag_ui::EventType::ToolCallChunk);
+
+        let result = event_line(TurnEvent::ToolResult {
+            id: "c1".into(),
+            result: Some("ok".into()),
+            error: None,
+        })
+        .unwrap();
+        assert_eq!(result.event_type(), ag_ui::EventType::ToolCallResult);
     }
 
     #[test]
-    fn heartbeat_is_an_sse_comment() {
-        assert_eq!(HEARTBEAT, b": ping\n\n");
-    }
-
-    #[test]
-    fn maps_turn_failure_event() {
-        let line =
-            String::from_utf8(line_json(PREFIX_ERROR, &json!({ "reason": "llm_error" })).to_vec())
-                .unwrap();
-        assert_eq!(line, "e: {\"reason\":\"llm_error\"}\n\n");
-    }
-
-    #[test]
-    fn maps_tool_call_and_result() {
-        let call = ToolCall::new(ToolCallId::from("call-1"), "Run shell")
-            .name("shell".to_string())
-            .status(ToolCallStatus::Completed)
-            .raw_input(json!({"command": "ls"}));
-        let line = text(SessionUpdate::ToolCall(call));
-        assert!(line.starts_with("f: {"));
-        assert!(line.contains("\"tool_call_id\":\"call-1\""));
-        assert!(line.contains("\"arguments\""));
+    fn ag_ui_events_use_standard_sse_framing() {
+        let formatter = SseFormatter::new();
+        let encoded = formatter
+            .encode_to_string(&Event::run_started("thread-1", "run-1"))
+            .unwrap();
+        assert!(encoded.starts_with("data: {\"type\":\"RUN_STARTED\""));
+        assert!(encoded.ends_with("\n\n"));
     }
 }

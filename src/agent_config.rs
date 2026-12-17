@@ -6,7 +6,7 @@
 //! context window. Budgets and limits come from [`ServerLimits`] and are not
 //! customer configurable. Each request reads only the agent it needs: by API key
 //! when the demo exchanges a tenant secret for a JWT, by id for JWT-authenticated
-//! ACP and REST requests. Validation is per row — one broken agent cannot block
+//! AG-UI and REST requests. Validation is per row — one broken agent cannot block
 //! any other tenant.
 
 use crate::agent_profile::{AgentProfile, AgentProfileResolver, AgentProfileStore};

@@ -7,7 +7,7 @@
 //!
 //! Tool calls within one assistant message are independent and run **in
 //! parallel**, each bounded by the per-tool timeout and racing the turn's
-//! cancellation token. Progress is pushed over ACP as standard
+//! cancellation token. Progress is pushed over AG-UI as standard
 //! `tool_call` / `tool_call_update` session updates, so client SDKs can
 //! render tool activity without any agent-specific protocol.
 
@@ -20,12 +20,6 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use agent_client_protocol::v1::schema::{
-    Content, ContentBlock, ContentChunk, MessageId, SessionId, SessionUpdate, TextContent,
-    ToolCall, ToolCallContent, ToolCallId, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields,
-    ToolKind,
-};
-
 use crate::agent::BoundApp;
 use crate::context::{ChatMessage, ImageRef, ToolCallRequest};
 use crate::error::AgentError;
@@ -34,8 +28,9 @@ use crate::llm_token::LlmTokenCounter;
 use crate::prompt::{Prepared, build_prompt};
 use crate::session::SessionRegistry;
 use crate::tool::{AgentContext, ToolResult};
+use crate::turn_event::TurnEvent;
 
-/// Why a turn ended. Maps 1:1 onto an ACP `StopReason`.
+/// Why a turn ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TurnOutcome {
     EndTurn,
@@ -54,9 +49,8 @@ pub struct TurnUsage {
     pub model: Option<String>,
 }
 
-/// Delivery of live `session/update` events. A transport adapter (ACP or HTTP
-/// SSE) supplies the closure; the turn itself stays transport-agnostic.
-pub type TurnNotifier = Arc<dyn Fn(SessionUpdate) + Send + Sync>;
+/// Delivery of live turn events. A transport adapter supplies the closure.
+pub type TurnNotifier = Arc<dyn Fn(TurnEvent) + Send + Sync>;
 
 /// A turn outcome plus the provider's usage, when it reported any.
 #[derive(Debug, Clone)]
@@ -87,17 +81,6 @@ fn turn_result(
             total_tokens,
             model,
         }),
-    }
-}
-
-impl TurnOutcome {
-    pub fn to_stop_reason(self) -> agent_client_protocol::v1::schema::StopReason {
-        use agent_client_protocol::v1::schema::StopReason;
-        match self {
-            Self::EndTurn => StopReason::EndTurn,
-            Self::Cancelled => StopReason::Cancelled,
-            Self::MaxTurnRequests => StopReason::MaxTurnRequests,
-        }
     }
 }
 
@@ -144,7 +127,7 @@ enum StreamEnd {
 ///
 /// Cancellation is cooperative: `token` is fired by `session/cancel` and
 /// every await point races against it. A cancelled turn returns
-/// [`TurnOutcome::Cancelled`] rather than an error, as the ACP spec requires
+/// [`TurnOutcome::Cancelled`] rather than an error, so callers can treat it as a normal stop
 /// (cancellation-induced exceptions are swallowed and reported as
 /// `stopReason: "cancelled"`).
 ///
@@ -205,7 +188,7 @@ pub async fn run_turn(
     // Tools may need the authenticated end-user id (e.g. to sign scoped
     // credentials for per-user data access).
     ctx.subject_id = bound.auth.subject_id.clone();
-    let session_id = SessionId::from(session_id.to_string());
+    let session_id = session_id.to_string();
     let tool_specs = ctx.tools.openai_specs();
     // Tool definitions count against the model window too.
     let tool_tokens = counter.count(&serde_json::to_string(&tool_specs).unwrap_or_default());
@@ -234,7 +217,7 @@ pub async fn run_turn(
                 sessions,
                 agent_id,
                 subject_id,
-                &session_id.0,
+                &session_id,
                 &token,
             ),
         )
@@ -249,13 +232,7 @@ pub async fn run_turn(
                     // The stored history was unbalanced by a crash. Tell the
                     // client in-band; the in-memory marker only aligns the
                     // prompt and is never written back.
-                    let notice_id = MessageId::from(Uuid::now_v7().simple().to_string());
-                    send_chunk(
-                        notify,
-                        &session_id,
-                        &notice_id,
-                        crate::context::INTERRUPTED_TURN_NOTICE,
-                    );
+                    send_chunk(notify, crate::context::INTERRUPTED_TURN_NOTICE);
                 }
                 messages
             }
@@ -282,11 +259,6 @@ pub async fn run_turn(
         let mut tool_calls: BTreeMap<usize, PartialToolCall> = BTreeMap::new();
         // Why the provider ended this completion, if it reported one.
         let mut finish_reason = None;
-        // All chunks of one assistant message share this id; a new LLM call
-        // (e.g. after tool results) starts a new message. Reasoning chunks use
-        // their own id so clients can render and collapse them separately.
-        let message_id = MessageId::from(Uuid::now_v7().simple().to_string());
-        let thought_id = MessageId::from(Uuid::now_v7().simple().to_string());
 
         let stream_end = loop {
             tokio::select! {
@@ -310,11 +282,11 @@ pub async fn run_turn(
                             totals.2 = totals.2.saturating_add(total_tokens);
                         }
                         LlmDelta::Reasoning(text) => {
-                            send_thought_chunk(notify, &session_id, &thought_id, &text);
+                            send_thought_chunk(notify, &text);
                         }
                         LlmDelta::Text(text) => {
                             content.push_str(&text);
-                            send_chunk(notify, &session_id, &message_id, &text);
+                            send_chunk(notify, &text);
                         }
                         LlmDelta::ToolCallStart { index, id, name } => {
                             if index >= MAX_TOOL_CALLS_PER_RESPONSE {
@@ -368,7 +340,7 @@ pub async fn run_turn(
                 .append_with_model(
                     agent_id,
                     subject_id,
-                    &session_id.0,
+                    &session_id,
                     turn_id,
                     counted(ChatMessage::assistant(content), &counter),
                     response_model,
@@ -424,7 +396,7 @@ pub async fn run_turn(
             batch.push((counted(message, &counter), request_model.clone()));
         }
         sessions
-            .append_tool_batch(agent_id, subject_id, &session_id.0, turn_id, batch)
+            .append_tool_batch(agent_id, subject_id, &session_id, turn_id, batch)
             .await?;
         if token.is_cancelled() {
             return Ok(TurnOutcome::Cancelled.into());
@@ -440,7 +412,6 @@ pub async fn run_turn(
 }
 
 /// Longest tool-call title before truncation.
-const TITLE_MAX_CHARS: usize = 80;
 
 /// Run every tool call requested by one assistant message.
 ///
@@ -454,21 +425,21 @@ const TITLE_MAX_CHARS: usize = 80;
 async fn run_tool_calls(
     notify: &TurnNotifier,
     agent: &AgentContext,
-    session_id: &SessionId,
+    session_id: &str,
     calls: &[ToolCallRequest],
     token: &CancellationToken,
     deadline: Instant,
 ) -> Vec<Result<ToolResult, String>> {
     for call in calls {
-        send_tool_call_started(notify, session_id, call);
+        send_tool_call_started(notify, call);
     }
 
     // The callback owns clones of the connection handle and session id, and
     // is cloned into each parallel task — no `Sync` bound needed.
     let notify_cx = notify.clone();
-    let notify_session = session_id.clone();
+    let _ = session_id;
     let on_result = move |call: &ToolCallRequest, result: &Result<ToolResult, String>| {
-        send_tool_call_finished(&notify_cx, &notify_session, call, result);
+        send_tool_call_finished(&notify_cx, call, result);
     };
     execute_tool_calls(agent, calls, token, deadline, on_result).await
 }
@@ -562,123 +533,45 @@ fn parse_arguments(raw: &str) -> Result<serde_json::Value, String> {
 }
 
 /// Send one `session/update` announcing a tool call (status `in_progress`).
-fn send_tool_call_started(notify: &TurnNotifier, session_id: &SessionId, call: &ToolCallRequest) {
+fn send_tool_call_started(notify: &TurnNotifier, call: &ToolCallRequest) {
     let arguments = parse_arguments(&call.arguments).unwrap_or_default();
-    let tool_call = ToolCall::new(
-        ToolCallId::from(call.id.clone()),
-        tool_title(&call.name, &arguments),
-    )
-    .name(call.name.clone())
-    .kind(tool_kind(&call.name))
-    .status(ToolCallStatus::InProgress)
-    .raw_input(arguments);
-    send_session_update(notify, session_id, SessionUpdate::ToolCall(tool_call));
+    notify(TurnEvent::ToolCall {
+        id: call.id.clone(),
+        name: call.name.clone(),
+        arguments,
+    });
 }
 
 /// Send one `session/update` reporting a tool call's outcome: `completed`
 /// with text/diff content, or `failed` with the error message.
 fn send_tool_call_finished(
     notify: &TurnNotifier,
-    session_id: &SessionId,
     call: &ToolCallRequest,
     result: &Result<ToolResult, String>,
 ) {
-    let (status, content, raw_output) = match result {
-        Ok(tool_result) => (
-            ToolCallStatus::Completed,
-            vec![text_content(&tool_result.text)],
-            Some(serde_json::json!(tool_result.text)),
-        ),
-        Err(message) => (
-            ToolCallStatus::Failed,
-            vec![text_content(&format!("error: {message}"))],
-            None,
-        ),
+    let (result_text, error_text) = match result {
+        Ok(tool_result) => (Some(tool_result.text.clone()), None),
+        Err(message) => (None, Some(format!("error: {message}"))),
     };
-
-    let mut fields = ToolCallUpdateFields::new().status(status).content(content);
-    if let Some(raw_output) = raw_output {
-        fields = fields.raw_output(raw_output);
-    }
-    send_session_update(
-        notify,
-        session_id,
-        SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
-            ToolCallId::from(call.id.clone()),
-            fields,
-        )),
-    );
-}
-
-/// A tool result rendered as one text content block.
-fn text_content(text: &str) -> ToolCallContent {
-    ToolCallContent::Content(Content::new(ContentBlock::Text(TextContent::new(text))))
-}
-
-/// Human-readable title for a tool call, derived from its arguments.
-fn tool_title(name: &str, arguments: &serde_json::Value) -> String {
-    match name {
-        "bash" => {
-            let command = arguments
-                .get("command")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("?");
-            truncate_chars(command, TITLE_MAX_CHARS)
-        }
-        _ => format!("Run {name}"),
-    }
-}
-
-/// Map tool names onto ACP `ToolKind`s so clients pick the right icon.
-fn tool_kind(name: &str) -> ToolKind {
-    match name {
-        "bash" => ToolKind::Execute,
-        _ => ToolKind::Other,
-    }
-}
-
-fn truncate_chars(text: &str, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
-        text.to_string()
-    } else {
-        let mut out: String = text.chars().take(max_chars).collect();
-        out.push('…');
-        out
-    }
+    notify(TurnEvent::ToolResult {
+        id: call.id.clone(),
+        result: result_text,
+        error: error_text,
+    });
 }
 
 /// Send one `agent_message_chunk` update.
-fn send_chunk(notify: &TurnNotifier, session_id: &SessionId, message_id: &MessageId, text: &str) {
-    send_session_update(
-        notify,
-        session_id,
-        SessionUpdate::AgentMessageChunk(
-            ContentChunk::new(ContentBlock::Text(TextContent::new(text)))
-                .message_id(message_id.clone()),
-        ),
-    );
+fn send_chunk(notify: &TurnNotifier, text: &str) {
+    notify(TurnEvent::Message {
+        text: text.to_string(),
+    });
 }
 
 /// Send one `agent_thought_chunk` update (model reasoning, not final answer).
-fn send_thought_chunk(
-    notify: &TurnNotifier,
-    session_id: &SessionId,
-    message_id: &MessageId,
-    text: &str,
-) {
-    send_session_update(
-        notify,
-        session_id,
-        SessionUpdate::AgentThoughtChunk(
-            ContentChunk::new(ContentBlock::Text(TextContent::new(text)))
-                .message_id(message_id.clone()),
-        ),
-    );
-}
-
-/// Hand one `session/update` to the transport's notifier.
-fn send_session_update(notify: &TurnNotifier, _session_id: &SessionId, update: SessionUpdate) {
-    notify(update);
+fn send_thought_chunk(notify: &TurnNotifier, text: &str) {
+    notify(TurnEvent::Thought {
+        text: text.to_string(),
+    });
 }
 
 #[cfg(test)]
@@ -1022,16 +915,5 @@ mod tests {
         };
         merge_tool_call_start(&mut call, "call-1".into(), String::new());
         assert_eq!(call.name, "bash");
-    }
-
-    // -- title / kind mapping --------------------------------------------------
-
-    #[test]
-    fn titles_and_kinds_follow_the_tool_name() {
-        let args = serde_json::json!({ "command": "ls -la" });
-        assert_eq!(tool_title("bash", &args), "ls -la");
-        assert_eq!(tool_title("echo", &args), "Run echo");
-        assert_eq!(tool_kind("bash"), ToolKind::Execute);
-        assert_eq!(tool_kind("echo"), ToolKind::Other);
     }
 }

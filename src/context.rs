@@ -93,7 +93,7 @@ pub struct ToolCallRequest {
 }
 
 /// A reference to an image the model should see. The URL is authoritative;
-/// callers send ACP `ImageContent.data` as a placeholder and put the real
+/// callers send AG-UI `ImageContent.data` as a placeholder and put the real
 /// address in `uri`, so no image bytes are stored or forwarded by the engine.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImageRef {

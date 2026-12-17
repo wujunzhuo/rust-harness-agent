@@ -1,7 +1,7 @@
 //! Consistent JSON error responses for the engine's HTTP endpoints.
 //!
 //! Reasons reuse the stable discriminators from [`crate::error::AgentError`],
-//! so the same failure means the same thing over ACP and HTTP. Internal error
+//! so the same failure means the same thing over AG-UI and HTTP. Internal error
 //! text is logged server-side and never exposed in the response body.
 
 use axum::Json;

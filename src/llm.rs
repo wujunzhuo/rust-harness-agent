@@ -438,7 +438,7 @@ impl PromptBody {
         tools: &[Value],
         max_completion_tokens: Option<u32>,
     ) -> Self {
-        // Omitting `model` lets the provider choose; Vivgrid also supports
+        // Omitting `model` lets the provider choose; The provider also supports
         // backend-managed model selection this way.
         let head = match model {
             Some(model) => {

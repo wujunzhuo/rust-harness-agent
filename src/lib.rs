@@ -1,7 +1,7 @@
 //! # harness-agent
 //!
-//! A minimal server-side agent that speaks the Agent Client Protocol (ACP) v1
-//! over WebSocket (via `agent-client-protocol` + `agent-client-protocol-http`).
+//! A minimal server-side agent runtime. Deployments expose AG-UI over HTTP + SSE;
+//! the engine itself is transport-agnostic and keeps DSH events in its store.
 //!
 
 pub mod agent;
@@ -28,4 +28,5 @@ pub mod session;
 pub mod store;
 pub mod tool;
 pub mod turn;
+pub mod turn_event;
 pub mod turn_http;

@@ -1,14 +1,13 @@
 [package]
 name = "harness-agent"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "A minimal server-side agent speaking AG-UI over HTTP + SSE"
 license = "Apache-2.0"
 
 [features]
 # The standalone demo's REST API and HMAC token issuance.
-# Deployment shims should build with `default-features = false` so none of it
-# is compiled into their binary.
+# Library users can build with `default-features = false` to exclude these.
 default = ["demo"]
 demo = []
 

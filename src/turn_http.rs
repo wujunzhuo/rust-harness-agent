@@ -306,6 +306,24 @@ async fn turn(State(state): State<TurnHttpState>, headers: HeaderMap, body: Byte
         }
     });
 
+    // Keep quiet turns warm for proxies and browser fetch streams. The sender
+    // lives in this task; it is dropped when the turn ends so the stream closes.
+    let heartbeat = CancellationToken::new();
+    let heartbeat_stop = heartbeat.clone();
+    let heartbeat_task_stop = heartbeat.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = sleep(HEARTBEAT_INTERVAL) => {
+                    if heartbeat_tx.send(Bytes::from_static(HEARTBEAT)).is_err() {
+                        break;
+                    }
+                }
+                _ = heartbeat_task_stop.cancelled() => break,
+            }
+        }
+    });
+
     let run_ctx = state.ctx.clone();
     let run_agent = agent_id.clone();
     let run_sub = subject.clone();
@@ -344,22 +362,7 @@ async fn turn(State(state): State<TurnHttpState>, headers: HeaderMap, body: Byte
         if let Some(line) = encode_event(&formatter, &finished) {
             let _ = final_tx.send(line);
         }
-    });
-
-    // Keep quiet turns warm for proxies and browser fetch streams.
-    let heartbeat = CancellationToken::new();
-    let heartbeat_stop = heartbeat.clone();
-    tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                _ = sleep(HEARTBEAT_INTERVAL) => {
-                    if heartbeat_tx.send(Bytes::from_static(HEARTBEAT)).is_err() {
-                        break;
-                    }
-                }
-                _ = heartbeat_stop.cancelled() => break,
-            }
-        }
+        heartbeat_stop.cancel();
     });
     // Stop the heartbeat when the stream body is dropped.
     let stream = unfold((rx, heartbeat), |(mut rx, heartbeat)| async move {

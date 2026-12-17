@@ -47,6 +47,25 @@ pub trait EndpointResolver: Send + Sync {
     async fn resolve(&self, agent: &AgentBinding) -> Result<McpEndpoint, String>;
 }
 
+/// Resolver that always returns the same endpoint.
+#[derive(Clone)]
+pub struct StaticEndpoint {
+    endpoint: McpEndpoint,
+}
+
+impl StaticEndpoint {
+    pub fn new(endpoint: McpEndpoint) -> Self {
+        Self { endpoint }
+    }
+}
+
+#[async_trait]
+impl EndpointResolver for StaticEndpoint {
+    async fn resolve(&self, _agent: &AgentBinding) -> Result<McpEndpoint, String> {
+        Ok(self.endpoint.clone())
+    }
+}
+
 /// Keeps simple static/mock resolvers ergonomic: a plain closure still works
 /// anywhere an [`EndpointResolver`] is expected.
 #[async_trait]

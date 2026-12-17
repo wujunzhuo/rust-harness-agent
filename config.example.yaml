@@ -24,3 +24,10 @@ agent_profile:
   llm_api_key: ""
   system_prompt: ""
   persistent_session: false
+
+# Optional static MCP endpoint. Uncomment to expose remote MCP tools.
+# mcp:
+#   endpoint: https://skill.example.com/mcp/space-id
+#   token: REPLACE_WITH_MCP_TOKEN
+#   headers: {}
+#   tools_cache_ttl_secs: 300

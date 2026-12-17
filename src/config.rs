@@ -12,6 +12,7 @@ use serde::Deserialize;
 use crate::agent_profile::AgentProfile;
 use crate::context::ContextConfig;
 use crate::llm_token::TokenizerKind;
+use crate::mcp::McpEndpoint;
 
 /// Built-in system prompt for agents that do not set one.
 pub const DEFAULT_SYSTEM_PROMPT: &str = "You are a general-purpose agent running on a server. Your only tool is `bash`, which runs a single shell command in a fresh temporary directory. There is no persistent workspace and no file-editing tool: use shell commands to inspect data, run programs and produce results, and verify your work as you go. Be concise.";
@@ -90,9 +91,16 @@ pub struct ServerConfig {
     pub demo_api_key: String,
     /// The single agent this engine serves.
     pub profile: AgentProfile,
+    /// Optional static MCP endpoint.
+    pub mcp: Option<McpEndpoint>,
+    /// Cache lifetime for MCP tool listings.
+    pub mcp_ttl: Duration,
 }
 
 impl ServerConfig {
+    /// Default config file path.
+    pub const DEFAULT_CONFIG_PATH: &'static str = DEFAULT_CONFIG_PATH;
+
     /// Load from `path`. The file is mandatory: it holds the persistent JWT
     /// secret. A missing or malformed file is a hard error (fail fast); agents
     /// and sessions live in the SQLite database named by `db_path`.
@@ -122,6 +130,8 @@ impl ServerConfig {
             jwt_secret: file.jwt_secret,
             jwt_ttl: Duration::from_secs(file.jwt_ttl_secs),
             demo_api_key: file.demo_api_key,
+            mcp: file.mcp.endpoint(),
+            mcp_ttl: Duration::from_secs(file.mcp.tools_cache_ttl_secs),
             profile: AgentProfile {
                 agent_id: file.agent_profile.agent_id,
                 llm_base_url: file.agent_profile.llm_base_url,
@@ -136,7 +146,7 @@ impl ServerConfig {
     }
 }
 
-/// Wire format of the config file (camelCase, unknown fields rejected).
+/// Wire format of the config file (snake_case, unknown fields rejected).
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "snake_case")]
 struct ServerConfigFile {
@@ -152,6 +162,46 @@ struct ServerConfigFile {
     demo_api_key: String,
     #[serde(default)]
     agent_profile: AgentProfileFile,
+    #[serde(default)]
+    mcp: McpFile,
+}
+
+/// Optional static MCP endpoint. An empty `endpoint` disables MCP tools.
+#[derive(Debug, Deserialize)]
+#[serde(default, rename_all = "snake_case")]
+struct McpFile {
+    endpoint: String,
+    token: String,
+    headers: std::collections::HashMap<String, String>,
+    tools_cache_ttl_secs: u64,
+}
+
+impl McpFile {
+    fn endpoint(&self) -> Option<McpEndpoint> {
+        if self.endpoint.trim().is_empty() {
+            return None;
+        }
+        Some(McpEndpoint {
+            url: self.endpoint.clone(),
+            token: self.token.clone(),
+            headers: self
+                .headers
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+        })
+    }
+}
+
+impl Default for McpFile {
+    fn default() -> Self {
+        Self {
+            endpoint: String::new(),
+            token: String::new(),
+            headers: std::collections::HashMap::new(),
+            tools_cache_ttl_secs: 60,
+        }
+    }
 }
 
 /// Single agent profile in the config file.
@@ -188,6 +238,7 @@ impl Default for ServerConfigFile {
             jwt_ttl_secs: default_jwt_ttl_secs(),
             demo_api_key: String::new(),
             agent_profile: AgentProfileFile::default(),
+            mcp: McpFile::default(),
         }
     }
 }

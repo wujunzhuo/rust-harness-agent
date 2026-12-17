@@ -20,6 +20,7 @@ use uuid::Uuid;
 use harness_agent::agent::ServerCtx;
 use harness_agent::api::{self, ApiState};
 use harness_agent::auth::{DEV_JWT_SECRET, issue_access_token};
+use harness_agent::config::ServerConfig;
 use harness_agent::server::build_router;
 
 const SUBJECT_COOKIE: &str = "ha_sub";
@@ -181,13 +182,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         system_prompt: None,
         persistent_session: false,
     };
-    let ctx = ServerCtx::open(
+    let mut ctx = ServerCtx::open(
         Path::new(&args.db_path),
         DEV_JWT_SECRET.to_string(),
         Duration::from_secs(3600),
         profile,
     )?
     .with_demo_api_key(args.agent_key.clone());
+    if let Ok(config) = ServerConfig::load(Path::new(ServerConfig::DEFAULT_CONFIG_PATH))
+        && let Some(endpoint) = config.mcp
+    {
+        ctx = ctx.with_mcp_tools(endpoint, config.mcp_ttl);
+    }
     let state = DemoState {
         api: ApiState::from_ctx(&ctx, reqwest::Client::new()),
         agent_key: args.agent_key,

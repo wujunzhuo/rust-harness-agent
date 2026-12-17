@@ -22,6 +22,8 @@ async-trait = "0.1"
 # AG-UI 1.0 protocol types and SSE framing.
 ag-ui = "1.0"
 axum = "0.8"
+# Permissive CORS so browsers can call the SSE endpoint directly.
+tower-http = { version = "0.6", features = ["cors"] }
 bytes = "1"
 futures = "0.3"
 # OpenAI-compatible chat completions client (SSE streaming).

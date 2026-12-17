@@ -2,7 +2,7 @@
 //!
 //! `build_router` can be merged into another router by library users.
 //!
-//! The standalone demo's `/api/*` routes live behind the `demo` feature. A
+//! The standalone demo's `/api/*` routes live behind the `demo` feature.
 //! With `default-features = false`, the demo REST routes and local token
 //! issuance are not compiled.
 
@@ -10,6 +10,7 @@ use std::error::Error;
 
 use axum::Router;
 use axum::routing::get;
+use tower_http::cors::CorsLayer;
 
 use crate::agent::ServerCtx;
 
@@ -32,6 +33,9 @@ pub async fn serve(ctx: ServerCtx, bind_addr: &str) -> Result<(), Box<dyn Error>
         &ctx,
         reqwest::Client::new(),
     )));
+
+    // Browsers connect directly to the SSE endpoint, so allow all origins.
+    let agent = agent.layer(CorsLayer::permissive());
 
     let listener = tokio::net::TcpListener::bind(bind_addr).await?;
     axum::serve(listener, agent)

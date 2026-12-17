@@ -18,6 +18,7 @@ use axum::routing::{get, post};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::RwLock;
+use tower_http::cors::CorsLayer;
 use uuid::Uuid;
 
 use harness_agent::agent::ServerCtx;
@@ -253,7 +254,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let app = Router::new()
         .merge(build_router(ctx.clone()))
         .merge(turn_router(TurnHttpState { ctx }))
-        .merge(demo_router(state));
+        .merge(demo_router(state))
+        .layer(CorsLayer::permissive());
     let bind = config.bind_addr;
     println!("serving http://{bind} (AG-UI + demo /api)");
     let listener = tokio::net::TcpListener::bind(&bind).await?;

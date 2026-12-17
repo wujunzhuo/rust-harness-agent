@@ -530,6 +530,7 @@ dependencies = [
  "tiktoken-rs",
  "tokio",
  "tokio-util",
+ "tower-http",
  "tracing",
  "uuid",
 ]

@@ -1,1342 +1,268 @@
-<!DOCTYPE html>
-<html lang="zh">
+<!doctype html>
+<html lang="en">
 <head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>harness-agent 演示</title>
-<style>
-  :root {
-    --bg: #f5f6f8; --panel: #ffffff; --panel2: #f2f4f7; --border: #dfe3e8;
-    --text: #1f2329; --muted: #6b7280; --accent: #2563eb; --ok: #1a7f37;
-    --warn: #9a6700; --err: #d1242f; --user: #dbeafe; --assistant: #ffffff;
-    --shadow: 0 1px 3px rgba(16, 24, 40, .08);
-  }
-  * { box-sizing: border-box; }
-  html, body { height: 100%; }
-  body {
-    margin: 0 auto; padding: 16px; max-width: 1280px;
-    background: var(--bg); color: var(--text);
-    font: 14px/1.5 -apple-system, "Segoe UI", Roboto, "Helvetica Neue",
-      "PingFang SC", "Microsoft YaHei", sans-serif;
-    height: 100vh; height: 100dvh; overflow: hidden;
-    display: grid; grid-template-rows: auto minmax(0, 1fr); gap: 12px;
-  }
-  header {
-    padding: 10px 14px; background: var(--panel);
-    border: 1px solid var(--border); border-radius: 10px;
-    box-shadow: var(--shadow);
-    display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
-  }
-  header h1 { font-size: 15px; margin: 0 12px 0 0; font-weight: 600; }
-  header .app-info {
-    margin-left: auto; display: flex; gap: 12px; flex-wrap: wrap;
-    font-size: 12px; color: var(--muted);
-  }
-  header .app-info b { color: var(--text); font-weight: 600; }
-  header .app-info-label { margin-right: 4px; }
-  header input {
-    background: #fff; border: 1px solid var(--border); color: var(--text);
-    border-radius: 6px; padding: 6px 9px; font-size: 13px;
-  }
-  header input:focus, .composer textarea:focus {
-    outline: 2px solid rgba(37, 99, 235, .25); outline-offset: 0;
-    border-color: var(--accent);
-  }
-    button {
-    background: var(--accent); color: #fff; border: 0; border-radius: 6px;
-    padding: 7px 14px; font-size: 13px; cursor: pointer;
-  }
-  button:disabled { background: var(--panel2); color: var(--muted); cursor: not-allowed; }
-  button.ghost { background: #fff; color: var(--text); border: 1px solid var(--border); }
-  .status {
-    width: 9px; height: 9px; flex: 0 0 auto; margin-left: 6px;
-    border-radius: 50%; background: #c6ccd6; box-shadow: 0 0 0 2px rgba(198, 204, 214, .2);
-  }
-  .status.ok { background: var(--ok); box-shadow: 0 0 0 3px rgba(26, 127, 55, .18); }
-  #workspace {
-    min-height: 0; display: grid; grid-template-columns: 230px minmax(0, 1fr); gap: 12px;
-  }
-  aside {
-    min-height: 0; overflow: hidden; background: var(--panel);
-    border: 1px solid var(--border); border-radius: 10px;
-    display: grid; grid-template-rows: auto minmax(0, 1fr);
-  }
-  .aside-head {
-    padding: 10px 12px; border-bottom: 1px solid var(--border);
-    display: flex; align-items: center; justify-content: space-between;
-    font-size: 13px; font-weight: 600;
-  }
-  .aside-head .actions { display: flex; gap: 6px; }
-  button.small { padding: 4px 8px; font-size: 12px; }
-  #sessionList { min-height: 0; overflow-y: auto; padding: 8px; display: flex; flex-direction: column; gap: 6px; }
-  .session-row { display: flex; gap: 4px; align-items: stretch; }
-  .session-item {
-    flex: 1; min-width: 0; text-align: left; background: transparent; color: var(--text);
-    border: 1px solid transparent; border-radius: 7px; padding: 8px 9px;
-    display: block;
-  }
-  .session-item:hover, .session-row:hover .session-item { background: var(--panel2); }
-  .session-row.active .session-item { background: #e8efff; border-color: #bfdbfe; }
-  .session-del {
-    flex: 0 0 18px; padding: 0; background: transparent; color: #b9c0ca;
-    border: 0; border-radius: 4px; font-size: 12px; line-height: 1;
-    opacity: .55; transition: opacity .12s ease, background .12s ease;
-  }
-  .session-row:hover .session-del { opacity: 1; }
-  .session-del:hover { color: var(--err); background: #fff2f0; }
-  .session-item .sid { font-size: 12px; font-weight: 600; }
-  .session-item .when { font-size: 11px; color: var(--muted); }
-  main {
-    min-height: 0; overflow: hidden; background: var(--panel);
-    border: 1px solid var(--border); border-radius: 10px;
-    display: grid; grid-template-rows: minmax(0, 1fr) auto;
-  }
-  #chat {
-    min-height: 0; overflow-y: auto; overscroll-behavior: contain;
-    scrollbar-gutter: stable;
-    padding: 20px 22px; display: flex; flex-direction: column; gap: 10px;
-  }
-  /* Never let flexbox squash messages/tool cards to fit; overflow the chat
-     and scroll instead (otherwise `overflow: hidden` cards collapse). */
-  #chat > * { flex: 0 0 auto; }
-  .msg { max-width: min(78%, 760px); padding: 9px 12px; border-radius: 10px; white-space: pre-wrap;
-         word-break: break-word; border: 1px solid var(--border); background: var(--assistant);
-         box-shadow: var(--shadow); }
-  .msg.user { align-self: flex-end; background: var(--user); border-color: #bfdbfe; }
-  .msg.assistant { align-self: flex-start; }
-  .msg.system { align-self: center; background: transparent; border: 0; box-shadow: none;
-                color: var(--muted); font-size: 12px; max-width: 100%; }
-  .msg.error { align-self: center; background: #fff1f0; border-color: #ffccc7; color: #a8071a;
-               font-size: 13px; max-width: 90%; }
-  .stop { display: block; margin-top: 6px; font-size: 11px; color: var(--muted); }
-  .usage {
-    display: block; margin-top: 5px; padding-top: 4px;
-    border-top: 1px dashed var(--border); font-size: 11px; color: var(--muted);
-  }
-
-  /* Markdown rendered inside assistant messages --------------------------- */
-  .msg.assistant { white-space: normal; }
-  .msg.assistant > :first-child { margin-top: 0; }
-  .msg.assistant > :last-child { margin-bottom: 0; }
-  .msg.assistant p { margin: 0 0 8px; }
-  .msg.assistant h1, .msg.assistant h2, .msg.assistant h3,
-  .msg.assistant h4, .msg.assistant h5, .msg.assistant h6 {
-    margin: 12px 0 6px; line-height: 1.3;
-  }
-  .msg.assistant h1 { font-size: 1.35em; }
-  .msg.assistant h2 { font-size: 1.22em; }
-  .msg.assistant h3 { font-size: 1.1em; }
-  .msg.assistant ul, .msg.assistant ol { margin: 4px 0 8px; padding-left: 22px; }
-  .msg.assistant li { margin: 2px 0; }
-  .msg.assistant code {
-    background: var(--panel2); padding: 1px 4px; border-radius: 4px;
-    font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-size: .92em;
-  }
-  .msg.assistant pre {
-    margin: 8px 0; padding: 9px 11px; background: #f6f8fa;
-    border: 1px solid var(--border); border-radius: 8px; overflow-x: auto;
-  }
-  .msg.assistant pre code { background: none; padding: 0; font-size: 12px; }
-  .msg.assistant blockquote {
-    margin: 8px 0; padding: 2px 10px; border-left: 3px solid var(--border);
-    color: var(--muted);
-  }
-  .msg.assistant a { color: var(--accent); }
-  .msg.assistant table {
-    border-collapse: collapse; margin: 8px 0; font-size: 13px;
-    display: block; overflow-x: auto; max-width: 100%;
-  }
-  .msg.assistant th, .msg.assistant td {
-    border: 1px solid var(--border); padding: 4px 8px; text-align: left; white-space: nowrap;
-  }
-  .msg.assistant th { background: var(--panel2); }
-  .msg.assistant hr { border: 0; border-top: 1px solid var(--border); margin: 10px 0; }
-
-  /* Tool call cards ------------------------------------------------------- */
-  .tool {
-    align-self: flex-start; max-width: min(82%, 760px); width: 100%; background: var(--panel);
-    border: 1px solid var(--border); border-radius: 8px; box-shadow: var(--shadow);
-    overflow: hidden;
-  }
-  .tool .tool-head {
-    display: flex; align-items: center; gap: 8px; width: 100%; text-align: left;
-    padding: 8px 11px; background: transparent; color: var(--text); border: 0;
-    border-radius: 0; font: inherit; font-size: 12.5px; cursor: pointer;
-  }
-  .tool .tool-head:hover { background: var(--panel2); }
-  .tool .tool-icon { flex: 0 0 auto; }
-  .tool .name {
-    flex: 0 1 auto; min-width: 0;
-    font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
-    font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-  }
-  .tool .tool-name-detail { color: var(--muted); font-size: 11.5px; flex: 0 0 auto; }
-  .tool .tool-summary {
-    flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis;
-    white-space: nowrap; color: var(--muted); font-size: 11.5px;
-  }
-  .tool.expanded .tool-summary { display: none; }
-  .tool .badge { font-size: 11px; padding: 1px 7px; border-radius: 10px;
-                 border: 1px solid var(--border); flex: 0 0 auto; }
-  .badge.in_progress { color: var(--warn); border-color: #e3b341; background: #fffbe6; }
-  .badge.completed { color: var(--ok); border-color: #95d5a8; background: #f0fdf4; }
-  .badge.failed { color: var(--err); border-color: #ffa39e; background: #fff2f0; }
-  .badge.pending { color: var(--muted); }
-  .badge.in_progress, .thought-status.streaming { animation: pulse 1.2s ease-in-out infinite; }
-  @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: .55; } }
-  @media (prefers-reduced-motion: reduce) {
-    .badge.in_progress, .thought-status.streaming { animation: none; }
-  }
-  .tool .chev { margin-left: auto; color: var(--muted); font-size: 11px;
-                transition: transform .15s ease; flex: 0 0 auto; }
-  .tool.expanded .chev { transform: rotate(90deg); }
-  .tool .tool-body { display: none; border-top: 1px solid var(--border); padding: 8px 11px 11px; }
-  .tool.expanded .tool-body { display: block; }
-  .tool-section { margin-top: 8px; }
-  .tool-section[hidden] { display: none; }
-  .tool-section .label { font-size: 11px; font-weight: 600; color: var(--muted);
-                         margin-bottom: 3px; letter-spacing: .03em; }
-  .tool-section.error .label { color: var(--err); }
-  .tool pre {
-    margin: 0; padding: 7px 9px; background: var(--panel2); border: 1px solid var(--border);
-    border-radius: 6px; font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
-    font-size: 12px; white-space: pre-wrap; word-break: break-word; color: var(--text);
-  }
-  .tool-section.error pre { background: #fff2f0; border-color: #ffccc7; color: #a8071a; }
-
-  /* Reasoning / thinking block -------------------------------------------- */
-  .thought {
-    align-self: flex-start; max-width: min(82%, 760px); width: 100%;
-    background: #fbfcfe; border: 1px dashed var(--border); border-radius: 8px;
-    overflow: hidden;
-  }
-  .thought .thought-head {
-    display: flex; align-items: center; gap: 8px; width: 100%; text-align: left;
-    padding: 7px 11px; background: transparent; border: 0; color: var(--muted);
-    font: inherit; font-size: 12.5px; cursor: pointer;
-  }
-  .thought .thought-head:hover { background: var(--panel2); }
-  .thought .thought-title { font-weight: 600; color: var(--text); }
-  .thought .thought-status { font-size: 11px; color: var(--muted); }
-  .thought .chev { margin-left: auto; font-size: 11px; transition: transform .15s ease; }
-  .thought.expanded .chev { transform: rotate(90deg); }
-  .thought .thought-body {
-    display: none; border-top: 1px dashed var(--border);
-    padding: 8px 12px 10px; color: var(--muted); font-size: 12.5px;
-    white-space: pre-wrap; word-break: break-word;
-    max-height: 340px; overflow-y: auto; overscroll-behavior: contain;
-  }
-  .thought.expanded .thought-body { display: block; }
-
-  /* Each session owns its own pane; only the active one is displayed. */
-  .session-pane { display: none; flex-direction: column; gap: 10px; min-height: 0; }
-  .session-pane.active { display: flex; }
-
-  .composer { padding: 14px 18px; border-top: 1px solid var(--border); background: var(--panel);
-              display: flex; gap: 8px; align-items: flex-end; }
-  .composer textarea {
-    flex: 1; background: #fff; border: 1px solid var(--border); color: var(--text);
-    border-radius: 8px; padding: 9px 11px; font: inherit; resize: vertical; min-height: 40px;
-  }
-  code { background: var(--panel2); padding: 0 3px; border-radius: 3px; }
-  a { color: var(--accent); }
-
-  @media (max-width: 640px) {
-    body { padding: 8px; gap: 8px; }
-    #chat { padding: 12px; }
-    .composer { padding: 10px 12px; }
-    .msg, .tool, .thought { max-width: 100%; }
-    #workspace { grid-template-columns: 120px minmax(0, 1fr); gap: 8px; }
-    .session-item .when { display: none; }
-  }
-
-  /* Always-visible scrollbars (macOS overlay scrollbars otherwise hide) */
-  * { scrollbar-width: thin; scrollbar-color: #c6ccd6 transparent; }
-  ::-webkit-scrollbar { width: 10px; height: 10px; }
-  ::-webkit-scrollbar-track { background: transparent; }
-  ::-webkit-scrollbar-thumb {
-    background: #c6ccd6; border: 2px solid transparent; background-clip: content-box;
-    border-radius: 8px;
-  }
-  ::-webkit-scrollbar-thumb:hover { background: #a9b1bf; background-clip: content-box; }
-</style>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Harness Agent</title>
+  <style>
+    :root {
+      --bg: #f5f6f8; --panel: #fff; --text: #1f2329; --muted: #6b7280;
+      --line: #e3e6ea; --accent: #2563eb; --err: #c0392b; --ok: #1a7f37;
+    }
+    * { box-sizing: border-box; }
+    html, body { height: 100%; margin: 0; }
+    body {
+      display: grid; grid-template-rows: auto minmax(0, 1fr); gap: 12px;
+      padding: 16px; max-width: 960px; margin: 0 auto;
+      background: var(--bg); color: var(--text);
+      font: 14px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+    header {
+      display: flex; flex-wrap: wrap; align-items: center; gap: 10px;
+      padding: 10px 14px; background: var(--panel);
+      border: 1px solid var(--line); border-radius: 10px;
+    }
+    header h1 { font-size: 15px; margin: 0 8px 0 0; }
+    #title { font-weight: 600; margin-right: auto; }
+    #status { width: 9px; height: 9px; border-radius: 50%; background: #c6ccd6; }
+    #status.ok { background: var(--ok); box-shadow: 0 0 0 3px rgba(26,127,55,.18); }
+    #info { font-size: 12px; color: var(--muted); }
+    main {
+      min-height: 0; display: grid; grid-template-rows: minmax(0,1fr) auto;
+      background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
+    }
+    #chat { min-height: 0; overflow-y: auto; padding: 18px 20px; display: flex; flex-direction: column; gap: 10px; }
+    #chat > * { flex: 0 0 auto; }
+    .msg { max-width: min(80%, 760px); padding: 9px 12px; border-radius: 10px;
+           white-space: pre-wrap; overflow-wrap: anywhere; border: 1px solid var(--line); }
+    .msg.user { align-self: flex-end; background: #eef2ff; border-color: #bfdbfe; }
+    .msg.assistant { align-self: flex-start; background: var(--panel); white-space: normal; }
+    .msg.assistant p { margin: 0 0 8px; }
+    .msg.assistant pre { padding: 8px 10px; background: #f6f8fa; border: 1px solid var(--line); border-radius: 8px; overflow-x: auto; }
+    .msg.error { align-self: center; background: #fff1f0; border-color: #ffccc7; color: var(--err); }
+    .thought, .tool { align-self: flex-start; max-width: min(82%, 760px); width: 100%;
+      border: 1px solid var(--line); border-radius: 8px; overflow: hidden; background: #fbfcfe; }
+    .thought .head, .tool .head { width: 100%; text-align: left; padding: 7px 11px; border: 0;
+      background: transparent; color: var(--muted); font: inherit; font-size: 12.5px; cursor: pointer; }
+    .thought .head b, .tool .head b { color: var(--text); }
+    .body { display: none; border-top: 1px dashed var(--line); padding: 8px 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
+    .thought.open .body, .tool.open .body { display: block; }
+    .composer { display: flex; gap: 8px; align-items: flex-end; padding: 14px 18px; border-top: 1px solid var(--line); }
+    textarea { flex: 1; min-height: 42px; max-height: 180px; resize: vertical; padding: 9px 11px;
+      border: 1px solid var(--line); border-radius: 8px; font: inherit; outline: none; }
+    textarea:focus { border-color: var(--accent); }
+    button { padding: 9px 16px; border: 1px solid var(--accent); border-radius: 8px;
+      background: var(--accent); color: #fff; font: inherit; cursor: pointer; }
+    button:disabled { opacity: .45; cursor: default; }
+    button.ghost { background: var(--panel); color: var(--text); border-color: var(--line); }
+  </style>
 </head>
 <body>
-<header>
-  <h1>harness-agent</h1>
-  <span id="status" class="status" title="WebSocket 连接状态"></span>
-  <div id="appInfo" class="app-info"
-       title="app 表配置：请求模型名、上下文窗口、回复预算；可能与消息下方 provider 返回的 model 不同"></div>
-</header>
-<div id="workspace">
-  <aside>
-    <div class="aside-head">
-      <span>会话</span>
-      <span class="actions">
-        <button id="newSession" class="ghost small" title="新建会话">＋</button>
-      </span>
-    </div>
-    <div id="sessionList"></div>
-  </aside>
+  <header>
+    <h1>Harness Agent</h1>
+    <span id="title">New conversation</span>
+    <span id="status" title="Connection status"></span>
+    <span id="info"></span>
+  </header>
   <main>
     <div id="chat"></div>
     <div class="composer">
-      <textarea id="input" placeholder="输入消息，Enter 发送，Shift+Enter 换行" rows="2"></textarea>
-      <button id="sendBtn" disabled>发送</button>
-      <button id="cancelBtn" class="ghost" disabled>取消</button>
+      <textarea id="input" placeholder="Type a message. Enter to send, Shift+Enter for a new line." rows="2"></textarea>
+      <button id="send" disabled>Send</button>
+      <button id="cancel" class="ghost" disabled>Cancel</button>
     </div>
   </main>
-</div>
-<script src="vendor/markdown-it.min.js"></script>
-<script>
-"use strict";
-const $ = (id) => document.getElementById(id);
+  <script src="/vendor/markdown-it.min.js"></script>
+  <script>
+    const $ = (id) => document.getElementById(id);
+    const SESSION_KEY = "harnessAgent.thread";
+    const TITLE_KEY = "harnessAgent.title";
+    const md = window.markdownit ? window.markdownit({ html: false, linkify: true, breaks: true }) : null;
 
-let ws = null;
-let nextId = 1;
-let accessToken = null;
-let accessTokenExpiresAt = 0;      // Unix seconds
-let promptRunning = false;
-let runningSessionId = null;       // the session whose turn is in flight
-let activeSessionId = null;
-const sessions = new Map();        // sessionId -> per-session state
-const sessionTitles = new Map();    // sessionId -> locally chosen title (never sent to the agent)
-const pending = new Map();         // request id -> {resolve, reject}
-const failedSessions = new Set();  // load failures: skip them on the next refresh
-let nextThoughtKey = 1;            // fallback key for chunks without messageId
+    let token = null;
+    let threadId = sessionStorage.getItem(SESSION_KEY) || "";
+    let sending = false;
+    let controller = null;
+    const bubbles = new Map();
+    const thoughts = new Map();
+    const tools = new Map();
 
-// ---- per-tab state -------------------------------------------------------
-// sessionStorage is scoped to this tab. It now holds several sessions, each
-// with its own transcript. The subject is an HttpOnly cookie owned by the
-// Python server; only it can exchange the app key for an access token.
-const TAB_KEY = "harnessAgent.tab";
-let restoring = false;
-let reconnectTimer = null;
-let wsUrl = null;
-let connecting = false;
-
-function newSessionState(id, transcript) {
-  return {
-    id,
-    transcript: Array.isArray(transcript) ? transcript.slice(-200) : [],
-    pane: null,
-    assistantEls: new Map(),
-    thoughtEls: new Map(),
-    toolEls: new Map(),
-    lastAssistantEl: null,
-    needsRender: Array.isArray(transcript) && transcript.length > 0,
-  };
-}
-function activeSession() {
-  return activeSessionId ? sessions.get(activeSessionId) || null : null;
-}
-function markSessionUnreachable(id, persistent) {
-  // Only a missing session is hidden across refreshes; "in use" is transient.
-  if (persistent) failedSessions.add(id);
-  sessionTitles.delete(id);
-  sessionInfos = sessionInfos.filter((item) => item.sessionId !== id);
-}
-
-function loadTab() {
-  try { return JSON.parse(sessionStorage.getItem(TAB_KEY) || "{}") || {}; }
-  catch (_) { return {}; }
-}
-function saveTab() {
-  try {
-    sessionStorage.setItem(TAB_KEY, JSON.stringify({
-      sessions: [...sessions.values()].map((s) => ({ id: s.id, transcript: s.transcript })),
-      titles: Object.fromEntries(sessionTitles),
-      failedSessions: [...failedSessions],
-      activeSessionId,
-    }));
-  } catch (_) { /* storage disabled or full: the demo still works */ }
-}
-const saved = loadTab();
-for (const item of (Array.isArray(saved.sessions) ? saved.sessions : [])) {
-  if (item && typeof item.id === "string") {
-    sessions.set(item.id, newSessionState(item.id, item.transcript));
-  }
-}
-for (const [id, title] of Object.entries(saved.titles || {})) {
-  if (typeof title === "string") sessionTitles.set(id, title);
-}
-for (const id of (Array.isArray(saved.failedSessions) ? saved.failedSessions : [])) {
-  if (typeof id === "string") failedSessions.add(id);
-}
-activeSessionId = sessions.has(saved.activeSessionId)
-  ? saved.activeSessionId
-  : (sessions.keys().next().value || null);
-
-// The status light means exactly one thing: the ACP WebSocket is open.
-function setConnected(on) {
-  $("status").classList.toggle("ok", !!on);
-}
-
-// ---- access token --------------------------------------------------------
-// The browser NEVER sees the app API key. It asks the Python tenant server
-// for a short-lived exchange of its cookie-bound subject for a JWT.
-async function fetchAccessToken(force) {
-  const now = Date.now() / 1000;
-  if (!force && accessToken && accessTokenExpiresAt - now > 60) return accessToken;
-  let res;
-  try {
-    res = await fetch("/api/access_token", { credentials: "same-origin", cache: "no-store" });
-  } catch (e) {
-    throw new Error("无法获取访问凭证：" + e.message);
-  }
-  if (!res.ok) {
-    let reason = "";
-    try { reason = (await res.json()).error || ""; } catch (_) { /* ignore */ }
-    throw new Error("access_token 获取失败：" + (reason || res.status));
-  }
-  const data = await res.json();
-  if (!data.access_token) throw new Error("access_token 响应缺少 access_token");
-  accessToken = data.access_token;
-  accessTokenExpiresAt = Number(data.expires_at) || 0;
-  return accessToken;
-}
-
-// ---- JSON-RPC plumbing ---------------------------------------------------
-function request(method, params) {
-  return new Promise((resolve, reject) => {
-    const id = nextId++;
-    pending.set(id, { resolve, reject });
-    ws.send(JSON.stringify({ jsonrpc: "2.0", id, method, params }));
-  });
-}
-function notify(method, params) {
-  ws.send(JSON.stringify({ jsonrpc: "2.0", method, params }));
-}
-function formatError(err) {
-  if (!err) return "未知错误";
-  const reason = err.data && err.data.reason ? ` (${err.data.reason})` : "";
-  const msg = err.message || JSON.stringify(err);
-  return `#${err.code} ${msg}${reason}`;
-}
-
-// Header shows app-table settings, not the model a provider reports per reply.
-function formatTokens(n) {
-  return Number.isFinite(n) && n >= 1024 && n % 1024 === 0
-    ? `${n / 1024}K` : String(n ?? "—");
-}
-function renderAppInfo(info) {
-  const box = $("appInfo");
-  if (!box) return;
-  box.innerHTML = "";
-  const rows = [
-    ["model", String(info.model || "—")],
-    ["context", info.context_model_window == null ? "auto" : formatTokens(info.context_model_window)],
-    ["output", formatTokens(info.context_max_output_tokens)],
-  ];
-  for (const [label, value] of rows) {
-    const item = el("span");
-    item.appendChild(el("span", "app-info-label", label));
-    item.appendChild(el("b", "", value));
-    box.appendChild(item);
-  }
-}
-async function loadAppInfo() {
-  try {
-    const res = await fetch("/api/app", { credentials: "same-origin", cache: "no-store" });
-    if (!res.ok) return;
-    renderAppInfo(await res.json());
-  } catch (_) { /* informational only: never block the connection */ }
-}
-
-// ---- rendering helpers ---------------------------------------------------
-function el(tag, cls, text) {
-  const n = document.createElement(tag);
-  if (cls) n.className = cls;
-  if (text !== undefined) n.textContent = text;
-  return n;
-}
-function paneFor(s) {
-  if (!s) return $("chat");
-  if (!s.pane) {
-    const pane = el("div", "session-pane");
-    $("chat").appendChild(pane);
-    s.pane = pane;
-  }
-  return s.pane;
-}
-function showActivePane() {
-  for (const s of sessions.values()) {
-    if (s.pane) s.pane.classList.toggle("active", s.id === activeSessionId);
-  }
-}
-const NEAR_BOTTOM_PX = 48;
-function isNearBottom() {
-  const c = $("chat");
-  return c.scrollHeight - c.scrollTop - c.clientHeight <= NEAR_BOTTOM_PX;
-}
-function scrollToBottom() {
-  const c = $("chat");
-  c.scrollTop = c.scrollHeight;
-}
-function addMsg(cls, text, s) {
-  const follow = isNearBottom();
-  const n = el("div", "msg " + cls, text);
-  paneFor(s || null).appendChild(n);
-  if (!restoring && s) pushTranscript(s, { kind: cls, text });
-  if (follow) scrollToBottom();
-  return n;
-}
-function pushTranscript(s, rec) {
-  if (!s) return;
-  if (typeof rec.text === "string" && rec.text.length > 2000) {
-    rec.text = rec.text.slice(0, 2000) + "…";
-  }
-  s.transcript.push(rec);
-  if (s.transcript.length > 200) s.transcript = s.transcript.slice(-200);
-  saveTab();
-}
-function flushTranscript(s) {
-  if (!s) return;
-  for (const seg of s.assistantEls.values()) {
-    if (seg._raw && !seg._recorded) {
-      pushTranscript(s, { kind: "assistant", text: seg._raw });
-      seg._recorded = true;
+    function setStatus(ok) { $("status").classList.toggle("ok", !!ok); }
+    function addMessage(cls, text) {
+      const n = document.createElement("div");
+      n.className = "msg " + cls;
+      n.textContent = text;
+      $("chat").appendChild(n);
+      $("chat").scrollTop = $("chat").scrollHeight;
+      return n;
     }
-  }
-  for (const box of s.thoughtEls.values()) {
-    const text = box._body.textContent;
-    if (text && !box._recorded) {
-      pushTranscript(s, { kind: "thought", text });
-      box._recorded = true;
+    function render(node, raw) {
+      if (md) node.innerHTML = md.render(raw || "");
+      else node.textContent = raw || "";
+      $("chat").scrollTop = $("chat").scrollHeight;
     }
-  }
-}
-function resetSession(s) {
-  s.transcript = [];
-  s.assistantEls.clear(); s.thoughtEls.clear(); s.toolEls.clear();
-  s.lastAssistantEl = null;
-  if (s.pane) s.pane.innerHTML = "";
-  s.needsRender = false;
-}
-function renderTranscript(s) {
-  if (!s || !s.transcript.length) return;
-  restoring = true;
-  for (const rec of s.transcript) {
-    const text = typeof rec.text === "string" ? rec.text : "";
-    if (rec.kind === "assistant") {
-      const seg = el("div", "msg assistant", "");
-      seg._raw = text;
-      paneFor(s).appendChild(seg);
-      renderAssistant(seg);
-      seg._recorded = true;
-    } else if (rec.kind === "thought") {
-      const box = addThought("replay", s);
-      box._body.textContent = text;
-      markThoughtDone(box);
-      box.classList.remove("expanded");
-      box._head.setAttribute("aria-expanded", "false");
-      box._recorded = true;
-    } else if (rec.kind === "tool") {
-      addMsg("system", "🔧 " + text, s);
-    } else {
-      addMsg(rec.kind || "system", text, s);
+    function block(kind, label) {
+      const box = document.createElement("div");
+      box.className = kind;
+      const head = document.createElement("button");
+      head.className = "head";
+      head.innerHTML = "<b>" + label + "</b>";
+      const body = document.createElement("div");
+      body.className = "body";
+      head.onclick = () => box.classList.toggle("open");
+      box.appendChild(head); box.appendChild(body);
+      $("chat").appendChild(box);
+      box._body = body;
+      box.classList.add("open");
+      return box;
     }
-  }
-  restoring = false;
-  scrollToBottom();
-}
 
-// ---- Markdown rendering (markdown-it) ------------------------------------
-const md = window.markdownit
-  ? window.markdownit({ html: false, linkify: true, breaks: true })
-  : null;
-if (md) {
-  const defaultLinkOpen = md.renderer.rules.link_open
-    || ((tokens, idx, options, env, self) => self.renderToken(tokens, idx, options));
-  md.renderer.rules.link_open = (tokens, idx, options, env, self) => {
-    tokens[idx].attrSet("target", "_blank");
-    tokens[idx].attrSet("rel", "noopener noreferrer");
-    return defaultLinkOpen(tokens, idx, options, env, self);
-  };
-}
-function renderAssistant(seg) {
-  if (!seg) return;
-  if (md) seg.innerHTML = md.render(seg._raw || "");
-  else seg.textContent = seg._raw || "";
-  seg.style.display = "block";
-}
-function queueAssistantRender(seg) {
-  if (!seg || seg._frame != null) return;
-  seg._frame = requestAnimationFrame(() => {
-    seg._frame = null;
-    const follow = isNearBottom();
-    renderAssistant(seg);
-    if (follow) scrollToBottom();
-  });
-}
-
-// ---- reasoning blocks ----------------------------------------------------
-function addThought(messageId, s) {
-  const follow = isNearBottom();
-  const box = el("div", "thought expanded");
-  const head = el("button", "thought-head");
-  head.type = "button";
-  head.title = "点击展开/收起推理过程";
-  head.setAttribute("aria-expanded", "true");
-  head.appendChild(el("span", "thought-icon", "🧠"));
-  head.appendChild(el("span", "thought-title", "推理过程"));
-  const status = el("span", "thought-status streaming", "思考中…");
-  head.appendChild(status);
-  head.appendChild(el("span", "chev", "▶"));
-  const body = el("div", "thought-body");
-  box.appendChild(head);
-  box.appendChild(body);
-  head.addEventListener("click", () => {
-    box._pinned = true;
-    const expanded = box.classList.toggle("expanded");
-    head.setAttribute("aria-expanded", String(expanded));
-    if (!expanded) markThoughtDone(box);
-  });
-  box._head = head;
-  box._body = body;
-  box._status = status;
-  box._pinned = false;
-  box._messageId = messageId;
-  paneFor(s).appendChild(box);
-  if (follow) scrollToBottom();
-  return box;
-}
-function markThoughtDone(box) {
-  box._status.classList.remove("streaming");
-  if (box._status.textContent === "思考中…") box._status.textContent = "已完成";
-}
-function collapseThoughts(s) {
-  if (!s) return;
-  for (const box of s.thoughtEls.values()) {
-    markThoughtDone(box);
-    if (box._pinned) continue;
-    box.classList.remove("expanded");
-    box._head.setAttribute("aria-expanded", "false");
-  }
-}
-function finishThoughts(s) {
-  if (!s) return;
-  for (const box of s.thoughtEls.values()) {
-    markThoughtDone(box);
-    if (!box._pinned) {
-      box.classList.remove("expanded");
-      box._head.setAttribute("aria-expanded", "false");
+    async function getToken() {
+      const res = await fetch("/api/access_token", { cache: "no-store" });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || "token_unavailable");
+      token = data.access_token;
+      setStatus(true);
+      $("send").disabled = false;
     }
-  }
-}
 
-// ---- tool cards ----------------------------------------------------------
-function stringifyValue(value) {
-  if (value == null) return "";
-  if (typeof value === "string") return value;
-  try { return JSON.stringify(value, null, 2); } catch (_) { return String(value); }
-}
-function makeSection(labelText, error) {
-  const sec = el("div", "tool-section" + (error ? " error" : ""));
-  sec.appendChild(el("div", "label", labelText));
-  const pre = el("pre");
-  sec.appendChild(pre);
-  sec.hidden = true;
-  return { sec, pre };
-}
-function setSection(box, key, value) {
-  const section = box._sections[key];
-  if (!section) return;
-  const text = stringifyValue(value).trim();
-  section.pre.textContent = text;
-  section.sec.hidden = !text;
-}
-function expandTool(box) {
-  box.classList.add("expanded");
-  if (box._head) box._head.setAttribute("aria-expanded", "true");
-}
-function addToolCall(u, s) {
-  const follow = isNearBottom();
-  const box = el("div", "tool");
-  const head = el("button", "tool-head");
-  head.type = "button";
-  head.title = "点击展开/收起详情";
-  head.setAttribute("aria-expanded", "false");
-  head.appendChild(el("span", "tool-icon", "🔧"));
-  const title = u.title || u.name || "tool";
-  head.appendChild(el("span", "name", title));
-  if (u.name && u.name !== title) head.appendChild(el("span", "tool-name-detail", u.name));
-  const summary = el("span", "tool-summary", u.status === "completed" ? "完成" : "运行中…");
-  head.appendChild(summary);
-  const badge = el("span", "badge " + (u.status || "pending"), u.status || "pending");
-  head.appendChild(badge);
-  head.appendChild(el("span", "chev", "▶"));
-  head.addEventListener("click", () => {
-    const expanded = box.classList.toggle("expanded");
-    head.setAttribute("aria-expanded", String(expanded));
-  });
-  box.appendChild(head);
-  const body = el("div", "tool-body");
-  const sections = {
-    input: makeSection("输入 · rawInput", false),
-    output: makeSection("输出 · rawOutput", false),
-    error: makeSection("错误", true),
-  };
-  for (const section of Object.values(sections)) body.appendChild(section.sec);
-  box.appendChild(body);
-  box._badge = badge;
-  box._head = head;
-  box._title = title;
-  box._summary = summary;
-  box._sections = sections;
-  paneFor(s).appendChild(box);
-  if (follow) scrollToBottom();
-  return box;
-}
-function deepText(node) {
-  if (node == null) return "";
-  if (typeof node === "string") return node;
-  if (typeof node !== "object") return "";
-  if (typeof node.text === "string") return node.text;
-  for (const [key, value] of Object.entries(node)) {
-    // `type` is a discriminator ("content"/"text"/"diff"), not display text.
-    if (key === "type") continue;
-    const t = deepText(value);
-    if (t) return t;
-  }
-  return "";
-}
-function toolPreview(content) {
-  if (!Array.isArray(content)) return "";
-  const parts = [];
-  for (const item of content) {
-    if (!item || typeof item !== "object") continue;
-    if (item.type === "diff") parts.push(`[diff ${item.path || ""}]`);
-    else {
-      const t = deepText(item);
-      if (t) parts.push(t);
-    }
-  }
-  return parts.join("\n");
-}
-function oneLine(text, max = 90) {
-  const lines = String(text || "")
-    .split("\n")
-    .map((part) => part.trim())
-    .filter(Boolean);
-  const meaningful = lines.find((line) => !/^(exit_code:|stdout:|stderr:)/.test(line));
-  const line = meaningful || lines[0] || "";
-  return line.length > max ? line.slice(0, max) + "…" : line;
-}
-
-// ---- session/update handling (routed by sessionId) -----------------------
-function handleUpdate(params) {
-  if (!params || !params.sessionId) return;
-  const s = sessions.get(String(params.sessionId));
-  if (!s) return;                 // updates for sessions we do not track
-  const u = params.update;
-  if (!u) return;
-  switch (u.sessionUpdate) {
-    case "user_message_chunk": {
-      // Only replay emits user chunks; a live prompt carries its text in the
-      // request itself. Recording it here lets us title restored sessions.
-      const c = u.content;
-      const t = c && c.type === "text" ? c.text : "";
-      if (!t && !(Array.isArray(c) ? c : [c]).some((b) => b && b.type === "image" && b.uri)) break;
-      const follow = isNearBottom();
-      if (t) addMsg("user", t, s);
-      for (const b of (Array.isArray(c) ? c : [c])) {
-        if (b && b.type === "image" && b.uri) addImageMsg("user", b.uri, s);
+    function apply(event) {
+      switch (event.type) {
+        case "RUN_STARTED":
+          if (event.threadId) {
+            threadId = event.threadId;
+            sessionStorage.setItem(SESSION_KEY, threadId);
+          }
+          break;
+        case "TEXT_MESSAGE_START": {
+          const node = addMessage("assistant", "");
+          node._raw = "";
+          bubbles.set(event.messageId, node);
+          break;
+        }
+        case "TEXT_MESSAGE_CONTENT": {
+          const node = bubbles.get(event.messageId);
+          if (node) { node._raw += event.delta || ""; render(node, node._raw); }
+          break;
+        }
+        case "REASONING_MESSAGE_START":
+          thoughts.set(event.messageId, block("thought", "Reasoning"));
+          break;
+        case "REASONING_MESSAGE_CONTENT": {
+          const box = thoughts.get(event.messageId);
+          if (box) { box._body.textContent += event.delta || ""; $("chat").scrollTop = $("chat").scrollHeight; }
+          break;
+        }
+        case "REASONING_MESSAGE_END": {
+          const box = thoughts.get(event.messageId);
+          if (box) box.classList.remove("open");
+          break;
+        }
+        case "TOOL_CALL_CHUNK": {
+          let box = tools.get(event.toolCallId);
+          if (!box) {
+            box = block("tool", "Tool: " + (event.toolCallName || "tool"));
+            box._args = "";
+            tools.set(event.toolCallId, box);
+          }
+          box._args += event.delta || "";
+          box._body.textContent = box._args;
+          break;
+        }
+        case "TOOL_CALL_RESULT": {
+          const box = tools.get(event.toolCallId);
+          if (box) {
+            const content = event.content;
+            box._body.textContent += "\n\nResult: " + (typeof content === "string" ? content : JSON.stringify(content));
+            box.classList.remove("open");
+          }
+          break;
+        }
+        case "RUN_ERROR":
+          addMessage("error", event.message || "Run failed");
+          break;
+        case "RUN_FINISHED":
+          setStatus(true);
+          break;
+        default:
+          break;
       }
-      if (follow) scrollToBottom();
-      break;
     }
-    case "agent_thought_chunk": {
-      const c = u.content;
-      const t = c && c.type === "text" ? c.text : "";
-      if (!t) break;
-      const key = u.messageId || `thought-${nextThoughtKey++}`;
-      const follow = isNearBottom();
-      let box = s.thoughtEls.get(key);
-      if (!box) {
-        box = addThought(key, s);
-        s.thoughtEls.set(key, box);
+
+    async function send() {
+      const text = $("input").value.trim();
+      if (!text || sending || !token) return;
+      $("input").value = "";
+      addMessage("user", text);
+      if (!$("title").textContent || $("title").textContent === "New conversation") {
+        const title = text.replace(/\s+/g, " ").slice(0, 32);
+        $("title").textContent = title;
+        sessionStorage.setItem(TITLE_KEY, title);
       }
-      box._body.textContent += t;
-      box._status.textContent = "思考中…";
-      box._status.classList.add("streaming");
-      if (!box._pinned) {
-        box.classList.add("expanded");
-        box._head.setAttribute("aria-expanded", "true");
-      }
-      if (follow) scrollToBottom();
-      break;
-    }
-    case "agent_message_chunk": {
-      const c = u.content;
-      const t = c && c.type === "text" ? c.text : "";
-      const imageBlocks = (Array.isArray(c) ? c : [c]).filter((b) => b && b.type === "image" && b.uri);
-      if (!t && !imageBlocks.length) break;
-      collapseThoughts(s);
-      const key = u.messageId || "assistant";
-      let seg = s.assistantEls.get(key);
-      if (!seg) {
-        seg = el("div", "msg assistant", "");
-        seg._raw = "";
-        paneFor(s).appendChild(seg);
-        s.assistantEls.set(key, seg);
-      }
-      seg._raw += t;
-      for (const b of imageBlocks) {
-        const img = document.createElement("img");
-        img.src = b.uri;
-        img.alt = "image";
-        img.style.maxWidth = "320px";
-        img.style.borderRadius = "8px";
-        seg.appendChild(img);
-      }
-      s.lastAssistantEl = seg;
-      queueAssistantRender(seg);
-      break;
-    }
-    case "tool_call": {
-      collapseThoughts(s);
-      const box = addToolCall(u, s);
-      if (u.toolCallId) s.toolEls.set(u.toolCallId, box);
-      if (u.rawInput !== undefined) setSection(box, "input", u.rawInput);
-      break;
-    }
-    case "tool_call_update": {
-      const box = s.toolEls.get(u.toolCallId);
-      if (!box) return;
-      const follow = isNearBottom();
-      if (u.status) {
-        box._badge.textContent = u.status;
-        box._badge.className = "badge " + u.status;
-      }
-      const contentText = toolPreview(u.content);
-      const detail = contentText || deepText(u.rawOutput) || stringifyValue(u.rawOutput);
-      if (u.status === "failed") {
-        const errText = contentText || deepText(u.rawOutput) || "工具执行失败";
-        setSection(box, "error", errText);
-        setSection(box, "output", "");
-        box._summary.textContent = oneLine(errText) || "失败";
-        expandTool(box);
-      } else {
-        setSection(box, "output", u.rawOutput !== undefined ? u.rawOutput : contentText);
-        setSection(box, "error", "");
-        box._summary.textContent =
-          u.status === "completed" ? (oneLine(detail) || "完成") : "运行中…";
-      }
-      if (u.rawInput !== undefined) setSection(box, "input", u.rawInput);
-      if ((u.status === "completed" || u.status === "failed") && !box._recorded) {
-        pushTranscript(s, {
-          kind: "tool",
-          text: `${box._title}: ${box._summary.textContent}`.trim(),
+      sending = true;
+      $("send").disabled = true; $("cancel").disabled = false;
+      controller = new AbortController();
+      const body = {
+        threadId: threadId,
+        runId: crypto.randomUUID ? crypto.randomUUID() : String(Date.now()),
+        messages: [{ id: crypto.randomUUID ? crypto.randomUUID() : String(Date.now()), role: "user",
+                     content: [{ type: "text", text }] }],
+        tools: [], state: {}, context: [], forwardedProps: {},
+      };
+      try {
+        let res = await fetch("/v1/turn", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Accept: "text/event-stream",
+                     Authorization: "Bearer " + token },
+          body: JSON.stringify(body), signal: controller.signal,
         });
-        box._recorded = true;
-      }
-      if (follow) scrollToBottom();
-      break;
-    }
-    default:
-      break;
-  }
-}
-
-// ---- local session titles -------------------------------------------------
-// Titles are chosen through a plain completion proxied by the same-origin
-// Python tenant server, and kept ONLY in this browser's sessionStorage.
-async function ensureTitle(sid, firstMessage) {
-  if (sessionTitles.has(sid)) return;
-  const fallback = firstMessage.replace(/\s+/g, " ").slice(0, 24) || "新会话";
-  // Show a provisional title, but never persist it: a failed LLM call must
-  // be retried on the next load instead of freezing the fallback forever.
-  sessionTitles.set(sid, fallback);
-  renderSessionList();
-  try {
-    const prompt =
-      "请用不超过 20 个汉字给下面的用户请求起一个简短会话标题，只输出标题本身，" +
-      "不要引号、标点或解释：\n" + firstMessage.slice(0, 500);
-    // Same origin as the page: no CORS, no credentials in the browser.
-    const res = await fetch("/api/v1/chat/completions", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        messages: [{ role: "user", content: prompt }],
-        max_completion_tokens: 64,
-      }),
-    });
-    if (!res.ok) throw new Error("chat-completions failed: " + res.status);
-    const data = await res.json();
-    const title = String(data.choices?.[0]?.message?.content || "")
-      .trim().replace(/^["'“”]+|["'“”]+$/g, "").replace(/\s+/g, " ").slice(0, 24);
-    if (!title) throw new Error("empty title");
-    sessionTitles.set(sid, title);
-    saveTab();
-    renderSessionList();
-  } catch (_) {
-    // Drop the provisional title so the next load/prompt retries the LLM.
-    sessionTitles.delete(sid);
-    renderSessionList();
-  }
-}
-
-function maybeTitleFromHistory(s) {
-  if (!s || sessionTitles.has(s.id)) return;
-  flushTranscript(s);
-  const rec = s.transcript.find(
-    (r) => r.kind === "user" && typeof r.text === "string" && r.text.trim()
-  ) || s.transcript.find(
-    (r) => r.kind === "assistant" && typeof r.text === "string" && r.text.trim()
-  );
-  if (!rec) return;                 // a truly empty session stays 新会话
-  ensureTitle(s.id, rec.text).catch(() => {});
-}
-
-// ---- session list / switching --------------------------------------------
-// The server returns sessions in creation order and exposes no refresh API.
-// The page owns its list and sorts it locally by the UUIDv7 id (time-ordered),
-// so switching sessions or running a prompt never reshuffles the sidebar.
-let sessionInfos = [];
-const MAX_SESSION_PAGES = 100;      // hard cap for the cursor loop (~10k sessions)
-
-function sortSessionInfos() {
-  sessionInfos.sort((a, b) => String(b.sessionId).localeCompare(String(a.sessionId)));
-}
-function renderSessionList() {
-  const list = $("sessionList");
-  list.innerHTML = "";
-  if (!sessionInfos.length) {
-    list.appendChild(el("div", "when", "（暂无会话）"));
-    return;
-  }
-  for (const info of sessionInfos) {
-    const id = info.sessionId;
-    const row = el("div", "session-row" + (id === activeSessionId ? " active" : ""));
-    const btn = el("button", "session-item");
-    btn.type = "button";
-    btn.appendChild(el("div", "sid", sessionTitles.get(id) || "新会话"));
-    btn.addEventListener("click", () => switchSession(id).catch(() => {}));
-    const del = el("button", "session-del", "×");
-    del.type = "button";
-    del.title = "删除会话";
-    del.addEventListener("click", (e) => { e.stopPropagation(); deleteSession(id).catch(() => {}); });
-    row.appendChild(btn);
-    row.appendChild(del);
-    list.appendChild(row);
-  }
-}
-async function fetchSessionInfos() {
-  const all = [];
-  const seen = new Set();
-  let cursor = null;
-  let pages = 0;
-  // The server pages session/list at 100 per page using an opaque session-id
-  // cursor. Follow it so older sessions are not silently dropped, with a
-  // guard against a malformed server echoing a cursor forever and a hard cap.
-  do {
-    const res = await request("session/list", cursor ? { cursor } : {});
-    if (Array.isArray(res.sessions)) all.push(...res.sessions);
-    const next = res.nextCursor || res.next_cursor;
-    cursor = next && !seen.has(next) ? next : null;
-    if (cursor) seen.add(cursor);
-  } while (cursor && ++pages < MAX_SESSION_PAGES);
-  // Sessions that failed `session/load` stay hidden until they load or are deleted.
-  sessionInfos = all.filter((info) => !failedSessions.has(info.sessionId));
-  sortSessionInfos();
-  renderSessionList();
-  return sessionInfos;
-}
-
-/** Attach to the most recent reachable session; create one only as a last resort. */
-async function attachToRecentOrCreate() {
-  const infos = await fetchSessionInfos().catch(() => []);
-  for (const info of infos) {
-    const s = newSessionState(info.sessionId, []);
-    sessions.set(info.sessionId, s);
-    try {
-      await request("session/load", {
-        sessionId: info.sessionId, cwd: "/", mcpServers: [],
-      });
-      failedSessions.delete(info.sessionId);
-      activeSessionId = info.sessionId;
-      showActivePane();
-      maybeTitleFromHistory(s);
-      addMsg("system", "已接入最近的会话", s);
-      saveTab();
-      return;
-    } catch (e) {
-      // Replay may have created this pane before failing: remove it too, and
-      // stop offering a missing session on the next reload.
-      if (s.pane) s.pane.remove();
-      sessions.delete(info.sessionId);
-      markSessionUnreachable(info.sessionId, e?.data?.reason === "session_not_found");
-      saveTab();
-    }
-  }
-  const created = await request("session/new", { cwd: "/", mcpServers: [] });
-  const s = newSessionState(created.sessionId, []);
-  sessions.set(created.sessionId, s);
-  sessionInfos.push({ sessionId: created.sessionId });
-  sortSessionInfos();
-  activeSessionId = created.sessionId;
-  showActivePane();
-  addMsg("system", "已创建新会话", s);
-  saveTab();
-}
-
-async function deleteSession(id) {
-  if (!ws || ws.readyState !== 1) return;
-  if (!window.confirm("确定删除这个会话？")) return;
-  try {
-    await request("session/delete", { sessionId: id });
-  } catch (e) {
-    if (e?.data?.reason === "turn_in_progress") {
-      addMsg("error", "该会话仍在运行，请等待当前回复结束或停止回复后再删除。", sessions.get(id));
-    } else {
-      addMsg("error", "删除会话失败：" + formatError(e), sessions.get(id));
-    }
-    return;
-  }
-  const s = sessions.get(id);
-  if (s && s.pane) s.pane.remove();
-  sessions.delete(id);
-  failedSessions.delete(id);
-  sessionTitles.delete(id);
-  sessionInfos = sessionInfos.filter((info) => info.sessionId !== id);
-  if (activeSessionId === id) {
-    activeSessionId = sessions.keys().next().value || null;
-    showActivePane();
-    if (!activeSessionId) await attachToRecentOrCreate();
-  }
-  saveTab();
-  renderSessionList();
-}
-
-/**
- * Switch sessions on the SAME websocket. An unfinished prompt does not block
- * this: only the 发送 button is greyed out; input and display stay usable.
- */
-async function switchSession(id) {
-  if (!ws || ws.readyState !== 1 || id === activeSessionId) return;
-  const previous = activeSession();
-  let s = sessions.get(id);
-  if (!s) {
-    s = newSessionState(id, []);
-    sessions.set(id, s);
-    try {
-      await request("session/load", { sessionId: id, cwd: "/", mcpServers: [] });
-      failedSessions.delete(id);
-      maybeTitleFromHistory(s);
-    } catch (e) {
-      if (s.pane) s.pane.remove();
-      sessions.delete(id);
-      markSessionUnreachable(id, e?.data?.reason === "session_not_found");
-      addMsg("error", "切换会话失败：" + formatError(e), previous);
-      renderSessionList();
-      saveTab();
-      return;
-    }
-  }
-  activeSessionId = id;
-  showActivePane();
-  if (s.needsRender) {
-    renderTranscript(s);
-    s.needsRender = false;
-  }
-  saveTab();
-  renderSessionList();
-}
-
-async function createSession() {
-  if (!ws || ws.readyState !== 1) return;
-  let created;
-  try {
-    created = await request("session/new", { cwd: "/", mcpServers: [] });
-  } catch (e) {
-    addMsg("error", "新建会话失败：" + formatError(e), activeSession());
-    return;
-  }
-  const s = newSessionState(created.sessionId, []);
-  sessions.set(created.sessionId, s);
-  sessionInfos.push({ sessionId: created.sessionId });
-  sortSessionInfos();
-  activeSessionId = created.sessionId;
-  showActivePane();
-  addMsg("system", "已创建新会话", s);
-  saveTab();
-  renderSessionList();
-}
-
-// ---- connection lifecycle ------------------------------------------------
-function scheduleReconnect() {
-  if (reconnectTimer != null) return;
-  reconnectTimer = setTimeout(() => {
-    reconnectTimer = null;
-    openConnection(true).catch(() => {});
-  }, 5000);
-}
-
-async function fetchWsUrl() {
-  const res = await fetch("/api/config", { credentials: "same-origin", cache: "no-store" });
-  if (!res.ok) throw new Error("config");
-  const data = await res.json();
-  if (!data.wsUrl) throw new Error("missing wsUrl");
-  wsUrl = data.wsUrl;
-  return wsUrl;
-}
-
-/** Open a socket. `reuse` re-claims every session saved in this tab. */
-async function openConnection(reuse) {
-  if (connecting || ws) return;
-  connecting = true;
-  setConnected(false);
-
-  if (!wsUrl) {
-    try {
-      await fetchWsUrl();
-    } catch (_) {
-      connecting = false;
-      scheduleReconnect();
-      return;
-    }
-  }
-
-  // Fresh exchange on every connection: the token may have expired or the
-  // tenant may have rotated its subject cookie.
-  let token;
-  try {
-    token = await fetchAccessToken(true);
-  } catch (_) {
-    connecting = false;
-    scheduleReconnect();
-    return;
-  }
-
-  let socket;
-  try {
-    socket = new WebSocket(wsUrl);
-    ws = socket;
-  } catch (_) {
-    connecting = false;
-    scheduleReconnect();
-    return;
-  }
-
-  socket.onopen = async () => {
-    if (ws !== socket) return;
-    try {
-      await request("initialize", { protocolVersion: 1 });
-      await request("authenticate", {
-        methodId: "access-token",
-        _meta: { accessToken: token },
-      });
-      loadAppInfo();
-
-      if (reuse && sessions.size) {
-        // Re-claim every saved session on this new connection. Replay from the
-        // server rebuilds each transcript; sessions held elsewhere are dropped.
-        const failed = [];
-        for (const old of [...sessions.values()]) {
-          // The replay rebuilds this transcript below: drop the old node first,
-          // or both panes stay in the DOM (and the stale one keeps `active`).
-          if (old.pane) old.pane.remove();
-          const s = newSessionState(old.id, []);
-          sessions.set(old.id, s);
-          try {
-            await request("session/load", {
-              sessionId: old.id, cwd: "/", mcpServers: [],
-            });
-            failedSessions.delete(old.id);
-            maybeTitleFromHistory(s);
-          } catch (_) {
-            failed.push(old.id);
+        if (res.status === 401) {
+          await getToken();
+          res = await fetch("/v1/turn", {
+            method: "POST",
+            headers: { "Content-Type": "application/json", Accept: "text/event-stream",
+                       Authorization: "Bearer " + token },
+            body: JSON.stringify(body), signal: controller.signal,
+          });
+        }
+        if (!res.ok) {
+          const reason = await res.text().catch(() => "");
+          throw new Error("Turn failed: " + res.status + " " + reason.slice(0, 160));
+        }
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer = (buffer + decoder.decode(value, { stream: true })).replace(/\r\n/g, "\n");
+          let at;
+          while ((at = buffer.indexOf("\n\n")) >= 0) {
+            const block = buffer.slice(0, at);
+            buffer = buffer.slice(at + 2);
+            for (const line of block.split("\n")) {
+              if (!line.startsWith("data:")) continue;
+              try { apply(JSON.parse(line.slice(5).trim())); } catch (_) {}
+            }
           }
         }
-        for (const id of failed) {
-          const s = sessions.get(id);
-          if (s && s.pane) s.pane.remove();
-          sessions.delete(id);
-          markSessionUnreachable(id, false);
-        }
-        if (!sessions.size) {
-          await attachToRecentOrCreate();
-        } else if (!sessions.has(activeSessionId)) {
-          activeSessionId = sessions.keys().next().value;
-        }
-      } else if (!sessions.size) {
-        await attachToRecentOrCreate();
+      } catch (err) {
+        if (err.name !== "AbortError") addMessage("error", String(err.message || err));
+      } finally {
+        sending = false; controller = null;
+        $("send").disabled = !token; $("cancel").disabled = true;
+        $("input").focus();
       }
-
-      showActivePane();
-      for (const s of sessions.values()) {
-        if (s.needsRender) {
-          renderTranscript(s);
-          s.needsRender = false;
-        }
-      }
-      saveTab();
-      setConnected(true);
-      $("sendBtn").disabled = promptRunning;
-      connecting = false;
-      fetchSessionInfos().catch(() => {});
-    } catch (_) {
-      addMsg("error", "连接失败，稍后自动重试", activeSession());
-      connecting = false;
-      try { socket.close(); } catch (_) { /* ignore */ }
     }
-  };
 
-  socket.onmessage = (ev) => {
-    if (ws !== socket) return;
-    let msg;
-    try { msg = JSON.parse(ev.data); } catch (_) { return; }
-    if (msg.id !== undefined && pending.has(msg.id)) {
-      const { resolve, reject } = pending.get(msg.id);
-      pending.delete(msg.id);
-      if (msg.error) reject(msg.error);
-      else resolve(msg.result);
-    } else if (msg.method === "session/update") {
-      handleUpdate(msg.params);
-    }
-  };
+    $("send").onclick = () => send().catch((err) => addMessage("error", String(err.message || err)));
+    $("cancel").onclick = () => { if (controller) controller.abort(); };
+    $("input").onkeydown = (e) => {
+      if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send().catch((err) => addMessage("error", String(err.message || err))); }
+    };
 
-  socket.onclose = () => {
-    if (ws !== socket) return; // superseded by a newer connection
-    ws = null;
-    connecting = false;
-    for (const s of sessions.values()) {
-      flushTranscript(s);
-      finishThoughts(s);
-    }
-    setConnected(false);
-    $("sendBtn").disabled = true;
-    $("cancelBtn").disabled = true;
-    // Fail any in-flight requests so the UI doesn't hang.
-    for (const { reject } of pending.values()) reject({ code: 0, message: "连接已关闭" });
-    pending.clear();
-    scheduleReconnect();
-  };
-  socket.onerror = () => { /* onclose follows; status set there */ };
-}
-
-// ---- sending turns -------------------------------------------------------
-function promptOnce(text, sid) {
-  const prompt = [{ type: "text", text }];
-  const imageUrl = $("imageUrl");
-  const url = imageUrl ? imageUrl.value.trim() : "";
-  if (url) {
-    // ACP image blocks carry base64 in `data`; our engine treats `uri` as the
-    // authoritative image address and ignores `data`.
-    prompt.push({ type: "image", data: "AA==", mimeType: "image/png", uri: url });
-    imageUrl.value = "";
-  }
-  return request("session/prompt", { sessionId: sid, prompt });
-}
-async function send() {
-  const text = $("input").value.trim();
-  if (!text || !activeSessionId || promptRunning || !ws || ws.readyState !== 1) return;
-  $("input").value = "";
-  const sid = activeSessionId;
-  const s = sessions.get(sid);
-  addMsg("user", text, s);
-  ensureTitle(sid, text).catch(() => {});
-
-  // Segments and cards are created lazily as updates arrive, in stream order.
-  s.assistantEls.clear();
-  s.thoughtEls.clear();
-  s.toolEls.clear();
-  s.lastAssistantEl = null;
-  scrollToBottom();
-
-  promptRunning = true;
-  runningSessionId = sid;
-  // Only 发送 is greyed out: the textarea, session list and other panes stay
-  // fully usable while a prompt runs in another session.
-  $("sendBtn").disabled = true;
-  $("cancelBtn").disabled = false;
-
-  try {
-    let res;
-    try {
-      res = await promptOnce(text, sid);
-    } catch (e) {
-      const reason = e && e.data && e.data.reason;
-      if (reason === "session_not_found" || reason === "session_in_use") {
-        // Never move the user's text to another session behind their back:
-        // report the failure in the original pane and let them choose one.
-        flushTranscript(s);
-        finishThoughts(s);
-        addMsg(
-          "error",
-          reason === "session_in_use"
-            ? "该会话正在被其他连接使用；请接入其他会话或新建会话后重试。"
-            : "该会话已不可用；请接入其他会话或新建会话后重试。",
-          s
-        );
-        fetchSessionInfos().catch(() => {});
-        return;
-      }
-      throw e;
-    }
-    finishAssistant(res, sessions.get(runningSessionId || sid));
-  } catch (e) {
-    flushTranscript(s);
-    addMsg("error", "请求失败：" + formatError(e), s);
-    finishThoughts(s);
-  } finally {
-    promptRunning = false;
-    runningSessionId = null;
-    $("sendBtn").disabled = !(ws && ws.readyState === 1);
-    $("cancelBtn").disabled = true;
-    $("input").focus();
-  }
-}
-
-function finishAssistant(res, s) {
-  if (!s) return;
-  const stopReason = res && res.stopReason;
-  const follow = isNearBottom();
-  flushTranscript(s);
-  for (const seg of s.assistantEls.values()) {
-    if (seg._frame != null) { cancelAnimationFrame(seg._frame); seg._frame = null; }
-    if (seg._raw) renderAssistant(seg);
-  }
-  finishThoughts(s);
-  if (stopReason && stopReason !== "end_turn") {
-    if (s.lastAssistantEl) s.lastAssistantEl.appendChild(el("span", "stop", `— ${stopReason}`));
-    else addMsg("system", `— ${stopReason}`, s);
-  }
-  // ACP standard `Usage` (inputTokens/outputTokens/totalTokens) plus the
-  // provider-reported model in the standard `_meta` extension point.
-  const usage = res && res.usage;
-  if (usage && s.lastAssistantEl) {
-    const model = res._meta && res._meta.model;
-    const text = `${model ? model + " · " : ""}↑ ${usage.inputTokens ?? 0} · ↓ ${usage.outputTokens ?? 0} · 共 ${usage.totalTokens ?? 0} tokens`;
-    s.lastAssistantEl.appendChild(el("span", "usage", text));
-  }
-  if (follow) scrollToBottom();
-}
-
-function cancel() {
-  const sid = runningSessionId || activeSessionId;
-  if (sid && ws && ws.readyState === 1) {
-    notify("session/cancel", { sessionId: sid });
-  }
-}
-
-// ---- wiring --------------------------------------------------------------
-$("sendBtn").addEventListener("click", () => send().catch(() => {}));
-$("cancelBtn").addEventListener("click", cancel);
-$("newSession").addEventListener("click", () => createSession().catch(() => {}));
-
-const input = $("input");
-let composing = false;
-input.addEventListener("compositionstart", () => { composing = true; });
-input.addEventListener("compositionend", () => { composing = false; });
-input.addEventListener("keydown", (e) => {
-  if (composing || e.isComposing || e.keyCode === 229) return;
-  if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send().catch(() => {}); }
-});
-
-// Connect on load. Any failure retries every 5 seconds.
-openConnection(true).catch(() => {});
-</script>
+    $("title").textContent = sessionStorage.getItem(TITLE_KEY) || "New conversation";
+    getToken().catch((err) => addMessage("error", String(err.message || err)));
+  </script>
 </body>
 </html>

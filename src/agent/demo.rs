@@ -117,6 +117,9 @@ impl ServerCtx {
 
     /// Set the single agent profile served by this engine.
     pub fn with_profile(mut self, profile: AgentProfile) -> Self {
+        self.store = Arc::new(crate::agent_profile::ConfiguredProfile::new(
+            profile.clone(),
+        ));
         self.demo.profile = profile;
         self
     }

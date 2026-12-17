@@ -20,6 +20,7 @@ use harness_agent::api::{self, ApiState};
 use harness_agent::auth::issue_access_token;
 use harness_agent::config::ServerConfig;
 use harness_agent::server::build_router;
+use harness_agent::turn_http::{TurnHttpState, router as turn_router};
 
 const SUBJECT_COOKIE: &str = "ha_sub";
 
@@ -123,9 +124,7 @@ async fn agent_info(State(state): State<DemoState>, headers: HeaderMap) -> Respo
 }
 
 async fn index() -> Html<&'static str> {
-    Html(
-        "<!doctype html><html><body><h1>harness-agent demo</h1><p>POST /v1/turn with an AG-UI RunAgentInput body.</p></body></html>",
-    )
+    Html(include_str!("../../web/index.html"))
 }
 
 async fn vendor() -> Response {
@@ -174,6 +173,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let app = Router::new()
         .merge(build_router(ctx.clone()))
+        .merge(turn_router(TurnHttpState { ctx: ctx.clone() }))
         .merge(demo_router(state));
     let bind = config.bind_addr;
     println!("serving http://{bind} (AG-UI + demo /api)");

@@ -64,13 +64,18 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
         .filter(|t| !t.is_empty())
 }
 
-/// Extract the last user message: text plus standard `image_url` references.
+/// Extract the last user message: text plus standard image references.
 fn last_user_prompt(messages: &[ag_ui::Message]) -> (String, Vec<ImageRef>) {
-    for message in messages.iter().rev() {
-        let value = match serde_json::to_value(message) {
-            Ok(value) => value,
-            Err(_) => continue,
-        };
+    let values: Vec<Value> = messages
+        .iter()
+        .filter_map(|message| serde_json::to_value(message).ok())
+        .collect();
+    last_user_prompt_values(&values)
+}
+
+/// Same extraction over raw JSON so both AG-UI 1.0 and legacy image parts are testable.
+fn last_user_prompt_values(messages: &[Value]) -> (String, Vec<ImageRef>) {
+    for value in messages.iter().rev() {
         if value.get("role").and_then(Value::as_str) != Some("user") {
             continue;
         }
@@ -85,15 +90,27 @@ fn last_user_prompt(messages: &[ag_ui::Message]) -> (String, Vec<ImageRef>) {
                             text.push_str(part.get("text").and_then(Value::as_str).unwrap_or(""));
                         }
                         Some("image_url") | Some("image") => {
+                            // AG-UI 1.0 uses `{type:"image", source:{type:"url", value}}`;
+                            // older clients send `image_url.url` or a bare `url`.
+                            let source = part.get("source");
                             let url = part
                                 .get("image_url")
                                 .and_then(|image| image.get("url"))
                                 .and_then(Value::as_str)
-                                .or_else(|| part.get("url").and_then(Value::as_str));
+                                .or_else(|| part.get("url").and_then(Value::as_str))
+                                .or_else(|| {
+                                    source
+                                        .and_then(|src| src.get("value"))
+                                        .and_then(Value::as_str)
+                                });
+                            let mime = source
+                                .and_then(|src| src.get("mimeType"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("image/png");
                             if let Some(url) = url {
                                 images.push(ImageRef {
                                     url: url.to_string(),
-                                    mime: "image/png".into(),
+                                    mime: mime.to_string(),
                                 });
                             }
                         }
@@ -416,6 +433,41 @@ mod tests {
         })
         .unwrap();
         assert_eq!(result.event_type(), ag_ui::EventType::ToolCallResult);
+    }
+
+    #[test]
+    fn last_user_prompt_reads_ag_ui_1_image_parts() {
+        let messages: Vec<Value> = serde_json::from_value(serde_json::json!([{
+            "id": "m1",
+            "role": "user",
+            "content": [
+                { "type": "text", "text": "style this" },
+                { "type": "image", "source": { "type": "url", "value": "https://cdn/x.png", "mimeType": "image/jpeg" } }
+            ]
+        }]))
+        .unwrap();
+        let (text, images) = last_user_prompt_values(&messages);
+        assert_eq!(text, "style this");
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].url, "https://cdn/x.png");
+        assert_eq!(images[0].mime, "image/jpeg");
+    }
+
+    #[test]
+    fn last_user_prompt_reads_legacy_image_url_parts() {
+        let messages: Vec<Value> = serde_json::from_value(serde_json::json!([{
+            "id": "m1",
+            "role": "user",
+            "content": [
+                { "type": "text", "text": "hi" },
+                { "type": "image_url", "image_url": { "url": "https://cdn/old.png" } }
+            ]
+        }]))
+        .unwrap();
+        let (text, images) = last_user_prompt_values(&messages);
+        assert_eq!(text, "hi");
+        assert_eq!(images[0].url, "https://cdn/old.png");
+        assert_eq!(images[0].mime, "image/png");
     }
 
     #[test]

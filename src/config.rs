@@ -87,8 +87,6 @@ pub struct ServerConfig {
     pub jwt_secret: String,
     /// Lifetime of an issued `access_token`.
     pub jwt_ttl: Duration,
-    /// Secret accepted by the standalone demo's local token exchange.
-    pub demo_api_key: String,
     /// The single agent this engine serves.
     pub profile: AgentProfile,
     /// Optional static MCP endpoints.
@@ -129,7 +127,6 @@ impl ServerConfig {
             db_path: file.db_path,
             jwt_secret: file.jwt_secret,
             jwt_ttl: Duration::from_secs(file.jwt_ttl_secs),
-            demo_api_key: file.demo_api_key,
             mcp_endpoints: file.mcp.endpoints(),
             mcp_ttl: Duration::from_secs(file.mcp.tools_cache_ttl_secs),
             profile: AgentProfile {
@@ -158,8 +155,6 @@ struct ServerConfigFile {
     jwt_secret: String,
     #[serde(default = "default_jwt_ttl_secs")]
     jwt_ttl_secs: u64,
-    #[serde(default)]
-    demo_api_key: String,
     #[serde(default)]
     agent_profile: AgentProfileFile,
     #[serde(default)]
@@ -251,7 +246,6 @@ impl Default for ServerConfigFile {
             db_path: default_db_path(),
             jwt_secret: String::new(),
             jwt_ttl_secs: default_jwt_ttl_secs(),
-            demo_api_key: String::new(),
             agent_profile: AgentProfileFile::default(),
             mcp: McpFile::default(),
         }

@@ -1,7 +1,5 @@
 //! Business REST API mounted under `/api/`.
 //!
-//! `POST /api/access_token` is demo-only: a caller presents the agent key and
-//! an opaque `subject`, and the engine signs a JWT.
 //! The API key never reaches the browser in either mode.
 //!
 use std::sync::Arc;
@@ -12,19 +10,17 @@ use axum::Router;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
-use serde::{Deserialize, Serialize};
+use axum::routing::get;
+use serde::Serialize;
 
 use crate::agent::ServerCtx;
 use crate::agent_config::load_by_id;
 use crate::agent_profile::{AgentProfile, AgentProfileResolver};
-use crate::auth::{AuthContext, TokenVerifier, issue_access_token};
+use crate::auth::{AuthContext, TokenVerifier};
 use crate::config::ServerLimits;
 use crate::http_error::{agent_error, error};
 use crate::model_limits::DefaultModelLimits;
 
-/// Maximum length of the opaque subject supplied by the caller.
-const MAX_SUBJECT_LEN: usize = 256;
 #[derive(Clone)]
 pub struct ApiState {
     /// Profile lookup for already verified tokens.
@@ -37,7 +33,6 @@ pub struct ApiState {
     pub signing_secret: Option<String>,
     pub jwt_ttl: Duration,
     /// Secret accepted by the demo token exchange.
-    pub demo_api_key: String,
     /// HTTP client used to reach the agent's provider.
     pub http: reqwest::Client,
 }
@@ -52,7 +47,6 @@ impl ApiState {
             verifier: ctx.verifier.clone(),
             signing_secret: ctx.demo.signing_secret.clone(),
             jwt_ttl: ctx.demo.jwt_ttl,
-            demo_api_key: ctx.demo.demo_api_key.clone(),
             http,
         }
     }
@@ -61,21 +55,8 @@ impl ApiState {
 /// Build the `/api/*` router. Merge it with the AG-UI router in `main.rs`.
 pub fn router(state: ApiState) -> Router {
     Router::new()
-        .route("/api/access_token", post(access_token))
         .route("/api/agent", get(agent_info))
         .with_state(state)
-}
-
-#[derive(Debug, Deserialize)]
-struct IssueRequest {
-    agent_key: String,
-    subject: String,
-}
-
-#[derive(Debug, Serialize)]
-struct IssueResponse {
-    access_token: String,
-    expires_at: i64,
 }
 
 /// Configuration stored on the agent row, for the browser header. These are the
@@ -121,44 +102,6 @@ pub async fn agent_info(State(state): State<ApiState>, headers: HeaderMap) -> Re
         context_max_output_tokens: agent.config.context.max_output_tokens,
     })
     .into_response()
-}
-
-/// Exchange an agent API key + subject for a signed access token.
-///
-/// Demo-only: other setups issue tokens separately and
-/// this endpoint is disabled because the agent holds no signing key.
-async fn access_token(State(state): State<ApiState>, Json(body): Json<IssueRequest>) -> Response {
-    let signing_secret = match &state.signing_secret {
-        Some(secret) => secret,
-        None => return error(StatusCode::NOT_IMPLEMENTED, "token_issuance_disabled"),
-    };
-    if body.agent_key.is_empty() || body.subject.is_empty() || body.subject.len() > MAX_SUBJECT_LEN
-    {
-        return error(StatusCode::BAD_REQUEST, "invalid_request");
-    }
-    if body.agent_key != state.demo_api_key {
-        return error(StatusCode::UNAUTHORIZED, "invalid_agent_key");
-    }
-    let issued = match issue_access_token(
-        signing_secret,
-        state.jwt_ttl,
-        &state.profile.agent_id,
-        &body.subject,
-    ) {
-        Ok(issued) => issued,
-        Err(err) => {
-            tracing::error!(err = %err, "failed to issue access token");
-            return error(StatusCode::INTERNAL_SERVER_ERROR, "signing_error");
-        }
-    };
-    (
-        StatusCode::OK,
-        Json(IssueResponse {
-            access_token: issued.access_token,
-            expires_at: issued.expires_at,
-        }),
-    )
-        .into_response()
 }
 
 fn bearer_token(headers: &HeaderMap) -> Option<&str> {

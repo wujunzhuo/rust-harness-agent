@@ -27,7 +27,6 @@ const SUBJECT_COOKIE: &str = "ha_sub";
 #[derive(Clone)]
 struct DemoState {
     api: ApiState,
-    agent_key: String,
 }
 
 fn subject_from_headers(headers: &HeaderMap) -> (String, Option<String>) {
@@ -69,9 +68,6 @@ impl DemoState {
             .signing_secret
             .as_ref()
             .ok_or("token_issuance_disabled")?;
-        if self.agent_key != self.api.demo_api_key {
-            return Err("invalid_agent_key");
-        }
         let issued = issue_access_token(
             secret,
             self.api.jwt_ttl,
@@ -156,20 +152,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         std::fs::create_dir_all(parent)?;
     }
-    let agent_key = config.demo_api_key;
     let mut ctx = ServerCtx::open(
         &config.db_path,
         config.jwt_secret,
         config.jwt_ttl,
         config.profile,
-    )?
-    .with_demo_api_key(agent_key.clone());
+    )?;
     if !config.mcp_endpoints.is_empty() {
         ctx = ctx.with_mcp_tools(config.mcp_endpoints, config.mcp_ttl);
     }
     let state = DemoState {
         api: ApiState::from_ctx(&ctx, reqwest::Client::new()),
-        agent_key,
     };
     let app = Router::new()
         .merge(build_router(ctx.clone()))

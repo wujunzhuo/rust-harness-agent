@@ -13,9 +13,6 @@ jwt_secret: REPLACE_WITH_A_RANDOM_SECRET_AT_LEAST_32_BYTES_LONG
 # Lifetime of an access_token in seconds.
 jwt_ttl_secs: 604800
 
-# Secret accepted by the standalone demo token exchange.
-demo_api_key: REPLACE_WITH_A_DEMO_API_KEY
-
 # The single agent served by this engine.
 agent_profile:
   agent_id: demo-agent

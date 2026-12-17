@@ -24,7 +24,6 @@ pub struct DemoState {
     pub profile: AgentProfile,
     pub signing_secret: Option<String>,
     pub jwt_ttl: Duration,
-    pub demo_api_key: String,
 }
 
 impl DemoState {
@@ -33,7 +32,6 @@ impl DemoState {
             profile: AgentProfile::default(),
             signing_secret: None,
             jwt_ttl: Duration::from_secs(crate::config::DEFAULT_JWT_TTL_SECS),
-            demo_api_key: String::new(),
         }
     }
 }
@@ -127,12 +125,6 @@ impl ServerCtx {
     /// Lifetime of tokens issued locally by the demo.
     pub fn with_jwt_ttl(mut self, ttl: Duration) -> Self {
         self.demo.jwt_ttl = ttl;
-        self
-    }
-
-    /// Secret accepted by the demo's local token exchange.
-    pub fn with_demo_api_key(mut self, key: impl Into<String>) -> Self {
-        self.demo.demo_api_key = key.into();
         self
     }
 }

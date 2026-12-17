@@ -13,15 +13,6 @@ jwt_secret: REPLACE_WITH_A_RANDOM_SECRET_AT_LEAST_32_BYTES_LONG
 # Lifetime of an access_token in seconds.
 jwt_ttl_secs: 604800
 
-# The single agent served by this engine.
-agent_profile:
-  agent_id: demo-agent
-  llm_base_url: http://127.0.0.1:8080/v1
-  llm_model: default-model
-  llm_api_key: ""
-  system_prompt: ""
-  persistent_session: false
-
 # Optional static MCP endpoints. Uncomment to expose remote MCP tools.
 # mcp:
 #   tools_cache_ttl_secs: 300
@@ -29,3 +20,6 @@ agent_profile:
 #     - endpoint: https://skill.example.com/mcp/space-id
 #       token: REPLACE_WITH_MCP_TOKEN
 #       headers: {}
+
+# Lifetime of demo sessions and their in-memory profiles in seconds.
+# session_ttl_secs: 7200

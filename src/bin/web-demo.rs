@@ -1,122 +1,149 @@
-//! Rust replacement for `web/serve.py`: static demo page, browser-facing
-//! token broker and REST helpers, plus the AG-UI endpoint in one process.
+//! Local demo: login with an LLM endpoint/key, then chat over AG-UI.
 //!
-//! The agent key never leaves this process. The browser only gets a short-lived
-//! JWT bound to its cookie subject.
+//! The profile lives only in this process and expires with the session TTL.
+//! The browser keeps the JWT in sessionStorage; closing the tab drops it.
 
+use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
+use async_trait::async_trait;
 use axum::Json;
 use axum::Router;
 use axum::extract::State;
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
-use axum::routing::get;
-use serde_json::json;
+use axum::routing::{get, post};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::sync::RwLock;
 use uuid::Uuid;
 
 use harness_agent::agent::ServerCtx;
-use harness_agent::api::{self, ApiState};
-use harness_agent::auth::issue_access_token;
-use harness_agent::config::ServerConfig;
+use harness_agent::agent_profile::{AgentProfile, AgentProfileResolver};
+use harness_agent::auth::{AuthContext, HmacVerifier, issue_access_token};
+use harness_agent::config::{ServerConfig, ServerLimits};
+use harness_agent::mcp::{McpToolFactory, StaticEndpoints};
 use harness_agent::server::build_router;
+use harness_agent::store::{MemorySessionStore, Result as StoreResult, SessionStore};
 use harness_agent::turn_http::{TurnHttpState, router as turn_router};
 
-const SUBJECT_COOKIE: &str = "ha_sub";
+/// Profiles created at login, kept only until their TTL expires.
+#[derive(Clone, Default)]
+struct DemoProfiles {
+    entries: Arc<RwLock<HashMap<String, (AgentProfile, Instant)>>>,
+}
+
+impl DemoProfiles {
+    async fn insert(&self, agent_id: String, profile: AgentProfile, ttl: Duration) {
+        self.entries
+            .write()
+            .await
+            .insert(agent_id, (profile, Instant::now() + ttl));
+    }
+}
+
+#[async_trait]
+impl AgentProfileResolver for DemoProfiles {
+    async fn profile_by_id(&self, auth: &AuthContext) -> StoreResult<Option<AgentProfile>> {
+        let mut entries = self.entries.write().await;
+        match entries.get(&auth.agent_id) {
+            Some((profile, expires)) if *expires > Instant::now() => Ok(Some(profile.clone())),
+            Some(_) => {
+                entries.remove(&auth.agent_id);
+                Ok(None)
+            }
+            None => Ok(None),
+        }
+    }
+}
 
 #[derive(Clone)]
 struct DemoState {
-    api: ApiState,
-}
-
-fn subject_from_headers(headers: &HeaderMap) -> (String, Option<String>) {
-    if let Some(value) = headers.get(header::COOKIE).and_then(|v| v.to_str().ok()) {
-        for part in value.split(';') {
-            if let Some((name, value)) = part.trim().split_once('=')
-                && name == SUBJECT_COOKIE
-                && (1..=256).contains(&value.len())
-            {
-                return (value.to_string(), None);
-            }
-        }
-    }
-    let subject = Uuid::now_v7().simple().to_string();
-    (subject.clone(), Some(subject))
-}
-
-fn with_subject_cookie(mut response: Response, subject: Option<String>) -> Response {
-    if let Some(subject) = subject {
-        let line = format!(
-            "{SUBJECT_COOKIE}={subject}; Path=/; SameSite=Lax; HttpOnly; Max-Age={}",
-            365 * 24 * 60 * 60
-        );
-        if let Ok(value) = HeaderValue::from_str(&line) {
-            response.headers_mut().append(header::SET_COOKIE, value);
-        }
-    }
-    response
+    profiles: Arc<DemoProfiles>,
+    jwt_secret: String,
+    ttl: Duration,
+    http: reqwest::Client,
 }
 
 fn error(status: StatusCode, reason: &str) -> Response {
     (status, Json(json!({ "error": reason }))).into_response()
 }
 
-impl DemoState {
-    async fn issue(&self, subject: &str) -> Result<(String, i64), &'static str> {
-        let secret = self
-            .api
-            .signing_secret
-            .as_ref()
-            .ok_or("token_issuance_disabled")?;
-        let issued = issue_access_token(
-            secret,
-            self.api.jwt_ttl,
-            &self.api.profile.agent_id,
-            subject,
-        )
-        .map_err(|_| "signing_error")?;
-        Ok((issued.access_token, issued.expires_at))
-    }
+#[derive(Debug, Deserialize)]
+struct LoginRequest {
+    llm_base_url: String,
+    llm_api_key: String,
+    sub: String,
+    model: Option<String>,
+}
 
-    async fn bearer_headers(
-        &self,
-        headers: &HeaderMap,
-    ) -> Result<(HeaderMap, Option<String>), Response> {
-        let (subject, new_cookie) = subject_from_headers(headers);
-        let (token, _) = self
-            .issue(&subject)
+async fn login(State(state): State<DemoState>, Json(input): Json<LoginRequest>) -> Response {
+    let base_url = input.llm_base_url.trim().trim_end_matches('/');
+    if base_url.is_empty() || input.llm_api_key.trim().is_empty() || input.sub.trim().is_empty() {
+        return error(StatusCode::BAD_REQUEST, "invalid_request");
+    }
+    let url = format!("{base_url}/models");
+    let response = match tokio::time::timeout(Duration::from_secs(15), async {
+        state
+            .http
+            .get(url)
+            .bearer_auth(input.llm_api_key.trim())
+            .send()
             .await
-            .map_err(|reason| error(StatusCode::UNAUTHORIZED, reason))?;
-        let mut headers = headers.clone();
-        let value = HeaderValue::from_str(&format!("Bearer {token}"))
-            .map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "invalid_token"))?;
-        headers.insert(header::AUTHORIZATION, value);
-        Ok((headers, new_cookie))
-    }
-}
-
-async fn access_token(State(state): State<DemoState>, headers: HeaderMap) -> Response {
-    let (subject, new_cookie) = subject_from_headers(&headers);
-    match state.issue(&subject).await {
-        Ok((token, expires_at)) => with_subject_cookie(
-            (
-                StatusCode::OK,
-                Json(json!({ "access_token": token, "expires_at": expires_at })),
-            )
-                .into_response(),
-            new_cookie,
-        ),
-        Err(reason) => with_subject_cookie(error(StatusCode::UNAUTHORIZED, reason), new_cookie),
-    }
-}
-
-async fn agent_info(State(state): State<DemoState>, headers: HeaderMap) -> Response {
-    let (headers, new_cookie) = match state.bearer_headers(&headers).await {
-        Ok(value) => value,
-        Err(response) => return response,
+    })
+    .await
+    {
+        Ok(Ok(response)) => response,
+        _ => return error(StatusCode::BAD_GATEWAY, "llm_unavailable"),
     };
-    let response = api::agent_info(State(state.api.clone()), headers).await;
-    with_subject_cookie(response, new_cookie)
+    if !response.status().is_success() {
+        return error(StatusCode::UNAUTHORIZED, "invalid_llm_credentials");
+    }
+    let body: Value = response.json().await.unwrap_or(Value::Null);
+    let models: Vec<String> = body
+        .get("data")
+        .and_then(Value::as_array)
+        .map(|entries| {
+            entries
+                .iter()
+                .filter_map(|entry| entry.get("id").and_then(Value::as_str))
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let agent_id = Uuid::now_v7().simple().to_string();
+    let model = input
+        .model
+        .filter(|model| !model.trim().is_empty())
+        .or_else(|| models.first().cloned());
+    let profile = AgentProfile {
+        agent_id: agent_id.clone(),
+        llm_base_url: base_url.to_string(),
+        llm_model: model.clone(),
+        llm_api_key: input.llm_api_key.trim().to_string(),
+        system_prompt: None,
+        persistent_session: false,
+    };
+    state
+        .profiles
+        .insert(agent_id.clone(), profile, state.ttl)
+        .await;
+    let issued = match issue_access_token(&state.jwt_secret, state.ttl, &agent_id, input.sub.trim())
+    {
+        Ok(issued) => issued,
+        Err(err) => return error(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
+    };
+    Json(json!({
+        "access_token": issued.access_token,
+        "expires_at": issued.expires_at,
+        "agent_id": agent_id,
+        "model": model,
+        "models": models,
+    }))
+    .into_response()
 }
 
 async fn index() -> Html<&'static str> {
@@ -139,39 +166,41 @@ fn demo_router(state: DemoState) -> Router {
     Router::new()
         .route("/", get(index))
         .route("/vendor/markdown-it.min.js", get(vendor))
-        .route("/api/access_token", get(access_token))
-        .route("/api/agent", get(agent_info))
+        .route("/api/login", post(login))
         .with_state(state)
 }
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config = ServerConfig::load(Path::new(ServerConfig::DEFAULT_CONFIG_PATH))?;
-    if let Some(parent) = config.db_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)?;
-    }
-    let mut ctx = ServerCtx::open(
-        &config.db_path,
-        config.jwt_secret,
-        config.jwt_ttl,
-        config.profile,
-    )?;
+    let ttl = Duration::from_secs(config.session_ttl_secs);
+    let profiles = Arc::new(DemoProfiles::default());
+    let sessions: Arc<dyn SessionStore> = Arc::new(MemorySessionStore::with_ttl(ttl));
+    let mut ctx = ServerCtx::with_stores(
+        profiles.clone(),
+        sessions,
+        ServerLimits::default(),
+        Arc::new(HmacVerifier::new(config.jwt_secret.clone())),
+    );
     if !config.mcp_endpoints.is_empty() {
-        ctx = ctx.with_mcp_tools(config.mcp_endpoints, config.mcp_ttl);
+        ctx = ctx.with_tool_factory(Arc::new(McpToolFactory::with_ttl(
+            Arc::new(StaticEndpoints::new(config.mcp_endpoints)),
+            config.mcp_ttl,
+        )));
     }
     let state = DemoState {
-        api: ApiState::from_ctx(&ctx, reqwest::Client::new()),
+        profiles,
+        jwt_secret: config.jwt_secret,
+        ttl,
+        http: reqwest::Client::new(),
     };
     let app = Router::new()
         .merge(build_router(ctx.clone()))
-        .merge(turn_router(TurnHttpState { ctx: ctx.clone() }))
+        .merge(turn_router(TurnHttpState { ctx }))
         .merge(demo_router(state));
     let bind = config.bind_addr;
     println!("serving http://{bind} (AG-UI + demo /api)");
     let listener = tokio::net::TcpListener::bind(&bind).await?;
     axum::serve(listener, app).await?;
-    ctx.sessions.close().await?;
     Ok(())
 }

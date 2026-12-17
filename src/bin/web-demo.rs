@@ -22,7 +22,7 @@ use uuid::Uuid;
 
 use harness_agent::agent::ServerCtx;
 use harness_agent::agent_profile::{AgentProfile, AgentProfileResolver};
-use harness_agent::auth::{AuthContext, HmacVerifier, issue_access_token};
+use harness_agent::auth::{AuthContext, HmacVerifier, issue_access_token, verify_access_token};
 use harness_agent::config::{ServerConfig, ServerLimits};
 use harness_agent::mcp::{McpToolFactory, StaticEndpoints};
 use harness_agent::server::build_router;
@@ -41,6 +41,25 @@ impl DemoProfiles {
             .write()
             .await
             .insert(agent_id, (profile, Instant::now() + ttl));
+    }
+}
+
+impl DemoProfiles {
+    async fn update(
+        &self,
+        agent_id: &str,
+        model: Option<String>,
+        system_prompt: Option<String>,
+    ) -> Option<AgentProfile> {
+        let mut entries = self.entries.write().await;
+        let (profile, _expires) = entries.get_mut(agent_id)?;
+        if let Some(model) = model {
+            profile.llm_model = Some(model);
+        }
+        if let Some(system_prompt) = system_prompt {
+            profile.system_prompt = Some(system_prompt);
+        }
+        Some(profile.clone())
     }
 }
 
@@ -146,6 +165,42 @@ async fn login(State(state): State<DemoState>, Json(input): Json<LoginRequest>) 
     .into_response()
 }
 
+#[derive(Debug, Deserialize)]
+struct ProfileUpdate {
+    model: Option<String>,
+    system_prompt: Option<String>,
+}
+
+async fn update_profile(
+    State(state): State<DemoState>,
+    headers: axum::http::HeaderMap,
+    Json(input): Json<ProfileUpdate>,
+) -> Response {
+    let token = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .unwrap_or("");
+    let claims = match verify_access_token(&state.jwt_secret, token) {
+        Ok(claims) => claims,
+        Err(_) => return error(StatusCode::UNAUTHORIZED, "invalid_token"),
+    };
+    let model = input.model.filter(|model| !model.trim().is_empty());
+    let system_prompt = input.system_prompt.filter(|text| !text.trim().is_empty());
+    match state
+        .profiles
+        .update(&claims.agent_id, model, system_prompt)
+        .await
+    {
+        Some(profile) => Json(json!({
+            "model": profile.llm_model,
+            "system_prompt": profile.system_prompt,
+        }))
+        .into_response(),
+        None => error(StatusCode::NOT_FOUND, "profile_expired"),
+    }
+}
+
 async fn index() -> Html<&'static str> {
     Html(include_str!("../../web/index.html"))
 }
@@ -167,6 +222,7 @@ fn demo_router(state: DemoState) -> Router {
         .route("/", get(index))
         .route("/vendor/markdown-it.min.js", get(vendor))
         .route("/api/login", post(login))
+        .route("/api/profile", post(update_profile))
         .with_state(state)
 }
 

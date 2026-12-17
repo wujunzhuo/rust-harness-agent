@@ -6,72 +6,125 @@
   <title>Harness Agent</title>
   <style>
     :root {
-      --bg: #f5f6f8; --panel: #fff; --text: #1f2329; --muted: #6b7280;
-      --line: #e3e6ea; --accent: #2563eb; --err: #c0392b; --ok: #1a7f37;
-      --user: #dbeafe;
+      color-scheme: light;
+      --bg: #f3f5f9; --panel: #fff; --text: #182230; --muted: #718096;
+      --line: #e4e9f1; --accent: #5367e8; --accent-dark: #4053d3;
+      --err: #b42318; --ok: #15803d; --user: #edf0ff;
+      --shadow: 0 8px 30px rgba(31, 48, 83, .07);
     }
     * { box-sizing: border-box; }
-    html, body { height: 100%; margin: 0; }
+    html, body { width: 100%; height: 100%; min-height: 100%; margin: 0; }
     body {
       display: grid; place-items: center; padding: 20px;
-      background: var(--bg); color: var(--text);
-      font: 14px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      background: radial-gradient(ellipse at 50% -25%, #e6eaff 0, transparent 52%), var(--bg);
+      color: var(--text); font: 14px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
     }
-    .card {
-      width: min(100%, 460px); background: var(--panel);
-      border: 1px solid var(--line); border-radius: 12px; padding: 24px;
-    }
-    .card h1 { margin: 0 0 6px; font-size: 17px; }
-    .card p { margin: 0 0 18px; color: var(--muted); font-size: 13px; }
-    label { display: block; font-size: 12px; font-weight: 600; margin: 12px 0 4px; }
-    input, select {
-      width: 100%; padding: 9px 11px; border: 1px solid var(--line);
-      border-radius: 8px; font: inherit; background: #fff; outline: none;
-    }
-    input:focus, select:focus { border-color: var(--accent); }
-    button {
-      padding: 9px 16px; border: 1px solid var(--accent); border-radius: 8px;
-      background: var(--accent); color: #fff; font: inherit; cursor: pointer;
-    }
-    button:disabled { opacity: .45; cursor: default; }
+    button, input, select, textarea { font: inherit; }
+    button { padding: 9px 16px; border: 1px solid var(--accent); border-radius: 9px;
+      background: var(--accent); color: #fff; font-weight: 600; cursor: pointer; transition: .16s ease; }
+    button:hover:not(:disabled) { background: var(--accent-dark); border-color: var(--accent-dark); transform: translateY(-1px); }
+    button:disabled { opacity: .48; cursor: default; }
     button.ghost { background: #fff; color: var(--text); border-color: var(--line); }
-    .row { margin-top: 20px; display: flex; gap: 8px; align-items: center; }
-    .msg-error { margin-top: 12px; color: var(--err); font-size: 13px; }
-    #app { display: none; width: 100%; max-width: 960px; height: 100%; }
-    #app.on { display: grid; }
-    header {
-      display: flex; align-items: center; gap: 10px; padding: 10px 14px;
-      background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
-    }
-    header h1 { font-size: 15px; margin: 0 8px 0 0; }
-    #title { font-weight: 600; margin-right: auto; }
-    #status { width: 9px; height: 9px; border-radius: 50%; background: #c6ccd6; }
-    #status.ok { background: var(--ok); box-shadow: 0 0 0 3px rgba(26,127,55,.18); }
-    #info { font-size: 12px; color: var(--muted); }
-    main {
-      min-height: 0; display: grid; grid-template-rows: minmax(0,1fr) auto;
-      background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
-    }
-    #chat { min-height: 0; overflow-y: auto; padding: 18px 20px; display: flex; flex-direction: column; gap: 10px; }
+    button.ghost:hover:not(:disabled) { color: var(--accent); border-color: #c6cdfb; background: #f8f9ff; }
+    button.small { padding: 7px 11px; font-size: 12px; }
+    input, select, textarea { width: 100%; padding: 10px 12px; border: 1px solid var(--line);
+      border-radius: 9px; background: #fff; color: var(--text); outline: none; transition: border-color .16s, box-shadow .16s; }
+    input:focus, select:focus, textarea:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(83,103,232,.12); }
+    .card { width: min(100%, 440px); padding: 30px; background: var(--panel);
+      border: 1px solid var(--line); border-radius: 18px; box-shadow: 0 18px 55px rgba(31,48,83,.12); }
+    .card h1 { margin: 0 0 6px; font-size: 22px; letter-spacing: -.03em; }
+    .card p { margin: 0 0 22px; color: var(--muted); font-size: 13px; }
+    label { display: block; margin: 16px 0 6px; font-size: 12px; font-weight: 650; }
+    .row { margin-top: 20px; display: flex; gap: 9px; align-items: center; }
+    .msg-error { color: var(--err); font-size: 13px; }
+    #app { display: none; width: 100%; height: 100%; }
+    body.chat { display: block; padding: 16px; }
+    #app.on { display: grid; grid-template-rows: auto minmax(0, 1fr); gap: 14px; height: calc(100dvh - 32px); }
+    header { display: flex; align-items: center; gap: 14px; padding: 12px 18px;
+      background: rgba(255,255,255,.92); border: 1px solid var(--line); border-radius: 14px; box-shadow: var(--shadow); }
+    header select { width: auto; min-width: 170px; padding: 8px 32px 8px 11px; font-size: 13px; }
+    header h1 { margin: 0; font-size: 15px; letter-spacing: -.02em; white-space: nowrap; }
+    #title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: 13px; }
+    #status { width: 9px; height: 9px; flex: 0 0 auto; border-radius: 50%; background: #c6ccd6; }
+    #status.ok { background: var(--ok); box-shadow: 0 0 0 4px rgba(21,128,61,.12); }
+    main { min-height: 0; display: grid; grid-template-rows: minmax(0,1fr) auto; overflow: hidden;
+      background: var(--panel); border: 1px solid var(--line); border-radius: 16px; box-shadow: var(--shadow); }
+    #chat { min-height: 0; overflow-y: auto; padding: clamp(18px, 3vw, 36px); display: flex; flex-direction: column; gap: 12px; }
     #chat > * { flex: 0 0 auto; }
-    .msg { max-width: min(80%, 760px); padding: 9px 12px; border-radius: 10px;
-      white-space: pre-wrap; overflow-wrap: anywhere; border: 1px solid var(--line); }
-    .msg.user { align-self: flex-end; background: var(--user); border-color: #bfdbfe; }
-    .msg.assistant { align-self: flex-start; background: var(--panel); white-space: normal; }
+    .msg { max-width: min(78%, 900px); padding: 11px 15px; border-radius: 14px; white-space: pre-wrap;
+      overflow-wrap: anywhere; border: 1px solid var(--line); box-shadow: 0 2px 8px rgba(31,48,83,.04); }
+    .msg.user { align-self: flex-end; background: var(--user); border-color: #dce1ff; border-bottom-right-radius: 5px; }
+    .msg.assistant { align-self: flex-start; max-width: min(84%, 960px); padding: 16px 19px;
+      background: #fff; border-color: #e1e7f0; border-bottom-left-radius: 5px;
+      box-shadow: 0 5px 18px rgba(31,48,83,.07); font-size: 14px; line-height: 1.7; }
     .msg.assistant p { margin: 0 0 8px; }
-    .msg.assistant pre { padding: 8px 10px; background: #f6f8fa; border: 1px solid var(--line); border-radius: 8px; overflow-x: auto; }
-    .msg.error { align-self: center; background: #fff1f0; border-color: #ffccc7; color: var(--err); }
-    .thought, .tool { align-self: flex-start; max-width: min(82%, 760px); width: 100%;
-      border: 1px solid var(--line); border-radius: 8px; overflow: hidden; background: #fbfcfe; }
-    .thought .head, .tool .head { width: 100%; text-align: left; padding: 7px 11px; border: 0;
-      background: transparent; color: var(--muted); font: inherit; font-size: 12.5px; cursor: pointer; }
-    .thought .head b, .tool .head b { color: var(--text); }
-    .body { display: none; border-top: 1px dashed var(--line); padding: 8px 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
+    .msg.assistant p:last-child { margin-bottom: 0; }
+    .msg.assistant pre { padding: 10px 12px; background: #f6f8fc; border: 1px solid var(--line); border-radius: 9px; overflow-x: auto; }
+    .msg.error { align-self: center; background: #fff3f1; border-color: #ffd2cc; color: var(--err); }
+    .thought, .tool { align-self: flex-start; max-width: min(76%, 820px); width: 100%;
+      border-radius: 11px; overflow: hidden; transition: border-color .16s, background .16s; }
+    .thought { border: 1px dashed #d7dce7; background: #f8f9fc; }
+    .tool { border: 1px solid #cbd8ff; background: #f5f7ff; box-shadow: 0 3px 12px rgba(83,103,232,.06); }
+    .thought .head, .tool .head { display: flex; align-items: center; gap: 9px; width: 100%; text-align: left;
+      padding: 9px 13px; border: 0; background: transparent; font: inherit; font-size: 12px; cursor: pointer; }
+    .thought .head { color: #7b8496; }
+    .tool .head { color: #5367b8; }
+    .thought .head::before, .tool .head::before { display: inline-grid; place-items: center; width: 21px; height: 21px;
+      flex: 0 0 auto; border-radius: 7px; font-size: 12px; }
+    .thought .head::before { content: "✦"; background: #eceff5; color: #737e91; }
+    .tool .head::before { content: "⌘"; background: #e4eaff; color: #5367c5; font-weight: 700; }
+    .thought .head:hover { background: #f0f2f7; transform: none; }
+    .tool .head:hover { background: #eaf0ff; transform: none; }
+    .thought .head b { color: #697387; font-weight: 550; }
+    .tool .head b { color: #4055b2; font-weight: 650; }
+    .body { display: none; border-top: 1px solid var(--line); padding: 10px 13px; white-space: pre-wrap; overflow-wrap: anywhere; }
+    .thought .body { border-top-style: dashed; color: #747d8e; font-size: 12px; line-height: 1.6; }
+    .tool .body { border-color: #dce4ff; color: #34415e; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; line-height: 1.6; }
     .thought.open .body, .tool.open .body { display: block; }
-    .composer { display: flex; gap: 8px; align-items: flex-end; padding: 14px 18px; border-top: 1px solid var(--line); }
-    textarea { flex: 1; min-height: 42px; max-height: 180px; resize: vertical; padding: 9px 11px;
-      border: 1px solid var(--line); border-radius: 8px; font: inherit; outline: none; }
-    textarea:focus { border-color: var(--accent); }
+    .composer { display: flex; gap: 10px; align-items: flex-end; padding: 16px clamp(16px, 3vw, 36px);
+      border-top: 1px solid var(--line); background: #fcfcfe; }
+    .composer textarea { flex: 1; min-height: 48px; max-height: 180px; resize: vertical; padding: 11px 13px; }
+    .composer button { min-height: 42px; }
+    .settings-backdrop { display: none; position: fixed; inset: 0; z-index: 20; place-items: center;
+      padding: 20px; background: rgba(22, 30, 48, .38); backdrop-filter: blur(5px); }
+    .settings-backdrop.on { display: grid; animation: fade-in .16s ease-out; }
+    .settings { width: min(100%, 680px); padding: 0; overflow: hidden; background: var(--panel);
+      border: 1px solid rgba(255,255,255,.6); border-radius: 18px; box-shadow: 0 24px 80px rgba(18,27,51,.24); animation: rise-in .2s ease-out; }
+    .settings-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; padding: 23px 26px 18px; border-bottom: 1px solid var(--line); }
+    .settings-head h2 { margin: 0 0 4px; font-size: 18px; letter-spacing: -.02em; }
+    .settings-head p { margin: 0; color: var(--muted); font-size: 13px; }
+    .icon-button { width: 34px; height: 34px; padding: 0; flex: 0 0 auto; border: 0; border-radius: 9px;
+      background: transparent; color: var(--muted); font-size: 21px; line-height: 1; }
+    .icon-button:hover:not(:disabled) { background: #f1f3f8; color: var(--text); transform: none; }
+    .settings-content { padding: 20px 26px 24px; }
+    .settings-content label { margin: 0 0 8px; }
+    .settings-content textarea { min-height: 230px; max-height: 55vh; resize: vertical; line-height: 1.65; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; }
+    .settings-foot { display: flex; justify-content: flex-end; gap: 9px; padding: 15px 26px; border-top: 1px solid var(--line); background: #fafbfe; }
+    #toast { position: fixed; z-index: 40; top: 22px; left: 50%; max-width: min(90vw, 520px); padding: 11px 16px;
+      border: 1px solid #b7e4c7; border-radius: 11px; background: #f0fdf4; color: #166534;
+      box-shadow: 0 10px 35px rgba(31,48,83,.14); font-size: 13px; font-weight: 600;
+      opacity: 0; pointer-events: none; transform: translate(-50%, -10px); transition: .2s ease; }
+    #toast.on { opacity: 1; transform: translate(-50%, 0); }
+    #toast.error { border-color: #ffd2cc; background: #fff3f1; color: var(--err); }
+    @keyframes fade-in { from { opacity: 0; } to { opacity: 1; } }
+    @keyframes rise-in { from { opacity: 0; transform: translateY(8px) scale(.99); } to { opacity: 1; transform: none; } }
+    @media (max-width: 680px) {
+      body.chat { padding: 8px; }
+      #app.on { height: calc(100dvh - 16px); gap: 8px; }
+      header { flex-wrap: wrap; gap: 9px; padding: 10px 12px; }
+      header h1 { margin-right: auto; }
+      #title { order: 3; flex: 1 0 100%; }
+      header select { flex: 1; min-width: 0; }
+      #chat { padding: 16px 12px; }
+      .msg, .thought, .tool { max-width: 94%; }
+      .msg.assistant { max-width: 96%; padding: 14px 15px; }
+      .composer { padding: 11px; gap: 7px; }
+      .composer textarea { min-width: 0; }
+      .settings-head { padding: 19px 19px 15px; }
+      .settings-content { padding: 18px 19px; }
+      .settings-foot { padding: 13px 19px; }
+      .settings-content textarea { min-height: 190px; }
+    }
   </style>
 </head>
 <body>
@@ -82,8 +135,6 @@
     <input id="baseUrl" placeholder="https://api.example.com/v1" autocomplete="off" />
     <label for="apiKey">LLM API key</label>
     <input id="apiKey" type="password" placeholder="sk-..." autocomplete="off" />
-    <label for="model">Model (optional)</label>
-    <select id="model"><option value="">Auto (first available)</option></select>
     <div class="row">
       <button id="loginBtn">Connect</button>
       <span id="loginMsg" class="msg-error"></span>
@@ -95,8 +146,22 @@
       <h1>Harness Agent</h1>
       <span id="title">New conversation</span>
       <span id="status" title="Connection status"></span>
-      <span id="info"></span>
+      <select id="model" title="Model"></select>
+      <button id="promptBtn" class="ghost small" title="Edit system prompt">System prompt</button>
     </header>
+    <div id="settingsBackdrop" class="settings-backdrop">
+      <section id="settings" class="settings" role="dialog" aria-modal="true" aria-labelledby="settingsTitle">
+        <div class="settings-head">
+          <div><h2 id="settingsTitle">System prompt</h2><p>Set the instructions that guide the agent's responses.</p></div>
+          <button id="closePrompt" class="icon-button" aria-label="Close">×</button>
+        </div>
+        <div class="settings-content">
+          <label for="systemPrompt">Instructions</label>
+          <textarea id="systemPrompt" placeholder="Optional instructions for the agent"></textarea>
+        </div>
+        <div class="settings-foot"><button id="cancelPrompt" class="ghost">Cancel</button><button id="applyPrompt">Save changes</button></div>
+      </section>
+    </div>
     <main>
       <div id="chat"></div>
       <div class="composer">
@@ -106,6 +171,7 @@
       </div>
     </main>
   </div>
+  <div id="toast" role="status" aria-live="polite"></div>
 
   <script src="/vendor/markdown-it.min.js"></script>
   <script>
@@ -118,13 +184,14 @@
     let sub = sessionStorage.getItem(K.sub) || "";
     let sending = false;
     let controller = null;
+    let toastTimer = null;
     const bubbles = new Map();
     const thoughts = new Map();
     const tools = new Map();
 
     function showApp() {
       $("login").style.display = "none";
-      document.body.style.placeItems = "stretch";
+      document.body.classList.add("chat");
       $("app").classList.add("on");
       $("send").disabled = !token;
       $("status").classList.toggle("ok", !!token);
@@ -142,6 +209,15 @@
       else node.textContent = raw || "";
       $("chat").scrollTop = $("chat").scrollHeight;
     }
+    function showToast(text, isError = false) {
+      const toast = $("toast");
+      clearTimeout(toastTimer);
+      toast.textContent = text;
+      toast.classList.toggle("error", isError);
+      toast.classList.add("on");
+      toastTimer = setTimeout(() => toast.classList.remove("on"), 2000);
+    }
+    function closePrompt() { $("settingsBackdrop").classList.remove("on"); }
     function block(kind, label) {
       const box = document.createElement("div");
       box.className = kind + " open";
@@ -165,8 +241,6 @@
       $("loginMsg").textContent = "Connecting…";
       if (!sub) { sub = crypto.randomUUID ? crypto.randomUUID().replace(/-/g, "") : String(Date.now()); }
       const body = { llm_base_url: baseUrl, llm_api_key: apiKey, sub };
-      const model = $("model").value.trim();
-      if (model) body.model = model;
       try {
         const res = await fetch("/api/login", {
           method: "POST", headers: { "Content-Type": "application/json" },
@@ -188,9 +262,9 @@
           if (id === data.model) option.selected = true;
           sel.appendChild(option);
         }
+        $("systemPrompt").value = "";
         $("apiKey").value = "";
         $("loginMsg").textContent = "";
-        $("info").textContent = data.model || "";
         showApp();
       } catch (err) {
         $("loginMsg").textContent = String(err.message || err);
@@ -308,6 +382,29 @@
         $("input").focus();
       }
     }
+
+    async function updateProfile(patch) {
+      if (!token) return;
+      try {
+        const res = await fetch("/api/profile", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: "Bearer " + token },
+          body: JSON.stringify(patch),
+        });
+        if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || "update_failed");
+        showToast("Profile updated");
+        if (Object.prototype.hasOwnProperty.call(patch, "system_prompt")) closePrompt();
+      } catch (err) {
+        showToast(String(err.message || err), true);
+      }
+    }
+    $("model").onchange = () => updateProfile({ model: $("model").value });
+    $("promptBtn").onclick = () => { $("settingsBackdrop").classList.add("on"); $("systemPrompt").focus(); };
+    $("closePrompt").onclick = closePrompt;
+    $("cancelPrompt").onclick = closePrompt;
+    $("settingsBackdrop").onclick = (event) => { if (event.target === $("settingsBackdrop")) closePrompt(); };
+    document.addEventListener("keydown", (event) => { if (event.key === "Escape") closePrompt(); });
+    $("applyPrompt").onclick = () => updateProfile({ system_prompt: $("systemPrompt").value });
 
     $("loginBtn").onclick = () => login();
     $("send").onclick = () => send();

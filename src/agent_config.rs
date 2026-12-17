@@ -9,7 +9,7 @@
 //! AG-UI and REST requests. Validation is per row — one broken agent cannot block
 //! any other tenant.
 
-use crate::agent_profile::{AgentProfile, AgentProfileResolver, AgentProfileStore};
+use crate::agent_profile::{AgentProfile, AgentProfileResolver};
 use crate::auth::AuthContext;
 use crate::config::{AgentConfig, DEFAULT_SYSTEM_PROMPT, ServerLimits};
 use crate::context::ContextConfig;
@@ -29,33 +29,6 @@ pub struct LoadedAgent {
     pub config: AgentConfig,
     /// Whether this agent's sessions should outlive the connection.
     pub persistent_session: bool,
-}
-
-/// Read the agent presenting `api_key` at `POST /api/access_token`.
-///
-/// `Ok(None)` means the key is unknown. Only this row is read and validated;
-/// unrelated agents cannot affect the result.
-pub async fn load_by_api_key(
-    store: &dyn AgentProfileStore,
-    limits: &ServerLimits,
-    model_limits: &dyn ModelLimits,
-    api_key: &str,
-) -> Result<Option<LoadedAgent>, ProfileError> {
-    let Some(row) = store
-        .profile_by_api_key(api_key)
-        .await
-        .map_err(|err| ProfileError::Storage(err.to_string()))?
-    else {
-        return Ok(None);
-    };
-    // The demo's API key is the tenant secret; an external resolver never
-    // supplies one, so it is only required on this path.
-    if row.api_key.is_empty() {
-        return Err(ProfileError::BadApiKey {
-            agent: row.agent_id,
-        });
-    }
-    Ok(Some(from_row(row, limits, model_limits)?))
 }
 
 /// Read the agent named by a verified access token.
@@ -156,6 +129,8 @@ pub enum ProfileError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent_profile::ConfiguredProfile;
+    use crate::model_limits::DefaultModelLimits;
 
     fn auth(id: &str) -> AuthContext {
         AuthContext {
@@ -165,17 +140,11 @@ mod tests {
             llm_base_url: None,
         }
     }
-    use crate::agent_profile::AgentProfileStore;
-    use crate::context::DEFAULT_MODEL_WINDOW;
-    use crate::llm_token::TokenizerKind;
-    use crate::model_limits::DefaultModelLimits;
-    use crate::store::SqliteStore;
-    use std::sync::Arc;
 
-    fn profile_row(id: &str, api_key: &str) -> AgentProfile {
+    fn profile() -> AgentProfile {
         AgentProfile {
-            agent_id: id.into(),
-            api_key: api_key.into(),
+            agent_id: "agent".into(),
+            api_key: "secret".into(),
             llm_base_url: "http://127.0.0.1:9/v1".into(),
             llm_model: Some("m".into()),
             llm_api_key: "provider-key".into(),
@@ -184,212 +153,37 @@ mod tests {
         }
     }
 
-    async fn store_with(rows: Vec<AgentProfile>) -> Arc<SqliteStore> {
-        let store = SqliteStore::memory();
-        for row in rows {
-            store.insert_profile(row).await.expect("insert agent");
-        }
-        store
-    }
-
     #[tokio::test]
-    async fn loads_only_the_requested_app() {
-        let store = store_with(vec![
-            profile_row("acme", "secret-a"),
-            profile_row("beta", "secret-b"),
-        ])
-        .await;
-        let limits = ServerLimits::default();
-
-        let acme = load_by_api_key(store.as_ref(), &limits, &DefaultModelLimits, "secret-a")
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(acme.agent_id, "acme");
-        assert_eq!(acme.api_key, "secret-a");
-        assert_eq!(
-            load_by_id(store.as_ref(), &limits, &DefaultModelLimits, &auth("beta"))
-                .await
-                .unwrap()
-                .unwrap()
-                .agent_id,
-            "beta"
-        );
-        assert!(
-            load_by_api_key(store.as_ref(), &limits, &DefaultModelLimits, "secret-c")
-                .await
-                .unwrap()
-                .is_none()
-        );
-        assert!(
-            load_by_id(
-                store.as_ref(),
-                &limits,
-                &DefaultModelLimits,
-                &auth("missing")
-            )
-            .await
-            .unwrap()
-            .is_none()
-        );
-
-        let config = acme.config;
-        assert_eq!(config.llm_base_url, "http://127.0.0.1:9/v1");
-        assert_eq!(config.llm_model.as_deref(), Some("m"));
-        assert_eq!(config.llm_api_key, "provider-key");
-        assert_eq!(config.system_prompt, DEFAULT_SYSTEM_PROMPT);
-        assert_eq!(config.max_tool_iterations, 32);
-        assert_eq!(config.max_concurrent_tool_calls, 4);
-        assert_eq!(config.context.model_window, DEFAULT_MODEL_WINDOW);
-        assert!(config.context.model_window >= 128 * 1024);
-        assert_eq!(config.context.tokenizer, TokenizerKind::Cl100kBase);
-    }
-
-    #[tokio::test]
-    async fn a_broken_agent_does_not_block_another_tenant() {
-        let mut broken = profile_row("broken", "broken-key");
-        broken.llm_base_url = String::new();
-        let store = store_with(vec![profile_row("acme", "secret"), broken]).await;
-        let limits = ServerLimits::default();
-
-        assert_eq!(
-            load_by_api_key(store.as_ref(), &limits, &DefaultModelLimits, "secret")
-                .await
-                .unwrap()
-                .unwrap()
-                .agent_id,
-            "acme"
-        );
-        assert_eq!(
-            load_by_id(store.as_ref(), &limits, &DefaultModelLimits, &auth("acme"))
-                .await
-                .unwrap()
-                .unwrap()
-                .agent_id,
-            "acme"
-        );
-        assert!(matches!(
-            load_by_id(
-                store.as_ref(),
-                &limits,
-                &DefaultModelLimits,
-                &auth("broken")
-            )
-            .await,
-            Err(ProfileError::Invalid { .. })
-        ));
-        assert!(matches!(
-            load_by_api_key(store.as_ref(), &limits, &DefaultModelLimits, "broken-key").await,
-            Err(ProfileError::Invalid { .. })
-        ));
-    }
-
-    #[tokio::test]
-    async fn custom_system_prompt_is_kept() {
-        let mut row = profile_row("acme", "secret");
-        row.system_prompt = Some("Be terse.".into());
-        let store = store_with(vec![row]).await;
-        let agent = load_by_id(
-            store.as_ref(),
+    async fn loads_the_single_configured_profile() {
+        let resolver = ConfiguredProfile::new(profile());
+        let loaded = load_by_id(
+            &resolver,
             &ServerLimits::default(),
             &DefaultModelLimits,
-            &auth("acme"),
+            &auth("agent"),
         )
         .await
         .unwrap()
         .unwrap();
-        assert_eq!(agent.config.system_prompt, "Be terse.");
+        assert_eq!(loaded.agent_id, "agent");
+        assert_eq!(loaded.config.llm_base_url, "http://127.0.0.1:9/v1");
+        assert_eq!(loaded.config.llm_model.as_deref(), Some("m"));
+        assert!(loaded.persistent_session);
     }
 
     #[tokio::test]
-    async fn persistent_session_is_carried_from_the_profile_row() {
-        let mut row = profile_row("acme", "secret");
-        row.persistent_session = false;
-        let store = store_with(vec![row]).await;
-        let agent = load_by_id(
-            store.as_ref(),
+    async fn an_invalid_profile_is_rejected() {
+        let mut row = profile();
+        row.llm_base_url = String::new();
+        let resolver = ConfiguredProfile::new(row);
+        let err = load_by_id(
+            &resolver,
             &ServerLimits::default(),
             &DefaultModelLimits,
-            &auth("acme"),
+            &auth("agent"),
         )
         .await
-        .unwrap()
-        .unwrap();
-        assert!(!agent.persistent_session);
-    }
-
-    #[tokio::test]
-    async fn invalid_field_is_rejected_for_that_agent_only() {
-        let mut row = profile_row("acme", "secret");
-        row.api_key = String::new();
-        let store = store_with(vec![row]).await;
-        let limits = ServerLimits::default();
-        // API keys are only relevant on the demo's exchange path. An external
-        // resolver may leave the field empty when loading by id.
-        assert!(matches!(
-            load_by_api_key(store.as_ref(), &limits, &DefaultModelLimits, "").await,
-            Err(ProfileError::BadApiKey { .. })
-        ));
-        assert!(
-            load_by_id(store.as_ref(), &limits, &DefaultModelLimits, &auth("acme"))
-                .await
-                .is_ok()
-        );
-
-        let mut row = profile_row("acme", "secret");
-        // An absent model is valid: the provider selects one and the window
-        // becomes auto-discovered.
-        row.llm_model = None;
-        let store = store_with(vec![row]).await;
-        let loaded = load_by_id(store.as_ref(), &limits, &DefaultModelLimits, &auth("acme"))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(loaded.config.context.model_window, DEFAULT_MODEL_WINDOW);
-    }
-
-    struct FixedLimits;
-
-    impl ModelLimits for FixedLimits {
-        fn limits(&self, _model: Option<&str>) -> (usize, usize) {
-            (65_536, 4_096)
-        }
-    }
-
-    #[tokio::test]
-    async fn injected_model_limits_are_used() {
-        let store = store_with(vec![profile_row("acme", "secret")]).await;
-        let agent = load_by_id(
-            store.as_ref(),
-            &ServerLimits::default(),
-            &FixedLimits,
-            &auth("acme"),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        assert_eq!(agent.config.context.model_window, 65_536);
-        assert_eq!(agent.config.context.max_output_tokens, 4_096);
-    }
-
-    #[tokio::test]
-    async fn duplicate_id_and_api_key_are_rejected_by_storage() {
-        let store = SqliteStore::memory();
-        store
-            .insert_profile(profile_row("acme", "a"))
-            .await
-            .expect("insert agent");
-        assert!(
-            store
-                .insert_profile(profile_row("acme", "b"))
-                .await
-                .is_err()
-        );
-        assert!(
-            store
-                .insert_profile(profile_row("beta", "a"))
-                .await
-                .is_err()
-        );
+        .unwrap_err();
+        assert!(matches!(err, ProfileError::Invalid { .. }));
     }
 }

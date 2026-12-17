@@ -17,7 +17,7 @@
 - `POST /v1/turn/close`：释放会话的进程内状态，不删除历史；部署方可通过 hook 清理外部资源。
 - `GET /health`：健康检查。
 - `POST /api/access_token`：仅 demo，用 agent key + subject 换 JWT。
-- `GET /api/agent`、`POST /api/v1/chat/completions`：demo REST，Bearer JWT 鉴权。
+- `GET /api/agent`：demo REST，Bearer JWT 鉴权。
 
 ## 存储
 
@@ -36,6 +36,5 @@
 
 ```bash
 cp config.example.yaml config.yaml
-cargo run -- serve
 cargo run --bin web-demo -- --agent-key <key> --db-path <path>
 ```

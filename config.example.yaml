@@ -1,9 +1,9 @@
 # harness-agent server configuration. Copy to config.yaml and edit.
 
-# HTTP/WebSocket listen address.
+# HTTP listen address.
 bindAddr: 127.0.0.1:8080
 
-# SQLite file holding apps, sessions and checkpoints.
+# SQLite file holding sessions and checkpoints.
 dbPath: data/sessions.db
 
 # Persistent HMAC secret used to sign access_token JWTs.
@@ -12,3 +12,13 @@ jwtSecret: REPLACE_WITH_A_RANDOM_SECRET_AT_LEAST_32_BYTES_LONG
 
 # Lifetime of an access_token in seconds.
 jwtTtlSecs: 604800
+
+# The single agent served by this engine.
+agentProfile:
+  agentId: demo-agent
+  apiKey: REPLACE_WITH_A_DEMO_API_KEY
+  llmBaseUrl: http://127.0.0.1:8080/v1
+  llmModel: default-model
+  llmApiKey: ""
+  systemPrompt: ""
+  persistentSession: false

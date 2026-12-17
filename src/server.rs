@@ -25,13 +25,9 @@ pub fn build_router(_ctx: ServerCtx) -> Router {
 ///
 /// With the `demo` feature the `/api/*` REST router is merged in as well.
 pub async fn serve(ctx: ServerCtx, bind_addr: &str) -> Result<(), Box<dyn Error>> {
-    let agent: Router = build_router(ctx.clone())
-        .merge(crate::turn_http::router(crate::turn_http::TurnHttpState {
-            ctx: ctx.clone(),
-        }))
-        .merge(crate::chat_proxy::router(
-            crate::chat_proxy::ChatProxyState::from_ctx(&ctx, reqwest::Client::new()),
-        ));
+    let agent: Router = build_router(ctx.clone()).merge(crate::turn_http::router(
+        crate::turn_http::TurnHttpState { ctx: ctx.clone() },
+    ));
 
     #[cfg(feature = "demo")]
     let agent = agent.merge(crate::api::router(crate::api::ApiState::from_ctx(

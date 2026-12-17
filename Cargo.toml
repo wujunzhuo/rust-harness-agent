@@ -6,7 +6,7 @@ description = "A minimal server-side agent speaking AG-UI over HTTP + SSE"
 license = "Apache-2.0"
 
 [features]
-# The standalone demo's REST API, local app table and HMAC token issuance.
+# The standalone demo's REST API and HMAC token issuance.
 # Deployment shims should build with `default-features = false` so none of it
 # is compiled into their binary.
 default = ["demo"]
@@ -22,10 +22,8 @@ required-features = ["demo"]
 async-trait = "0.1"
 # AG-UI 1.0 protocol types and SSE framing.
 ag-ui = "1.0"
-# Must match the axum version used by agent-client-protocol-http.
 axum = "0.8"
 bytes = "1"
-# CLI subcommands: `serve` and `create-app`.
 clap = { version = "4", features = ["derive"] }
 futures = "0.3"
 # OpenAI-compatible chat completions client (SSE streaming).
@@ -53,7 +51,6 @@ tokio = { version = "1", features = [
     "io-util",
 ] }
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v7"] }
 # Provides tokio_util::sync::CancellationToken used to interrupt in-flight turns.
 tokio-util = "0.7"

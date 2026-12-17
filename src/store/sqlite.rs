@@ -1,5 +1,5 @@
 //! SQLite [`SessionStore`]: append-only DSH-style events plus session metadata.
-//! App configuration is delegated to [`crate::agent_profile::SqliteAgentProfileStore`].
+//! Agent configuration is supplied by the deployment through `AgentProfileResolver`.
 
 use async_trait::async_trait;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -11,10 +11,6 @@ use tokio::sync::{mpsc, oneshot};
 use super::{
     MessageKind, Result, SessionMeta, SessionStore, StoreError, StoreVersion, StoredMessage,
 };
-use crate::agent_profile::{
-    AgentProfile, AgentProfileResolver, AgentProfileStore, SqliteAgentProfileStore,
-};
-use crate::auth::AuthContext;
 
 impl From<mpsc::error::SendError<Command>> for StoreError {
     fn from(_: mpsc::error::SendError<Command>) -> Self {
@@ -75,7 +71,6 @@ enum Command {
 
 #[derive(Clone)]
 pub struct SqliteStore {
-    agents: SqliteAgentProfileStore,
     tx: mpsc::Sender<Command>,
     handle: Arc<Mutex<Option<JoinHandle<()>>>>,
 }
@@ -83,20 +78,15 @@ pub struct SqliteStore {
 impl SqliteStore {
     pub fn open(path: &Path) -> Result<Arc<Self>> {
         let conn = Connection::open(path).map_err(|err| StoreError::Open(err.to_string()))?;
-        let agents = SqliteAgentProfileStore::open(path)?;
-        Self::from_connection_with_apps(conn, agents)
+        Self::from_connection(conn)
     }
 
     pub fn memory() -> Arc<Self> {
         let conn = Connection::open_in_memory().expect("open in-memory sqlite");
-        Self::from_connection_with_apps(conn, SqliteAgentProfileStore::memory())
-            .expect("initialize in-memory sqlite")
+        Self::from_connection(conn).expect("initialize in-memory sqlite")
     }
 
-    fn from_connection_with_apps(
-        conn: Connection,
-        agents: SqliteAgentProfileStore,
-    ) -> Result<Arc<Self>> {
+    fn from_connection(conn: Connection) -> Result<Arc<Self>> {
         init_schema(&conn)?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         let (tx, rx) = mpsc::channel(1024);
@@ -105,7 +95,6 @@ impl SqliteStore {
             .spawn(move || run(conn, rx))
             .map_err(|err| StoreError::Open(err.to_string()))?;
         Ok(Arc::new(Self {
-            agents,
             tx,
             handle: Arc::new(Mutex::new(Some(handle))),
         }))
@@ -118,24 +107,6 @@ impl SqliteStore {
         let (reply, rx) = oneshot::channel();
         self.tx.send(make(reply)).await?;
         rx.await?
-    }
-}
-
-#[async_trait]
-impl AgentProfileResolver for SqliteStore {
-    async fn profile_by_id(&self, auth: &AuthContext) -> Result<Option<AgentProfile>> {
-        self.agents.profile_by_id(auth).await
-    }
-}
-
-#[async_trait]
-impl AgentProfileStore for SqliteStore {
-    async fn profile_by_api_key(&self, api_key: &str) -> Result<Option<AgentProfile>> {
-        self.agents.profile_by_api_key(api_key).await
-    }
-
-    async fn insert_profile(&self, row: AgentProfile) -> Result<()> {
-        self.agents.insert_profile(row).await
     }
 }
 

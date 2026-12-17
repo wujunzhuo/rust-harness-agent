@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
+use crate::agent_profile::AgentProfile;
 use crate::context::ContextConfig;
 use crate::llm_token::TokenizerKind;
 
@@ -89,6 +90,8 @@ pub struct ServerConfig {
     pub jwt_secret: String,
     /// Lifetime of an issued `access_token`.
     pub jwt_ttl: Duration,
+    /// The single agent this engine serves.
+    pub profile: AgentProfile,
 }
 
 impl ServerConfig {
@@ -120,6 +123,17 @@ impl ServerConfig {
             db_path: file.db_path,
             jwt_secret: file.jwt_secret,
             jwt_ttl: Duration::from_secs(file.jwt_ttl_secs),
+            profile: AgentProfile {
+                agent_id: file.agent_profile.agent_id,
+                api_key: file.agent_profile.api_key,
+                llm_base_url: file.agent_profile.llm_base_url,
+                llm_model: (!file.agent_profile.llm_model.is_empty())
+                    .then_some(file.agent_profile.llm_model),
+                llm_api_key: file.agent_profile.llm_api_key,
+                system_prompt: (!file.agent_profile.system_prompt.is_empty())
+                    .then_some(file.agent_profile.system_prompt),
+                persistent_session: file.agent_profile.persistent_session,
+            },
         })
     }
 }
@@ -136,6 +150,35 @@ struct ServerConfigFile {
     jwt_secret: String,
     #[serde(default = "default_jwt_ttl_secs")]
     jwt_ttl_secs: u64,
+    #[serde(default)]
+    agent_profile: AgentProfileFile,
+}
+
+/// Single agent profile in the config file.
+#[derive(Debug, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct AgentProfileFile {
+    agent_id: String,
+    api_key: String,
+    llm_base_url: String,
+    llm_model: String,
+    llm_api_key: String,
+    system_prompt: String,
+    persistent_session: bool,
+}
+
+impl Default for AgentProfileFile {
+    fn default() -> Self {
+        Self {
+            agent_id: String::new(),
+            api_key: String::new(),
+            llm_base_url: String::new(),
+            llm_model: String::new(),
+            llm_api_key: String::new(),
+            system_prompt: String::new(),
+            persistent_session: false,
+        }
+    }
 }
 
 impl Default for ServerConfigFile {
@@ -145,6 +188,7 @@ impl Default for ServerConfigFile {
             db_path: default_db_path(),
             jwt_secret: String::new(),
             jwt_ttl_secs: default_jwt_ttl_secs(),
+            agent_profile: AgentProfileFile::default(),
         }
     }
 }

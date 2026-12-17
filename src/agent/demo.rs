@@ -7,7 +7,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::agent_profile::AgentProfileStore;
+use crate::agent_profile::AgentProfile;
 use crate::auth::{DEV_JWT_SECRET, HmacVerifier};
 use crate::builtin::BuiltinToolFactory;
 use crate::config::ServerLimits;
@@ -20,7 +20,7 @@ use super::ServerCtx;
 /// feature attributes.
 #[derive(Clone)]
 pub struct DemoState {
-    pub admin_agents: Option<Arc<dyn AgentProfileStore>>,
+    pub profile: AgentProfile,
     pub signing_secret: Option<String>,
     pub jwt_ttl: Duration,
 }
@@ -28,7 +28,7 @@ pub struct DemoState {
 impl DemoState {
     pub fn new() -> Self {
         Self {
-            admin_agents: None,
+            profile: AgentProfile::default(),
             signing_secret: None,
             jwt_ttl: Duration::from_secs(crate::config::DEFAULT_JWT_TTL_SECS),
         }
@@ -56,7 +56,7 @@ impl ServerCtx {
     /// Uses the dev secret so tests can issue tokens without a config file.
     pub fn with_store<T>(store: Arc<T>) -> Self
     where
-        T: AgentProfileStore + SessionStore + 'static,
+        T: SessionStore + 'static,
     {
         Self::with_store_and_limits(store, ServerLimits::default())
     }
@@ -64,15 +64,17 @@ impl ServerCtx {
     /// Like [`Self::with_store`], with explicit server limits.
     pub fn with_store_and_limits<T>(store: Arc<T>, limits: ServerLimits) -> Self
     where
-        T: AgentProfileStore + SessionStore + 'static,
+        T: SessionStore + 'static,
     {
-        Self::with_stores(
+        Self::with_session_stores(
+            Arc::new(crate::agent_profile::ConfiguredProfile::new(
+                AgentProfile::default(),
+            )),
             store.clone(),
-            store.clone(),
+            Arc::new(crate::store::MemorySessionStore::new()),
             limits,
             Arc::new(HmacVerifier::new(DEV_JWT_SECRET)),
         )
-        .with_admin_store(store)
         .with_signing_secret(DEV_JWT_SECRET)
         .with_tool_factory(Arc::new(BuiltinToolFactory))
     }
@@ -84,10 +86,11 @@ impl ServerCtx {
         db_path: &Path,
         jwt_secret: String,
         jwt_ttl: Duration,
+        profile: AgentProfile,
     ) -> Result<Self, SessionError> {
         let store =
             SqliteStore::open(db_path).map_err(|err| SessionError::Storage(err.to_string()))?;
-        let mut ctx = Self::with_store(store);
+        let mut ctx = Self::with_store(store).with_profile(profile);
         ctx.verifier = Arc::new(HmacVerifier::new(jwt_secret.clone()));
         ctx.demo.signing_secret = Some(jwt_secret);
         ctx.demo.jwt_ttl = jwt_ttl;
@@ -100,9 +103,9 @@ impl ServerCtx {
         self
     }
 
-    /// Enable local agent administration (demo token exchange / `create-agent`).
-    pub fn with_admin_store(mut self, store: Arc<dyn AgentProfileStore>) -> Self {
-        self.demo.admin_agents = Some(store);
+    /// Set the single agent profile served by this engine.
+    pub fn with_profile(mut self, profile: AgentProfile) -> Self {
+        self.demo.profile = profile;
         self
     }
 

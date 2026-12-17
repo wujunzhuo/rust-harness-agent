@@ -9,22 +9,17 @@ use std::time::Duration;
 
 use axum::Json;
 use axum::Router;
-use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::get;
 use clap::Parser;
 use serde_json::json;
 use uuid::Uuid;
 
 use harness_agent::agent::ServerCtx;
-use harness_agent::agent_config::load_by_api_key;
 use harness_agent::api::{self, ApiState};
 use harness_agent::auth::{DEV_JWT_SECRET, issue_access_token};
-use harness_agent::chat_proxy;
-use harness_agent::config::ServerLimits;
-use harness_agent::model_limits::DefaultModelLimits;
 use harness_agent::server::build_router;
 
 const SUBJECT_COOKIE: &str = "ha_sub";
@@ -84,27 +79,21 @@ fn error(status: StatusCode, reason: &str) -> Response {
 
 impl DemoState {
     async fn issue(&self, subject: &str) -> Result<(String, i64), &'static str> {
-        let admin = self
-            .api
-            .admin_agents
-            .as_ref()
-            .ok_or("token_issuance_disabled")?;
         let secret = self
             .api
             .signing_secret
             .as_ref()
             .ok_or("token_issuance_disabled")?;
-        let agent = load_by_api_key(
-            admin.as_ref(),
-            &ServerLimits::default(),
-            &DefaultModelLimits,
-            &self.agent_key,
+        if self.agent_key != self.api.profile.api_key {
+            return Err("invalid_agent_key");
+        }
+        let issued = issue_access_token(
+            secret,
+            self.api.jwt_ttl,
+            &self.api.profile.agent_id,
+            subject,
         )
-        .await
-        .map_err(|_| "agent_profile_error")?
-        .ok_or("invalid_agent_key")?;
-        let issued = issue_access_token(secret, self.api.jwt_ttl, &agent.agent_id, subject)
-            .map_err(|_| "signing_error")?;
+        .map_err(|_| "signing_error")?;
         Ok((issued.access_token, issued.expires_at))
     }
 
@@ -149,20 +138,6 @@ async fn agent_info(State(state): State<DemoState>, headers: HeaderMap) -> Respo
     with_subject_cookie(response, new_cookie)
 }
 
-async fn chat(State(state): State<DemoState>, headers: HeaderMap, body: Bytes) -> Response {
-    let (headers, new_cookie) = match state.bearer_headers(&headers).await {
-        Ok(value) => value,
-        Err(response) => return response,
-    };
-    let proxy = chat_proxy::ChatProxyState {
-        store: state.api.store.clone(),
-        verifier: state.api.verifier.clone(),
-        http: state.api.http.clone(),
-    };
-    let response = chat_proxy::chat_completion(State(proxy), headers, body).await;
-    with_subject_cookie(response, new_cookie)
-}
-
 async fn index() -> Html<&'static str> {
     Html(
         "<!doctype html><html><body><h1>harness-agent demo</h1><p>POST /v1/turn with an AG-UI RunAgentInput body.</p></body></html>",
@@ -187,7 +162,6 @@ fn demo_router(state: DemoState) -> Router {
         .route("/vendor/markdown-it.min.js", get(vendor))
         .route("/api/access_token", get(access_token))
         .route("/api/agent", get(agent_info))
-        .route("/api/v1/chat/completions", post(chat))
         .with_state(state)
 }
 
@@ -199,10 +173,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         std::fs::create_dir_all(parent)?;
     }
+    let profile = harness_agent::agent_profile::AgentProfile {
+        agent_id: "demo-agent".into(),
+        api_key: args.agent_key.clone(),
+        llm_base_url: "http://127.0.0.1:8080/v1".into(),
+        llm_api_key: String::new(),
+        llm_model: None,
+        system_prompt: None,
+        persistent_session: false,
+    };
     let ctx = ServerCtx::open(
         Path::new(&args.db_path),
         DEV_JWT_SECRET.to_string(),
         Duration::from_secs(3600),
+        profile,
     )?;
     let state = DemoState {
         api: ApiState::from_ctx(&ctx, reqwest::Client::new()),

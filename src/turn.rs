@@ -135,9 +135,10 @@ enum StreamEnd {
 /// with a matching result for every call, including interrupted calls.
 ///
 /// All per-agent state (LLM client, config, tool registry) travels in `bound`,
-/// resolved from the config file when the connection authenticated; sessions
-/// are addressed by `(bound.agent_id, bound.subject_id, session_id)`. The per-turn [`AgentContext`]
-/// (session temp dir + tool registry) is built here from the session.
+/// built from the resolved profile when the turn starts; sessions are
+/// addressed by `(bound.agent_id, bound.subject_id, session_id)`. The per-turn
+/// [`AgentContext`] (tool registry and execution backend) is built here from
+/// `bound`.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_turn(
     notify: &TurnNotifier,
@@ -182,8 +183,8 @@ pub async fn run_turn(
     // Without this, each backend invents its own session id and the harness
     // cannot delete that state when the agent session ends.
     ctx.session_id = session_id.to_string();
-    // Extra `_meta` is computed from the verified auth context
-    // at authenticate time; the model cannot supply or alter these values.
+    // Extra `_meta` is computed from the verified auth context when the turn
+    // is bound; the model cannot supply or alter these values.
     ctx.metadata = bound.metadata.clone();
     // Tools may need the authenticated end-user id (e.g. to sign scoped
     // credentials for per-user data access).
@@ -513,8 +514,8 @@ async fn run_tool_calls(
         send_tool_call_started(notify, call);
     }
 
-    // The callback owns clones of the connection handle and session id, and
-    // is cloned into each parallel task — no `Sync` bound needed.
+    // The callback owns clones of the turn notifier and session id, and is
+    // cloned into each parallel task — no `Sync` bound needed.
     let notify_cx = notify.clone();
     let on_result = move |call: &ToolCallRequest, result: &Result<ToolResult, String>| {
         match result {

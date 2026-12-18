@@ -5,11 +5,11 @@
 //! feeds registered tools to the LLM (OpenAI function-calling format) and
 //! executes the calls the model requests.
 //!
-//! Each connection owns its own [`ToolRegistry`]: registries are never global
-//! or shared, so connections cannot influence each other's tools. Every
-//! execution receives an [`AgentContext`] carrying the
-//! agent's tool registry and execution backend. Tools that need a workspace
-//! create their own temporary directory for the duration of one call.
+//! Each turn builds its own [`ToolRegistry`]: registries are never global or
+//! shared, so turns cannot influence each other's tools. Every execution
+//! receives an [`AgentContext`] carrying the turn's tool registry and execution
+//! backend. Tools that need a workspace create their own temporary directory
+//! for the duration of one call.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -22,7 +22,7 @@ use crate::auth::AuthContext;
 use crate::config::AgentConfig;
 use crate::execution::{ExecutionBackend, SubprocessBackend};
 
-/// The agent a connection is bound to, passed to [`ToolFactory::build`].
+/// The agent a turn is bound to, passed to [`ToolFactory::build`].
 ///
 /// Owned fields keep the async factory simple: a factory may await a remote
 /// tool catalog without borrowing the agent across an await point.
@@ -36,19 +36,19 @@ pub struct AgentBinding {
     pub auth: AuthContext,
 }
 
-/// Creates the tool set for one connection.
+/// Creates the tool set for one turn.
 ///
-/// A fresh registry must be produced for every call: registries are per
-/// connection and is not shared between connections. Implementations provide
-/// trait to provide their own tools, including MCP-backed ones (see
-/// [`crate::mcp`]). Execution itself is independent — see [`ExecutionBackend`].
+/// A fresh registry must be produced for every call: registries are per turn
+/// and never shared between turns. Implementations provide their own tools,
+/// including MCP-backed ones (see [`crate::mcp`]). Execution itself is
+/// independent — see [`ExecutionBackend`].
 #[async_trait]
 pub trait ToolFactory: Send + Sync {
     async fn build(&self, agent: &AgentBinding) -> Result<ToolRegistry, String>;
 }
 
 /// Default factory with no tools. Callers opt in to capabilities by supplying
-/// it wants to expose to the model.
+/// the factory they want to expose to the model.
 #[derive(Debug, Default)]
 pub struct EmptyToolFactory;
 
@@ -62,7 +62,7 @@ impl ToolFactory for EmptyToolFactory {
 /// Per-agent execution context handed to every tool call.
 #[derive(Clone)]
 pub struct AgentContext {
-    /// This connection's isolated tool registry.
+    /// This turn's isolated tool registry.
     pub tools: Arc<ToolRegistry>,
     /// Pluggable command execution implementation.
     pub execution: Arc<dyn ExecutionBackend>,
@@ -113,7 +113,7 @@ pub struct ToolResult {
 }
 
 impl ToolResult {
-    /// A text result (e.g. `bash` output).
+    /// A text result produced by a tool.
     pub fn text(text: impl Into<String>) -> Self {
         Self { text: text.into() }
     }
@@ -156,7 +156,7 @@ pub trait Tool: Send + Sync {
     }
 }
 
-/// Name-keyed set of available tools. One instance per connection (see
+/// Name-keyed set of available tools. One instance per turn (see
 /// [`AgentContext`]); never shared globally.
 #[derive(Default, Clone)]
 pub struct ToolRegistry {

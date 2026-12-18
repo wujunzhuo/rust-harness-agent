@@ -6,7 +6,7 @@ description = "A minimal server-side agent speaking AG-UI over HTTP + SSE"
 license = "Apache-2.0"
 
 [features]
-# The standalone demo's REST API and HMAC token issuance.
+# Standalone demo helpers, REST API, HMAC token issuance and tracing.
 # Library users can build with `default-features = false` to exclude these.
 default = ["demo"]
 demo = ["dep:tracing-subscriber"]

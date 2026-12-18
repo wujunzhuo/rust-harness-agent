@@ -3,7 +3,7 @@
 //! [`BoundApp`] carries the verified identity and per-agent state for one turn.
 //! It is built from an authenticated [`AuthContext`] and a loaded [`LoadedAgent`].
 //!
-//! Standalone-demo helpers live in the gated [`demo`] submodule.
+//! Standalone-demo helpers live in the gated `demo` submodule.
 
 #[cfg(feature = "demo")]
 mod demo;
@@ -24,45 +24,41 @@ use crate::session::{SessionCloseHook, SessionRegistry};
 use crate::store::{MemorySessionStore, SessionStore};
 use crate::tool::{EmptyToolFactory, ToolFactory, ToolRegistry};
 
-/// The only auth method advertised in `initialize` and expected in
-/// `authenticate`. The JWT access token travels in `_meta.accessToken`.
+/// Identifier for the access-token auth method.
 pub const AUTH_METHOD_ID: &str = "access-token";
-
-/// All sessions share this sentinel cwd: the agent has no workdir.
-/// Page size for `session/list`. One extra row is read to detect `nextCursor`.
 
 /// Per-agent shared tool concurrency limiter.
 type AgentSemaphoreRegistry = Arc<Mutex<HashMap<String, (usize, Arc<tokio::sync::Semaphore>)>>>;
 
-/// Builds extra MCP `_meta` for one authenticated connection.
+/// Builds extra MCP `_meta` for one turn.
 /// Keys must be namespaced (e.g. `acme/context`) because reserved keys such as
 /// `subject_id` and `session_id` are written by the engine itself.
 pub type ToolMetadataProvider = Arc<dyn Fn(&AuthContext) -> Map<String, Value> + Send + Sync>;
 
-/// Process-level state shared by every connection's agent component.
+/// Process-level state shared by every turn.
 #[derive(Clone)]
 pub struct ServerCtx {
     /// App resolver used on the authenticated path. The agent is read on every
-    /// `authenticate`, so config edits apply to the next connection.
+    /// turn, so profile edits apply to the next request.
     pub store: Arc<dyn AgentProfileResolver>,
     /// Process-level session registry keyed by `(agent, subject, session)`.
     pub sessions: SessionRegistry,
     /// Server-enforced budgets and limits, applied to every agent.
     pub limits: ServerLimits,
-    /// Backend implementation for shell command tools.
+    /// Backend implementation for command-execution tools.
     pub execution: Arc<dyn ExecutionBackend>,
-    /// Factory for each connection's tool set.
+    /// Factory for each turn's tool set.
     pub tools: Arc<dyn ToolFactory>,
-    /// Extra MCP metadata, built once per connection from the
-    /// verified auth context. Defaults to empty.
+    /// Extra MCP metadata, built for each turn from the verified auth
+    /// context. Defaults to empty.
     pub tool_metadata: ToolMetadataProvider,
     /// Shared semaphore registry keyed by agent id.
     tool_semaphores: AgentSemaphoreRegistry,
     /// Context/output limits per model. A lookup table can be supplied;
     /// the default is a conservative 128K/4K.
     pub model_limits: Arc<dyn ModelLimits>,
-    /// Verifies access tokens presented by clients. A public key can be used
-    /// key; the standalone demo uses HMAC with a shared secret.
+    /// Verifies access tokens presented by clients. A public key can be used;
+    /// the standalone demo uses HMAC with a shared secret.
     pub verifier: Arc<dyn TokenVerifier>,
     /// Optional best-effort cleanup invoked by `POST /v1/turn/close`.
     pub session_close_hook: Option<SessionCloseHook>,
@@ -130,15 +126,15 @@ impl ServerCtx {
     }
 
     /// Replace the tools advertised to the model. The factory is called once
-    /// per authenticated connection so registries stay isolated.
+    /// per turn so registries stay isolated.
     pub fn with_tool_factory(mut self, factory: Arc<dyn ToolFactory>) -> Self {
         self.tools = factory;
         self
     }
 
-    /// Add extra `_meta` to every MCP tool call made by this
-    /// connection. Called once at `authenticate` with the verified context, so
-    /// the model cannot supply or alter these values.
+    /// Add extra `_meta` to every MCP tool call made in a turn. Called with the
+    /// verified context when the turn is bound, so the model cannot supply or
+    /// alter these values.
     pub fn with_tool_metadata(mut self, provider: ToolMetadataProvider) -> Self {
         self.tool_metadata = provider;
         self
@@ -174,7 +170,7 @@ impl ServerCtx {
     }
 }
 
-/// Per-agent runtime state, built when a connection authenticates.
+/// Per-agent runtime state for one turn.
 #[derive(Clone)]
 pub struct AgentState {
     /// LLM provider client for this agent.
@@ -183,12 +179,12 @@ pub struct AgentState {
     pub config: Arc<AgentConfig>,
 }
 
-/// The agent and subject a connection is bound to, resolved at `authenticate`.
+/// The agent and subject a turn is bound to, resolved from the verified token.
 #[derive(Clone)]
 pub struct BoundApp {
-    /// Extra MCP `_meta` for this connection.
+    /// Extra MCP `_meta` for this turn.
     pub metadata: Map<String, Value>,
-    /// Agent id; namespaces this connection's sessions.
+    /// Agent id; namespaces this turn's sessions.
     pub agent_id: String,
     /// Opaque end-user identity from the access token's `sub` claim.
     pub subject_id: String,
@@ -196,11 +192,11 @@ pub struct BoundApp {
     pub auth: AuthContext,
     /// Per-agent LLM client + config.
     pub state: AgentState,
-    /// This connection's tool registry, shared across its sessions.
+    /// This turn's tool registry.
     pub tools: Arc<ToolRegistry>,
     /// Backend used by command-execution tools.
     pub execution: Arc<dyn ExecutionBackend>,
-    /// Process-local per-agent limit shared across authenticated connections.
+    /// Process-local per-agent limit shared across turns.
     pub tool_semaphore: Arc<tokio::sync::Semaphore>,
 }
 

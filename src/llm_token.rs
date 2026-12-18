@@ -1,8 +1,9 @@
 //! Exact token counting for context budgeting.
 //!
 //! tiktoken-rs exposes several BPE encodings. OpenAI-compatible providers do
-//! not all share one tokenizer, so the encoding is per-agent configurable; counts
-//! are exact for the selected encoding plus the usual chat-framing overhead.
+//! not all share one tokenizer, so the encoding is selected per
+//! [`crate::context::ContextConfig`]; counts are exact for the selected
+//! encoding plus the usual chat-framing overhead.
 //! The tokenizer data is embedded in the crate and the singleton accessors
 //! initialise lazily, so constructing an [`LlmTokenCounter`] is cheap.
 
@@ -36,7 +37,7 @@ pub enum TokenizerKind {
 }
 
 impl TokenizerKind {
-    /// Wire name used in the config file.
+    /// Canonical snake_case name.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Cl100kBase => "cl100k_base",

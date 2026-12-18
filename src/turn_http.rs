@@ -9,6 +9,7 @@
 //! Durable events stay in the append-only DSH store. The AG-UI stream is a
 //! projection of live [`TurnEvent`]s, not a second storage format.
 //!
+//! `POST /v1/turn/cancel` cancels the in-flight turn for the `X-Session-Id`.
 //! `POST /v1/turn/close` releases a session without deleting its message log.
 
 use std::sync::Arc;

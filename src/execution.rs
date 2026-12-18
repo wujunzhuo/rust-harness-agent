@@ -39,7 +39,7 @@ pub trait ExecutionBackend: Send + Sync {
     ) -> Result<ExecutionOutput, String>;
 }
 
-/// Demo backend: runs `bash -c` as a local subprocess.
+/// Default backend: runs `bash -c` as a local subprocess.
 ///
 /// This is deliberately not a security sandbox. Replace it with a container,
 /// VM, or remote execution backend before running untrusted code.

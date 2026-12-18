@@ -3,7 +3,7 @@
 //! The policy is intentionally ordered and observable:
 //!
 //! 1. **Elide old tool results** — the prompt keeps a stub; the full text
-//!    stays in SQLite, and longer-lived file storage is the client's job.
+//!    stays in the session store, and longer-lived file storage is the client's job.
 //! 2. **Summarize old turns** — everything older than the retained tail is
 //!    compressed by an LLM into a rolling per-session checkpoint. The summary
 //!    is prepended to the prompt and the raw messages stop being sent.

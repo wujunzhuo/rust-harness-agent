@@ -1,7 +1,7 @@
 //! Standalone-demo wiring for [`ServerCtx`].
 //!
-//! Everything in this module is gated by the `demo` feature, so a build
-//! binary never contains local agent administration or HMAC token issuance.
+//! Everything in this module is gated by the `demo` feature, so library builds
+//! can exclude the demo helpers.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -52,8 +52,8 @@ impl ServerCtx {
         Self::with_store(SqliteStore::memory())
     }
 
-    /// Use one shared backend for agents and sessions (demo / direct wiring).
-    /// Uses the dev secret so tests can issue tokens without a config file.
+    /// Use one shared session store (demo / direct wiring). Uses the dev
+    /// secret so tests can issue tokens without a config file.
     pub fn with_store<T>(store: Arc<T>) -> Self
     where
         T: SessionStore + 'static,
@@ -78,9 +78,8 @@ impl ServerCtx {
         .with_signing_secret(DEV_JWT_SECRET)
     }
 
-    /// Standalone wiring: one SQLite file for agents and the default session
-    /// engine, plus a shared in-memory store for memory-engine agents. Tokens
-    /// are signed and verified with the configured HMAC secret.
+    /// Standalone wiring: a SQLite session store and one fixed agent profile.
+    /// Tokens are signed and verified with the configured HMAC secret.
     pub fn open(
         db_path: &Path,
         jwt_secret: String,
@@ -96,7 +95,7 @@ impl ServerCtx {
         Ok(ctx)
     }
 
-    /// Register tools from a static MCP endpoint.
+    /// Register tools from a fixed list of MCP endpoints.
     pub fn with_mcp_tools(mut self, endpoints: Vec<McpEndpoint>, ttl: Duration) -> Self {
         self.tools = Arc::new(McpToolFactory::with_ttl(
             Arc::new(StaticEndpoints::new(endpoints)),

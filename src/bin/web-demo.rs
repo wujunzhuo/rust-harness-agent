@@ -1,7 +1,9 @@
-//! Local demo: login with an LLM endpoint/key, then chat over AG-UI.
+//! Local demo: login with an LLM endpoint/key, configure MCP servers in the
+//! page, then chat over AG-UI.
 //!
-//! The profile lives only in this process and expires with the session TTL.
-//! The browser keeps the JWT in sessionStorage; closing the tab drops it.
+//! The profile and its MCP server list live only in this process and expire
+//! with the session TTL. The browser keeps the JWT in sessionStorage; closing
+//! the tab drops it.
 
 use std::collections::HashMap;
 use std::path::Path;

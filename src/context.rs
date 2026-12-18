@@ -4,7 +4,7 @@
 //! builder (see [`crate::prompt`]) applies this policy, in order:
 //!
 //! 1. elide the oldest tool results in the prompt (the full text stays in
-//!    SQLite; the client is responsible for any longer-lived file storage);
+//!    the session store; longer-lived file storage is the client's job);
 //! 2. summarize older turns into a per-session checkpoint (an LLM call) and
 //!    keep only a recent tail;
 //! 3. hard-trim the oldest remaining turns if even the summary + tail do not
@@ -318,7 +318,7 @@ fn turn_ranges(messages: &[ChatMessage]) -> Vec<(usize, usize)> {
     ranges
 }
 
-/// Number of turns in a message list (see [`turn_ranges`]).
+/// Number of turns in a message list.
 pub fn turn_count(messages: &[ChatMessage]) -> usize {
     turn_ranges(messages).len()
 }

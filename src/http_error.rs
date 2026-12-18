@@ -17,7 +17,7 @@ pub fn error(status: StatusCode, reason: &'static str) -> Response {
     (status, Json(json!({ "error": reason }))).into_response()
 }
 
-/// An agent row could not be loaded or validated. This is a server-side
+/// An agent profile could not be loaded or validated. This is a server-side
 /// configuration/storage problem, never a bad request from the caller.
 pub fn agent_error(err: &ProfileError, context: &'static str) -> Response {
     tracing::error!(err = %err, context, "agent lookup failed");
@@ -27,7 +27,7 @@ pub fn agent_error(err: &ProfileError, context: &'static str) -> Response {
 /// Map a session failure to the matching HTTP status and stable reason.
 ///
 /// A missing session is a 404, a concurrent turn or a session claimed by
-/// another connection is a 409, and a storage failure is a 500.
+/// another client is a 409, and a storage failure is a 500.
 pub fn session_error(err: &SessionError) -> Response {
     match err {
         SessionError::NotFound(_) => error(StatusCode::NOT_FOUND, "session_not_found"),

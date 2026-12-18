@@ -1,7 +1,5 @@
 //! Business REST API mounted under `/api/`.
 //!
-//! The API key never reaches the browser in either mode.
-//!
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -25,21 +23,21 @@ use crate::model_limits::DefaultModelLimits;
 pub struct ApiState {
     /// Profile lookup for already verified tokens.
     pub store: Arc<dyn AgentProfileResolver>,
-    /// The single configured agent, used by the standalone demo token exchange.
+    /// Profile carried from `ServerCtx`.
     pub profile: AgentProfile,
     /// Verifies access tokens on every REST request.
     pub verifier: Arc<dyn TokenVerifier>,
-    /// HMAC secret used only by the demo's token exchange.
+    /// Demo HMAC secret carried from `ServerCtx`.
     pub signing_secret: Option<String>,
+    /// Demo JWT lifetime carried from `ServerCtx`.
     pub jwt_ttl: Duration,
-    /// Secret accepted by the demo token exchange.
-    /// HTTP client used to reach the agent's provider.
+    /// Shared HTTP client carried from `ServerCtx`.
     pub http: reqwest::Client,
 }
 
 impl ApiState {
     /// Build the REST state from a server context, using the same agent
-    /// resolver and token verifier as AG-UI connections.
+    /// resolver and token verifier as the turn endpoint.
     pub fn from_ctx(ctx: &ServerCtx, http: reqwest::Client) -> Self {
         Self {
             store: ctx.store.clone(),
@@ -52,21 +50,21 @@ impl ApiState {
     }
 }
 
-/// Build the `/api/*` router. Merge it with the AG-UI router in `main.rs`.
+/// Build the `/api/*` router. `server::serve` merges it when the `demo`
+/// feature is enabled.
 pub fn router(state: ApiState) -> Router {
     Router::new()
         .route("/api/agent", get(agent_info))
         .with_state(state)
 }
 
-/// Configuration stored on the agent row, for the browser header. These are the
-/// *request* settings, not the model a provider may report on a response.
+/// Configuration from the loaded agent profile, for the browser header. These
+/// are the *request* settings, not the model a provider may report on a response.
 #[derive(Debug, Serialize)]
 struct AgentInfoResponse {
     agent_id: String,
     model: String,
-    /// `null` when the row stores no window and the agent discovers it at
-    /// connection time.
+    /// Context window resolved from the profile's model limits/overrides.
     context_model_window: Option<usize>,
     context_max_output_tokens: usize,
 }

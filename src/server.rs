@@ -2,9 +2,8 @@
 //!
 //! `build_router` can be merged into another router by library users.
 //!
-//! The standalone demo's `/api/*` routes live behind the `demo` feature.
-//! With `default-features = false`, the demo REST routes and local token
-//! issuance are not compiled.
+//! The standalone demo's `/api/*` routes and local token issuance live behind
+//! the `demo` feature. With `default-features = false`, they are not compiled.
 
 use std::error::Error;
 
@@ -15,7 +14,9 @@ use tower_http::cors::CorsLayer;
 use crate::agent::ServerCtx;
 
 /// Build the base router (`/health`) so callers can merge other routes
-/// into the same listener. HTTP turn routes are added by `serve`.
+/// into the same listener. `serve` also merges the turn routes and, with the
+/// `demo` feature, the `/api/*` router; custom wiring should merge
+/// [`crate::turn_http::router`] itself.
 pub fn build_router(_ctx: ServerCtx) -> Router {
     Router::new().route("/health", get(|| async { "ok" }))
 }

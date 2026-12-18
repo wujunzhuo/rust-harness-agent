@@ -4,19 +4,19 @@ A server-side agent engine in Rust. HTTP + SSE carries AG-UI 1.0; session histor
 
 ## Design
 
-- Namespaces: `agent` → `subject` → `session`. Tokens are verified with a configured key; `AuthContext` is passed to `AgentProfileResolver` and the tool factory.
-- `AgentProfile` holds an LLM endpoint, model, system prompt, credential and session persistence flag. `AgentProfileResolver` is the lookup interface.
+- Namespaces: `agent` → `subject` → `session`. Tokens are verified with a configured key; `AuthContext` is passed to `AgentProfileResolver` and the tool factory on every turn.
+- `AgentProfile` holds an LLM endpoint, model, system prompt, credential, session persistence flag and optional per-agent context overrides. `AgentProfileResolver` is the lookup interface.
 - Store implementations: SQLite, Memory and HTTP.
-- Context and output limits come from `ModelLimits`; the default is `(128K, 4K)`.
-- Tool sets are built by `ToolFactory`; command execution is provided by `ExecutionBackend`. The built-in `bash` tool is compiled only with the `demo` feature.
-- The `mcp` module wraps MCP services as local tools using `rmcp`.
+- Context and output limits come from `ModelLimits`; the default is `(128K, 4K)`. Per-agent overrides can be supplied through `AgentProfile.context_config_json`.
+- Tool sets are built per turn by `ToolFactory`; command execution is provided by `ExecutionBackend`. There are no built-in tools. The `mcp` module exposes remote MCP servers (streamable HTTP) as local tools through `rmcp`, with an `EndpointResolver` selecting the servers for each agent.
 
 ## Endpoints
 
-- `POST /v1/turn`: Bearer JWT plus an AG-UI `RunAgentInput`; returns an `text/event-stream` of AG-UI events (`RUN_STARTED`, `TEXT_MESSAGE_*`, `REASONING_*`, `TOOL_CALL_*`, `RUN_FINISHED` / `RUN_ERROR`). `threadId` is the session id; an empty one creates a session and is echoed in `RUN_STARTED`.
+- `POST /v1/turn`: Bearer JWT plus an AG-UI `RunAgentInput`; returns a `text/event-stream` of AG-UI events (`RUN_STARTED`, `TEXT_MESSAGE_*`, `REASONING_*`, `TOOL_CALL_*`, `RUN_FINISHED` / `RUN_ERROR`). `threadId` is the session id; an empty one creates a session and is echoed in `RUN_STARTED` (the `X-Session-Id` header is accepted when `threadId` is absent).
+- `POST /v1/turn/cancel`: cancels the in-flight turn for the session in `X-Session-Id`.
 - `POST /v1/turn/close`: releases process-local session state. Stored history is kept.
 - `GET /health`: health check.
-- `POST /api/access_token` and `GET /api/agent`: demo REST routes with Bearer JWT auth.
+- With the `demo` feature, `server::serve` also mounts `GET /api/agent` (Bearer JWT auth). The `web-demo` binary adds the page plus `POST /api/login`, `POST /api/profile` and `GET`/`POST /api/mcp`.
 
 ## Storage
 
@@ -27,7 +27,7 @@ Stored events have the shape `{seq, time, type, data}` with `type` values `user/
 1. Implement `AgentProfileResolver` and `TokenVerifier`.
 2. Pick a `SessionStore` (SQLite, Memory, HTTP or a custom implementation).
 3. Build a `ServerCtx` with `with_stores`, then add `with_tool_factory`, `with_execution`, `with_model_limits`, `with_tool_metadata` or `with_session_close_hook` as needed.
-4. Call `server::serve(ctx, bind_addr)`, or use `server::build_router(ctx)` to merge routes into another router.
+4. Call `server::serve(ctx, bind_addr)`, or mount `server::build_router(ctx)` together with `turn_http::router(TurnHttpState { ctx })` in your own router (the web demo adds its routes this way).
 
 ## Demo
 
@@ -35,3 +35,5 @@ Stored events have the shape `{seq, time, type, data}` with `type` values `user/
 cp config.example.yaml config.yaml
 cargo run --bin web-demo
 ```
+
+Sign in with any OpenAI-compatible endpoint and API key. Every user starts with no tools; use **MCP servers** in the page header to add one or more streamable HTTP MCP endpoints and bearer tokens. They become available on the next turn. MCP endpoint definitions are kept in process memory for the demo and expire with the session TTL.

@@ -38,7 +38,7 @@ pub struct AccessTokenClaims {
     pub llm_base_url: Option<String>,
 }
 
-/// Verified identity and per-connection preferences passed to agent resolution,
+/// Verified identity and per-request preferences passed to agent resolution,
 /// tool factories and endpoint resolvers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthContext {
@@ -49,7 +49,7 @@ pub struct AuthContext {
 }
 
 impl AuthContext {
-    /// Build the connection context from a verified token.
+    /// Build the request context from a verified token.
     pub fn from_claims(claims: &AccessTokenClaims) -> Self {
         Self {
             agent_id: claims.agent_id.clone(),
@@ -104,7 +104,7 @@ impl fmt::Display for AuthError {
 impl std::error::Error for AuthError {}
 
 /// Validate the configured secret once at startup so a bad key fails
-/// fast instead of handing out tokens that no connection can verify.
+/// fast instead of handing out tokens that no client can verify.
 pub fn validate_secret(secret: &str) -> Result<(), AuthError> {
     if secret.len() < MIN_SECRET_LEN {
         Err(AuthError::WeakSecret)
@@ -127,7 +127,7 @@ fn map_decode_error(err: &jsonwebtoken::errors::Error) -> AuthError {
     }
 }
 
-/// Verifies the `access_token` presented on AG-UI and REST connections.
+/// Verifies the `access_token` presented on AG-UI and REST requests.
 ///
 /// The engine never decides who the users are: it only verifies the
 /// token and uses `agent_id` / `sub` as namespace keys. External issuers

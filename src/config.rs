@@ -1,8 +1,9 @@
-//! Process configuration and the agent profile.
+//! Process configuration.
 //!
-//! [`ServerConfig`] holds the bind address, database path, token settings and
-//! one agent profile, read from `config.yaml` at startup. Server-enforced
-//! limits live in [`ServerLimits`].
+//! [`ServerConfig`] holds the bind address, database path and token settings,
+//! read from `config.yaml` at startup. Agent profiles come from
+//! [`crate::agent_profile::AgentProfileResolver`]; server-enforced limits live
+//! in [`ServerLimits`].
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -78,14 +79,17 @@ impl Default for ServerLimits {
 pub struct ServerConfig {
     /// Address the HTTP server binds to.
     pub bind_addr: String,
-    /// Path of the SQLite file holding sessions, checkpoints and tool results.
+    /// Configured SQLite session-store path. Read from the config file; the
+    /// in-memory web demo does not consume it.
     pub db_path: PathBuf,
     /// Persistent HMAC secret used to sign `access_token` JWTs. Must survive
     /// restarts; loaded from the gitignored config file.
     pub jwt_secret: String,
-    /// Lifetime of an issued `access_token`.
+    /// Default lifetime of an issued `access_token`. The web demo currently
+    /// issues tokens with `session_ttl_secs`.
     pub jwt_ttl: Duration,
-    /// Lifetime of demo sessions and their in-memory profiles.
+    /// Lifetime of demo sessions and their in-memory profiles (also the
+    /// access-token lifetime used by the web demo).
     pub session_ttl_secs: u64,
 }
 
@@ -94,8 +98,9 @@ impl ServerConfig {
     pub const DEFAULT_CONFIG_PATH: &'static str = DEFAULT_CONFIG_PATH;
 
     /// Load from `path`. The file is mandatory: it holds the persistent JWT
-    /// secret. A missing or malformed file is a hard error (fail fast); agents
-    /// and sessions live in the SQLite database named by `db_path`.
+    /// secret. A missing or malformed file is a hard error (fail fast). Agent
+    /// profiles come from an [`crate::agent_profile::AgentProfileResolver`] and
+    /// sessions from the configured session store.
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
         let file: ServerConfigFile = match std::fs::read_to_string(path) {
             Ok(text) => serde_yaml_ng::from_str(&text).map_err(|source| ConfigError::Parse {
@@ -190,15 +195,15 @@ pub enum ConfigError {
     },
 }
 
-/// Per-agent runtime configuration: customer fields from the `agents` table plus
-/// server-enforced limits from [`ServerLimits`].
+/// Per-agent runtime configuration built from an [`crate::agent_profile::AgentProfile`]
+/// plus server-enforced limits from [`ServerLimits`].
 #[derive(Debug, Clone)]
 pub struct AgentConfig {
     /// Base URL of an OpenAI-compatible API (without the `/chat/completions`
     /// suffix).
     pub llm_base_url: String,
     /// Bearer token for the LLM API. Empty is allowed; calls then fail with
-    /// an auth error mapped to a JSON-RPC error.
+    /// an authentication error from the provider.
     pub llm_api_key: String,
     /// Model name passed to the provider. `None` omits the field so the
     /// provider can select its own model.

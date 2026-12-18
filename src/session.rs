@@ -1,13 +1,13 @@
-//! Session registry backed by SQLite.
+//! Session registry backed by a pluggable [`SessionStore`].
 //!
 //! Sessions — not agents — are the unit of isolation, and are keyed by
 //! `(agent_id, subject_id, session_id)`: `agent_id` names the agent,
 //! `subject_id` is the opaque end-user identity from the access token, and
 //! `session_id` names a conversation within that scope. Rust never interprets
-//! the subject: it is only a namespace. A session is claimed by one live
-//! connection at a time, so two connections cannot blend conversations even if
-//! one learns the other's id; the claim is released when that connection
-//! terminates.
+//! the subject: it is only a namespace. A session is claimed by one owner id
+//! at a time, so two owners cannot blend conversations even if one learns the
+//! other's id; the claim is released by the explicit close endpoint or
+//! [`SessionRegistry::release_owner`].
 //!
 //! History and the compression checkpoint live in the store and are read on
 //! every access — there is no in-memory history cache. A turn's snapshot seeks
@@ -83,8 +83,8 @@ impl TurnHandle {
 struct RegistryInner {
     /// Live turns. A cancelled turn keeps its slot until its task ends.
     turns: HashMap<Key, TurnHandle>,
-    /// Connection that currently owns each session. Process-local: released
-    /// when the owning connection terminates.
+    /// Owner id that currently owns each session. Process-local: released by
+    /// the close endpoint or when the owning client terminates.
     owners: HashMap<Key, String>,
     /// Sessions created by this process: their snapshots are never "recovered".
     created: HashSet<Key>,
@@ -168,7 +168,7 @@ impl SessionRegistry {
         }
     }
 
-    /// Record the semantics an agent selected when it authenticated.
+    /// Record the persistence semantics chosen for an agent.
     pub fn set_persistent_session(&self, agent: &str, persistent: bool) {
         let mut agents = self.persistent_agents.write().unwrap();
         if persistent {
@@ -315,10 +315,11 @@ impl SessionRegistry {
 
     /// Snapshot of a session's history plus its compression checkpoint.
     ///
-    /// Both are read in one SQLite transaction so the checkpoint always
-    /// refers to a prefix of the returned history. After a restart, a turn
-    /// interrupted mid-flight is aligned in memory with an assistant failure
-    /// message; nothing is written back to the database.
+    /// The store clamps the history cursor to the newest checkpoint, so the
+    /// checkpoint summary always refers to a prefix of the returned history.
+    /// After a restart, a turn interrupted mid-flight is aligned in memory
+    /// with an assistant failure message; nothing is written back to the
+    /// database.
     pub async fn snapshot(
         &self,
         agent_id: &str,
@@ -416,8 +417,11 @@ impl SessionRegistry {
         Ok(())
     }
 
-    /// Persist counts recomputed after a tokenizer change. Each entry is
+    /// Request a write-back of recomputed token counts, each entry
     /// `(seq, tokens, tokenizer)`.
+    ///
+    /// Currently a no-op: counts are refreshed on read when the tokenizer
+    /// changes, and the append-only log never rewrites existing events.
     pub async fn cache_token_counts(
         &self,
         _agent_id: &str,
@@ -458,9 +462,9 @@ impl SessionRegistry {
         Ok(deleted)
     }
 
-    /// Claim a session for one connection. A session already held by another
-    /// connection is rejected; an unknown session is reported so the client
-    /// can create a fresh one. Repeated claims by the same owner are no-ops.
+    /// Claim a session for one owner. A session already held by another owner
+    /// is rejected; an unknown session is reported so the client can create a
+    /// fresh one. Repeated claims by the same owner are no-ops.
     pub async fn claim_session(
         &self,
         agent_id: &str,
@@ -488,8 +492,8 @@ impl SessionRegistry {
         }
     }
 
-    /// Whether a connection owns a session. Unclaimed sessions are open to the
-    /// first connection that uses them.
+    /// Whether an owner owns a session. Unclaimed sessions are open to the
+    /// first owner that uses them.
     pub async fn is_owner(
         &self,
         agent_id: &str,
@@ -504,8 +508,8 @@ impl SessionRegistry {
             .is_none_or(|owner| owner == owner_id)
     }
 
-    /// Release all sessions held by a terminated connection. For agents using
-    /// the memory engine, the session and its messages are dropped as well.
+    /// Release all sessions held by a terminated owner. For agents using the
+    /// memory engine, the session and its messages are dropped as well.
     pub async fn release_owner(&self, owner_id: &str) {
         let owned: Vec<Key> = {
             let mut inner = self.inner.lock().await;
@@ -566,7 +570,6 @@ impl SessionRegistry {
         Ok(turn)
     }
 
-    /// Finish the current turn, clearing the slot only if it still owns it.
     /// Release a session without deleting its stored history. Used by the
     /// explicit HTTP close endpoint: process-local ownership is dropped and a
     /// cleanup hook can free external resources.
@@ -596,6 +599,7 @@ impl SessionRegistry {
         Ok(())
     }
 
+    /// Finish the current turn, clearing the slot only if it still owns it.
     pub async fn end_turn(
         &self,
         agent_id: &str,

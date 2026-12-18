@@ -3,15 +3,16 @@
 # HTTP listen address.
 bind_addr: 127.0.0.1:8080
 
-# SQLite file holding sessions and checkpoints.
+# SQLite file holding sessions and checkpoints (web-demo keeps sessions in memory).
 db_path: data/sessions.db
 
 # Persistent HMAC secret used to sign access_token JWTs.
 # Generate one with: openssl rand -hex 16
 jwt_secret: local-dev-39c26d14f333ea570da6629b9d1a62cc454c5fc8827c59c4beb9b0d4872125a5
 
-# Lifetime of an access_token in seconds.
+# Default lifetime of an access_token in seconds (web-demo issues tokens
+# with session_ttl_secs instead).
 jwt_ttl_secs: 604800
 
-# Lifetime of demo sessions and their in-memory profiles in seconds.
+# Lifetime of demo sessions, their in-memory profiles and issued tokens in seconds.
 # session_ttl_secs: 7200

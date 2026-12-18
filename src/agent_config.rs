@@ -2,7 +2,7 @@
 //!
 //! `load_by_id` resolves a profile through [`AgentProfileResolver`] and builds a
 //! [`LoadedAgent`] with server-enforced limits. Validation applies to the
-//! resolved row only.
+//! resolved profile only.
 
 use crate::agent_profile::{AgentProfile, AgentProfileResolver};
 use crate::auth::AuthContext;
@@ -16,11 +16,12 @@ use serde::Deserialize;
 pub struct LoadedAgent {
     /// Agent identifier (unique, stable; scopes sessions with the subject).
     pub agent_id: String,
-    /// Runtime configuration for this agent. When the agent row has no stored
-    /// window, `context.model_window` is a temporary default and the caller
-    /// should discover the real value from the provider.
+    /// Runtime configuration for this agent. When the profile does not
+    /// override `model_window`, `context.model_window` holds the
+    /// [`ModelLimits`] default for the model.
     pub config: AgentConfig,
-    /// Whether this agent's sessions should outlive the connection.
+    /// Whether this agent's sessions use the persistent store instead of the
+    /// ephemeral in-memory store.
     pub persistent_session: bool,
 }
 
@@ -68,7 +69,7 @@ pub async fn load_by_id(
     Ok(Some(from_row(row, limits, model_limits)?))
 }
 
-/// Validate and build one agent. Failures are scoped to this single row.
+/// Validate and build one agent. Failures are scoped to this single profile.
 fn from_row(
     row: AgentProfile,
     limits: &ServerLimits,
@@ -145,7 +146,7 @@ fn from_row(
     })
 }
 
-/// What went wrong looking up and validating one agent row.
+/// What went wrong looking up and validating one agent profile.
 #[derive(Debug, thiserror::Error)]
 pub enum ProfileError {
     #[error("cannot load agent record from storage: {0}")]

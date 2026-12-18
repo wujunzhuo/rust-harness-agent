@@ -1,7 +1,8 @@
 //! Agent profile lookup.
 //!
-//! One `AgentProfile` is read from `config.yaml` at startup. The resolver trait
-//! is the lookup interface used by authenticated requests.
+//! Profiles are fetched through [`AgentProfileResolver`] for authenticated
+//! turns. [`ConfiguredProfile`] serves one fixed profile; the web demo resolves
+//! per-login profiles from memory.
 
 use async_trait::async_trait;
 
@@ -44,7 +45,7 @@ pub trait AgentProfileResolver: Send + Sync {
     async fn profile_by_id(&self, auth: &AuthContext) -> Result<Option<AgentProfile>>;
 }
 
-/// The single profile from the config file.
+/// A single fixed profile served to every authenticated turn.
 #[derive(Clone)]
 pub struct ConfiguredProfile {
     profile: AgentProfile,

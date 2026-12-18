@@ -51,6 +51,7 @@ pub struct TurnHttpState {
 pub fn router(state: TurnHttpState) -> Router {
     Router::new()
         .route("/v1/turn", post(turn))
+        .route("/v1/turn/cancel", post(cancel))
         .route("/v1/turn/close", post(close))
         .with_state(state)
 }
@@ -152,6 +153,33 @@ fn event_line(event: TurnEvent) -> Option<Event> {
 
 const MESSAGE_ID: &str = "assistant";
 const REASONING_ID: &str = "reasoning";
+
+/// Cancel the in-progress turn for a session. The slot stays occupied until
+/// the turn task observes the cancellation, so a later send can start cleanly.
+async fn cancel(State(state): State<TurnHttpState>, headers: HeaderMap) -> Response {
+    let claims = match bearer(&headers) {
+        Some(token) => match state.ctx.verifier.verify(token) {
+            Ok(claims) => claims,
+            Err(_) => return error(StatusCode::UNAUTHORIZED, "invalid_access_token"),
+        },
+        None => return error(StatusCode::UNAUTHORIZED, "missing_access_token"),
+    };
+    let auth = AuthContext::from_claims(&claims);
+    let session_id = match headers
+        .get(SESSION_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .filter(|id| !id.is_empty())
+    {
+        Some(id) => id.to_string(),
+        None => return error(StatusCode::BAD_REQUEST, "missing_session_id"),
+    };
+    state
+        .ctx
+        .sessions
+        .cancel(&auth.agent_id, &auth.subject_id, &session_id)
+        .await;
+    StatusCode::NO_CONTENT.into_response()
+}
 
 /// Explicitly close a turn session without deleting its stored history.
 async fn close(State(state): State<TurnHttpState>, headers: HeaderMap) -> Response {

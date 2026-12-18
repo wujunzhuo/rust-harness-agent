@@ -18,8 +18,8 @@ use async_trait::async_trait;
 use serde_json::{Map, Value, json};
 use tokio::sync::Semaphore;
 
+use crate::agent_config::AgentConfig;
 use crate::auth::AuthContext;
-use crate::config::AgentConfig;
 use crate::error::ToolError;
 
 /// The agent a turn is bound to, passed to [`ToolFactory::build`].
@@ -184,7 +184,7 @@ impl ToolRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::AgentConfig;
+    use crate::agent_config::AgentConfig;
     use crate::context::ContextConfig;
     use std::time::Duration;
 

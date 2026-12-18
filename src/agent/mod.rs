@@ -8,10 +8,10 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{Map, Value};
 
-use crate::agent_config::LoadedAgent;
+use crate::agent_config::{AgentConfig, LoadedAgent};
 use crate::agent_profile::AgentProfileResolver;
 use crate::auth::{AuthContext, TokenVerifier};
-use crate::config::{AgentConfig, ServerLimits};
+use crate::config::ServerPolicy;
 use crate::error::ToolError;
 use crate::llm::{LlmClient, chat::ChatClient};
 use crate::model_limits::{DefaultModelLimits, ModelLimits};
@@ -38,8 +38,8 @@ pub struct ServerCtx {
     pub store: Arc<dyn AgentProfileResolver>,
     /// Process-level session registry keyed by `(agent, subject, session)`.
     pub sessions: SessionRegistry,
-    /// Server-enforced budgets and limits, applied to every agent.
-    pub limits: ServerLimits,
+    /// Server-wide runtime limits and context defaults.
+    pub policy: ServerPolicy,
     /// Factory for each turn's tool set.
     pub tools: Arc<dyn ToolFactory>,
     /// Extra MCP metadata, built for each turn from the verified auth
@@ -64,14 +64,14 @@ impl ServerCtx {
     pub fn with_stores(
         store: Arc<dyn AgentProfileResolver>,
         sessions: Arc<dyn SessionStore>,
-        limits: ServerLimits,
+        policy: ServerPolicy,
         verifier: Arc<dyn TokenVerifier>,
     ) -> Self {
         Self::with_session_stores(
             store,
             sessions,
             Arc::new(MemorySessionStore::new()),
-            limits,
+            policy,
             verifier,
         )
     }
@@ -83,12 +83,12 @@ impl ServerCtx {
         store: Arc<dyn AgentProfileResolver>,
         sessions: Arc<dyn SessionStore>,
         memory_sessions: Arc<dyn SessionStore>,
-        limits: ServerLimits,
+        policy: ServerPolicy,
         verifier: Arc<dyn TokenVerifier>,
     ) -> Self {
         Self {
             sessions: SessionRegistry::with_stores(sessions, memory_sessions),
-            limits,
+            policy,
             store,
             tools: Arc::new(EmptyToolFactory),
             tool_metadata: Arc::new(|_| Map::new()),
@@ -97,6 +97,12 @@ impl ServerCtx {
             verifier,
             session_close_hook: None,
         }
+    }
+
+    /// Replace the process-wide runtime limits and context defaults.
+    pub fn with_policy(mut self, policy: ServerPolicy) -> Self {
+        self.policy = policy;
+        self
     }
 
     /// Register a hook to release external resources when a client explicitly

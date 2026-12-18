@@ -14,9 +14,9 @@ use harness_agent::agent::ServerCtx;
 use harness_agent::agent_config::load_by_id;
 use harness_agent::agent_profile::AgentProfileResolver;
 use harness_agent::auth::{AuthContext, TokenVerifier};
-use harness_agent::config::ServerLimits;
+use harness_agent::config::ServerPolicy;
 use harness_agent::error::http::{agent_error, error};
-use harness_agent::model_limits::DefaultModelLimits;
+use harness_agent::model_limits::ModelLimits;
 
 #[derive(Clone)]
 pub struct ApiState {
@@ -24,6 +24,10 @@ pub struct ApiState {
     pub store: Arc<dyn AgentProfileResolver>,
     /// Verifies access tokens on every REST request.
     pub verifier: Arc<dyn TokenVerifier>,
+    /// Server-wide runtime limits and context defaults.
+    pub policy: ServerPolicy,
+    /// Per-model context/output limits.
+    pub model_limits: Arc<dyn ModelLimits>,
 }
 
 impl ApiState {
@@ -31,6 +35,8 @@ impl ApiState {
         Self {
             store: ctx.store.clone(),
             verifier: ctx.verifier.clone(),
+            policy: ctx.policy.clone(),
+            model_limits: ctx.model_limits.clone(),
         }
     }
 }
@@ -67,8 +73,8 @@ pub async fn agent_info(State(state): State<ApiState>, headers: HeaderMap) -> Re
     let auth = AuthContext::from_claims(&claims);
     let agent = match load_by_id(
         state.store.as_ref(),
-        &ServerLimits::default(),
-        &DefaultModelLimits,
+        &state.policy,
+        state.model_limits.as_ref(),
         &auth,
     )
     .await

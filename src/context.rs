@@ -16,6 +16,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::config::ContextDefaults;
 use crate::llm::{LlmTokenCounter, TokenizerKind};
 
 /// Default total context window assumed for an agent that does not override it.
@@ -192,6 +193,21 @@ impl ChatMessage {
     }
 }
 
+/// Optional per-agent overrides for context/compression tuning.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct ContextOverrides {
+    pub model_window: Option<usize>,
+    pub max_output_tokens: Option<usize>,
+    pub safety_margin_tokens: Option<usize>,
+    pub token_budget: Option<usize>,
+    pub max_turns: Option<usize>,
+    pub compress_at_ratio: Option<f64>,
+    pub compress_at_tokens: Option<usize>,
+    pub summary_target_ratio: Option<f64>,
+    pub summary_max_tokens: Option<usize>,
+}
+
 /// Context window policy, per agent.
 #[derive(Debug, Clone)]
 pub struct ContextConfig {
@@ -236,6 +252,49 @@ impl Default for ContextConfig {
 }
 
 impl ContextConfig {
+    /// Merge server-wide [`ContextDefaults`], per-agent [`ContextOverrides`]
+    /// and the model's default limits into one resolved context policy.
+    pub fn resolve(
+        defaults: &ContextDefaults,
+        overrides: ContextOverrides,
+        default_model_window: usize,
+        default_max_output_tokens: usize,
+    ) -> Self {
+        let model_window = overrides.model_window.unwrap_or(default_model_window);
+        let max_output_tokens = overrides
+            .max_output_tokens
+            .unwrap_or(default_max_output_tokens);
+        let safety_margin_tokens = overrides
+            .safety_margin_tokens
+            .unwrap_or(defaults.safety_margin_tokens);
+        let max_turns = overrides
+            .max_turns
+            .unwrap_or(defaults.max_turns)
+            .clamp(1, 1_000);
+        let compress_at_ratio = overrides
+            .compress_at_ratio
+            .unwrap_or(defaults.compress_at_ratio)
+            .clamp(0.01, 1.0);
+        let summary_target_ratio = overrides
+            .summary_target_ratio
+            .unwrap_or(defaults.summary_target_ratio)
+            .clamp(0.01, 1.0);
+        Self {
+            model_window,
+            max_output_tokens,
+            safety_margin_tokens,
+            token_budget: overrides.token_budget.or(defaults.token_budget),
+            max_turns,
+            compress_at_ratio,
+            compress_at_tokens: overrides.compress_at_tokens.or(defaults.compress_at_tokens),
+            summary_target_ratio,
+            summary_max_tokens: overrides
+                .summary_max_tokens
+                .unwrap_or(defaults.summary_max_tokens),
+            tokenizer: defaults.tokenizer,
+        }
+    }
+
     /// Hard history cap: the model window minus reply/safety reservations and
     /// the system prompt/tool definitions. `None` means the fixed parts alone
     /// do not fit and the turn must fail with `context_overflow`.
@@ -393,6 +452,27 @@ mod tests {
 
     fn counter() -> LlmTokenCounter {
         LlmTokenCounter::new(TokenizerKind::Cl100kBase)
+    }
+
+    #[test]
+    fn resolve_merges_defaults_and_clamps_overrides() {
+        let defaults = ContextDefaults::default();
+        let overrides = ContextOverrides {
+            model_window: Some(200_000),
+            max_output_tokens: Some(8_000),
+            max_turns: Some(5_000),
+            compress_at_ratio: Some(2.0),
+            summary_target_ratio: Some(0.0),
+            token_budget: Some(50_000),
+            ..ContextOverrides::default()
+        };
+        let cfg = ContextConfig::resolve(&defaults, overrides, 128_000, 4_096);
+        assert_eq!(cfg.model_window, 200_000);
+        assert_eq!(cfg.max_output_tokens, 8_000);
+        assert_eq!(cfg.max_turns, 1_000);
+        assert_eq!(cfg.compress_at_ratio, 1.0);
+        assert_eq!(cfg.summary_target_ratio, 0.01);
+        assert_eq!(cfg.token_budget, Some(50_000));
     }
 
     fn turn(user: &str, assistant: &str) -> Vec<ChatMessage> {

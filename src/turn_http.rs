@@ -32,10 +32,8 @@ use tokio_util::sync::CancellationToken;
 use crate::agent::{BoundApp, ServerCtx};
 use crate::agent_config::load_by_id;
 use crate::auth::AuthContext;
-use crate::config::ServerLimits;
 use crate::context::ImageRef;
 use crate::error::http::{agent_error, error, session_error, tools_error};
-use crate::model_limits::DefaultModelLimits;
 use crate::turn::{TurnNotifier, run_turn};
 use crate::turn_event::TurnEvent;
 
@@ -261,8 +259,8 @@ async fn turn(State(state): State<TurnHttpState>, headers: HeaderMap, body: Byte
     let subject = auth.subject_id.clone();
     let loaded = match load_by_id(
         state.ctx.store.as_ref(),
-        &ServerLimits::default(),
-        &DefaultModelLimits,
+        &state.ctx.policy,
+        state.ctx.model_limits.as_ref(),
         &auth,
     )
     .await

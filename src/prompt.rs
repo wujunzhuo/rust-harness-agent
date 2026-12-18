@@ -537,7 +537,7 @@ fn render_message(out: &mut String, msg: &ChatMessage) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::AgentConfig;
+    use crate::agent_config::AgentConfig;
     use crate::llm::TokenizerKind;
 
     fn test_llm() -> crate::llm::ChatClient {

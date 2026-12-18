@@ -437,7 +437,7 @@ mod tests {
         AgentBinding {
             agent_id: "agent".into(),
             subject_id: "subject".into(),
-            config: Arc::new(crate::config::AgentConfig {
+            config: Arc::new(crate::agent_config::AgentConfig {
                 llm_base_url: "http://127.0.0.1:9/v1".into(),
                 llm_api_key: String::new(),
                 llm_model: Some("m".into()),

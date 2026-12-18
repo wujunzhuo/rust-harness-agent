@@ -22,7 +22,8 @@ pub struct AgentProfile {
     /// `None` means use the built-in system prompt.
     pub system_prompt: Option<String>,
     pub persistent_session: bool,
-    /// JSON object of per-agent ContextConfig overrides (max_turns, ratios, etc.).
+    /// JSON object of per-agent [`crate::context::ContextOverrides`]
+    /// (model_window, max_turns, ratios, etc.).
     pub context_config_json: Option<String>,
 }
 

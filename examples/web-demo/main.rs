@@ -30,7 +30,7 @@ use uuid::Uuid;
 use harness_agent::agent::ServerCtx;
 use harness_agent::agent_profile::{AgentProfile, AgentProfileResolver};
 use harness_agent::auth::AuthContext;
-use harness_agent::config::ServerLimits;
+use harness_agent::config::ServerPolicy;
 use harness_agent::error::{EndpointValidationError, McpError};
 use harness_agent::server::build_router;
 use harness_agent::store::{MemorySessionStore, Result as StoreResult, SessionStore};
@@ -472,7 +472,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let ctx = ServerCtx::with_stores(
         profiles.clone(),
         sessions,
-        ServerLimits::default(),
+        ServerPolicy::default(),
         Arc::new(HmacVerifier::new(config.jwt_secret.clone())),
     )
     .with_tool_factory(tool_factory);

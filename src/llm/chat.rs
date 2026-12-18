@@ -25,7 +25,7 @@ use reqwest::StatusCode;
 use serde_json::{Value, json};
 use tokio::time::Instant;
 
-use crate::config::AgentConfig;
+use crate::agent_config::AgentConfig;
 use crate::context::{ChatMessage, Role};
 use crate::error::AgentError;
 
@@ -64,6 +64,13 @@ impl ChatClient {
             http,
             config: config.clone(),
         }
+    }
+
+    fn chat_completions_url(&self) -> String {
+        format!(
+            "{}/chat/completions",
+            self.config.llm_base_url.trim_end_matches('/')
+        )
     }
 
     /// Stream one chat completion under `deadline` with the agent's configured
@@ -148,7 +155,7 @@ impl ChatClient {
         max_completion_tokens: Option<u32>,
     ) -> Result<reqwest::Response, (AgentError, Option<Duration>)> {
         let body = PromptBody::new(self.model(), messages, tools, max_completion_tokens);
-        let url = self.config.chat_completions_url();
+        let url = self.chat_completions_url();
         tracing::debug!(
             model = self.model().unwrap_or("<provider-default>"),
             messages = body.messages.len(),
@@ -1042,6 +1049,15 @@ mod tests {
             max_concurrent_tool_calls: crate::config::DEFAULT_MAX_CONCURRENT_TOOL_CALLS,
         };
         ChatClient::new(&config)
+    }
+
+    #[test]
+    fn base_url_trailing_slash_is_normalized() {
+        let client = test_client("https://example.com/v1/");
+        assert_eq!(
+            client.chat_completions_url(),
+            "https://example.com/v1/chat/completions"
+        );
     }
 
     /// Serve one handler at the chat-completions path on a random port.

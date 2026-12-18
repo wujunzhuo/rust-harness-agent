@@ -4,14 +4,46 @@
 //! [`LoadedAgent`] with server-enforced limits. Validation applies to the
 //! resolved profile only.
 
+use std::time::Duration;
+
 use crate::agent_profile::{AgentProfile, AgentProfileResolver};
 use crate::auth::AuthContext;
-use crate::config::{AgentConfig, DEFAULT_SYSTEM_PROMPT, ServerLimits};
-use crate::context::ContextConfig;
-use crate::model_limits::ModelLimits;
-use serde::Deserialize;
-
+use crate::config::{DEFAULT_SYSTEM_PROMPT, ServerPolicy};
+use crate::context::{ContextConfig, ContextOverrides};
 use crate::error::ProfileError;
+use crate::model_limits::ModelLimits;
+
+/// Per-agent runtime configuration built from an [`AgentProfile`] plus
+/// server-wide [`ServerPolicy`].
+#[derive(Debug, Clone)]
+pub struct AgentConfig {
+    /// Base URL of the upstream LLM API (protocol modules append their own
+    /// endpoint path, e.g. `/chat/completions`).
+    pub llm_base_url: String,
+    /// Bearer token for the LLM API. Empty is allowed; calls then fail with
+    /// an authentication error from the provider.
+    pub llm_api_key: String,
+    /// Model name passed to the provider. `None` omits the field so the
+    /// provider can select its own model.
+    pub llm_model: Option<String>,
+    /// Overall deadline for one streaming LLM request.
+    pub llm_timeout: Duration,
+    /// Per-tool-call deadline: a call exceeding it (including time spent
+    /// waiting for a concurrency slot) is killed and its error fed back.
+    pub tool_timeout: Duration,
+    /// Absolute deadline for the whole turn, from prompt assembly to the final
+    /// answer. Every phase is capped by it.
+    pub turn_timeout: Duration,
+    /// Context window policy: exact token budget, compression thresholds
+    /// and summary checkpointing.
+    pub context: ContextConfig,
+    /// System prompt prepended to every LLM request (not stored in sessions).
+    pub system_prompt: String,
+    /// Upper bound on LLM round-trips inside one user turn (tool loop budget).
+    pub max_tool_iterations: usize,
+    /// Maximum number of tool calls executing concurrently for this agent.
+    pub max_concurrent_tool_calls: usize,
+}
 
 /// A validated agent, ready to serve.
 #[derive(Debug, Clone)]
@@ -25,21 +57,6 @@ pub struct LoadedAgent {
     /// Whether this agent's sessions use the persistent store instead of the
     /// ephemeral in-memory store.
     pub persistent_session: bool,
-}
-
-/// Optional per-agent overrides for context/compression tuning.
-#[derive(Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct ContextOverrides {
-    pub model_window: Option<usize>,
-    pub max_output_tokens: Option<usize>,
-    pub safety_margin_tokens: Option<usize>,
-    pub token_budget: Option<usize>,
-    pub max_turns: Option<usize>,
-    pub compress_at_ratio: Option<f64>,
-    pub compress_at_tokens: Option<usize>,
-    pub summary_target_ratio: Option<f64>,
-    pub summary_max_tokens: Option<usize>,
 }
 
 fn parse_overrides(raw: Option<&str>) -> Result<ContextOverrides, ProfileError> {
@@ -57,7 +74,7 @@ fn parse_overrides(raw: Option<&str>) -> Result<ContextOverrides, ProfileError> 
 /// `Ok(None)` means the agent was removed after the token was issued.
 pub async fn load_by_id(
     store: &dyn AgentProfileResolver,
-    limits: &ServerLimits,
+    policy: &ServerPolicy,
     model_limits: &dyn ModelLimits,
     auth: &AuthContext,
 ) -> Result<Option<LoadedAgent>, ProfileError> {
@@ -68,13 +85,13 @@ pub async fn load_by_id(
     else {
         return Ok(None);
     };
-    Ok(Some(from_row(row, limits, model_limits)?))
+    Ok(Some(from_row(row, policy, model_limits)?))
 }
 
 /// Validate and build one agent. Failures are scoped to this single profile.
 fn from_row(
     row: AgentProfile,
-    limits: &ServerLimits,
+    policy: &ServerPolicy,
     model_limits: &dyn ModelLimits,
 ) -> Result<LoadedAgent, ProfileError> {
     let agent = row.agent_id;
@@ -93,25 +110,18 @@ fn from_row(
     let llm_model = row.llm_model.filter(|model| !model.trim().is_empty());
     let overrides = parse_overrides(row.context_config_json.as_deref())?;
     let (default_window, default_output) = model_limits.limits(llm_model.as_deref());
-    let model_window = overrides.model_window.unwrap_or(default_window);
-    let max_output_tokens = overrides.max_output_tokens.unwrap_or(default_output);
-    let safety = overrides.safety_margin_tokens.unwrap_or(limits.safety_margin_tokens);
-    let max_turns = overrides.max_turns.unwrap_or(limits.max_turns).clamp(1, 1_000);
-    let compress_at_ratio = overrides
-        .compress_at_ratio
-        .unwrap_or(limits.compress_at_ratio)
-        .clamp(0.01, 1.0);
-    let summary_target_ratio = overrides
-        .summary_target_ratio
-        .unwrap_or(limits.summary_target_ratio)
-        .clamp(0.01, 1.0);
-    let reserved = max_output_tokens.saturating_add(safety);
-    if reserved >= model_window {
+    let context =
+        ContextConfig::resolve(&policy.context, overrides, default_window, default_output);
+    let reserved = context
+        .max_output_tokens
+        .saturating_add(context.safety_margin_tokens);
+    if reserved >= context.model_window {
         return Err(ProfileError::Invalid {
             agent,
             message: format!(
-                "model context window ({model_window}) must exceed \
-                 max output tokens + safety margin ({reserved})"
+                "model context window ({}) must exceed \
+                 max output tokens + safety margin ({reserved})",
+                context.model_window
             ),
         });
     }
@@ -119,27 +129,16 @@ fn from_row(
         llm_base_url: row.llm_base_url,
         llm_api_key: row.llm_api_key,
         llm_model,
-        llm_timeout: limits.llm_timeout,
-        tool_timeout: limits.tool_timeout,
-        turn_timeout: limits.turn_timeout,
-        context: ContextConfig {
-            model_window,
-            max_output_tokens,
-            safety_margin_tokens: safety,
-            token_budget: overrides.token_budget.or(limits.token_budget),
-            max_turns,
-            compress_at_ratio,
-            compress_at_tokens: overrides.compress_at_tokens.or(limits.compress_at_tokens),
-            summary_target_ratio,
-            summary_max_tokens: overrides.summary_max_tokens.unwrap_or(limits.summary_max_tokens),
-            tokenizer: limits.tokenizer,
-        },
+        llm_timeout: policy.runtime.llm_timeout,
+        tool_timeout: policy.runtime.tool_timeout,
+        turn_timeout: policy.runtime.turn_timeout,
+        context,
         system_prompt: row
             .system_prompt
             .filter(|text| !text.is_empty())
             .unwrap_or_else(|| DEFAULT_SYSTEM_PROMPT.to_string()),
-        max_tool_iterations: limits.max_tool_iterations,
-        max_concurrent_tool_calls: limits.max_concurrent_tool_calls,
+        max_tool_iterations: policy.runtime.max_tool_iterations,
+        max_concurrent_tool_calls: policy.runtime.max_concurrent_tool_calls,
     };
     Ok(LoadedAgent {
         agent_id: agent,
@@ -178,13 +177,12 @@ mod tests {
     #[tokio::test]
     async fn profile_overrides_are_merged_into_context_config() {
         let mut row = profile();
-        row.context_config_json = Some(
-            r#"{"max_turns":8,"compress_at_ratio":0.5,"summary_target_ratio":0.4}"#.into(),
-        );
+        row.context_config_json =
+            Some(r#"{"max_turns":8,"compress_at_ratio":0.5,"summary_target_ratio":0.4}"#.into());
         let resolver = ConfiguredProfile::new(row);
         let loaded = load_by_id(
             &resolver,
-            &ServerLimits::default(),
+            &ServerPolicy::default(),
             &DefaultModelLimits,
             &AuthContext {
                 agent_id: "agent".into(),
@@ -206,7 +204,7 @@ mod tests {
         let resolver = ConfiguredProfile::new(profile());
         let loaded = load_by_id(
             &resolver,
-            &ServerLimits::default(),
+            &ServerPolicy::default(),
             &DefaultModelLimits,
             &auth("agent"),
         )
@@ -220,13 +218,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn policy_and_model_limits_are_applied() {
+        struct FixedModelLimits;
+
+        impl crate::model_limits::ModelLimits for FixedModelLimits {
+            fn limits(&self, _model: Option<&str>) -> (usize, usize) {
+                (1_000_000, 64_000)
+            }
+        }
+
+        let policy = ServerPolicy {
+            runtime: crate::config::RuntimeLimits {
+                max_tool_iterations: 7,
+                ..crate::config::RuntimeLimits::default()
+            },
+            ..ServerPolicy::default()
+        };
+        let resolver = ConfiguredProfile::new(profile());
+        let loaded = load_by_id(&resolver, &policy, &FixedModelLimits, &auth("agent"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded.config.context.model_window, 1_000_000);
+        assert_eq!(loaded.config.context.max_output_tokens, 64_000);
+        assert_eq!(loaded.config.max_tool_iterations, 7);
+    }
+
+    #[tokio::test]
     async fn an_invalid_profile_is_rejected() {
         let mut row = profile();
         row.llm_base_url = String::new();
         let resolver = ConfiguredProfile::new(row);
         let err = load_by_id(
             &resolver,
-            &ServerLimits::default(),
+            &ServerPolicy::default(),
             &DefaultModelLimits,
             &auth("agent"),
         )

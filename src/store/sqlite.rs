@@ -186,11 +186,13 @@ impl SessionStore for SqliteStore {
         after_seq: Option<u64>,
         limit: usize,
     ) -> Result<Vec<StoredMessage>> {
+        let version = self.version(agent, subject, session).await?;
+        let after = after_seq.unwrap_or(0).max(version.checkpoint);
         self.request(|reply| Command::History {
             agent: agent.into(),
             subject: subject.into(),
             session: session.into(),
-            after_seq,
+            after_seq: Some(after),
             limit,
             reply,
         })
@@ -428,9 +430,28 @@ fn session_version(
         params![agent, subject, session],
         |row| row.get(0),
     )?;
+    let checkpoint_summary: Option<String> = if checkpoint > 0 {
+        conn.query_row(
+            "SELECT payload FROM message
+             WHERE agent_id = ?1 AND subject_id = ?2 AND session_id = ?3 AND seq = ?4",
+            params![agent, subject, session, checkpoint],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+        .and_then(|payload| {
+            let stored: crate::store::StoredMessage = serde_json::from_str(&payload).ok()?;
+            serde_json::from_str::<serde_json::Value>(&stored.data.content)
+                .ok()?
+                .get("covered_messages")
+                .map(|_| stored.data.content)
+        })
+    } else {
+        None
+    };
     Ok(StoreVersion {
         version: version.max(0) as u64,
         checkpoint: checkpoint.max(0) as u64,
+        checkpoint_summary,
     })
 }
 
@@ -509,7 +530,8 @@ mod tests {
             store.version("agent", "subject", "s1").await.unwrap(),
             StoreVersion {
                 version: 3,
-                checkpoint: 2
+                checkpoint: 2,
+            checkpoint_summary: None,
             }
         );
     }
@@ -525,7 +547,8 @@ mod tests {
             store.version("agent", "subject", "s1").await.unwrap(),
             StoreVersion {
                 version: 0,
-                checkpoint: 0
+                checkpoint: 0,
+            checkpoint_summary: None,
             }
         );
         assert_eq!(
@@ -572,15 +595,13 @@ mod tests {
             .unwrap();
         assert_eq!(
             history.iter().map(|m| m.seq).collect::<Vec<_>>(),
-            vec![1, 2]
+            Vec::<u64>::new()
         );
-        assert_eq!(history[1].kind, MessageKind::Checkpoint);
         let page = store
             .load_message_history("agent", "subject", "s1", Some(1), 10)
             .await
             .unwrap();
-        assert_eq!(page.len(), 1);
-        assert_eq!(page[0].data.content, "ckpt");
+        assert_eq!(page.len(), 0);
     }
 
     #[tokio::test]

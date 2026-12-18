@@ -35,6 +35,9 @@ struct VersionReply {
     /// Seq of the newest checkpoint event; zero when there is none.
     #[serde(default)]
     checkpoint: u64,
+    /// Serialized SummaryCheckpoint from that event.
+    #[serde(default)]
+    checkpoint_summary: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -183,6 +186,7 @@ impl SessionStore for HttpSessionStore {
                 .map(|reply| StoreVersion {
                     version: reply.version,
                     checkpoint: reply.checkpoint,
+                    checkpoint_summary: reply.checkpoint_summary,
                 })
                 .map_err(|err| StoreError::Http(err.to_string()))
         } else {
@@ -227,11 +231,11 @@ impl SessionStore for HttpSessionStore {
         after_seq: Option<u64>,
         limit: usize,
     ) -> Result<Vec<StoredMessage>> {
+        let version = self.version(agent, subject, session).await?;
+        let after = after_seq.unwrap_or(0).max(version.checkpoint);
         let mut query = Self::ids(agent, subject, session).to_vec();
         query.push(("limit".into(), limit.to_string()));
-        if let Some(after) = after_seq {
-            query.push(("after_seq".into(), after.to_string()));
-        }
+        query.push(("after_seq".into(), after.to_string()));
         let response = self
             .request(Method::GET, "/messages", &query)
             .send()
@@ -365,7 +369,8 @@ mod tests {
             store.version("agent", "subject", "s1").await.unwrap(),
             StoreVersion {
                 version: 0,
-                checkpoint: 0
+                checkpoint: 0,
+            checkpoint_summary: None,
             }
         );
 

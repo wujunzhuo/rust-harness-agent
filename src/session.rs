@@ -336,25 +336,22 @@ impl SessionRegistry {
     ) -> Option<(Vec<ChatMessage>, Option<SummaryCheckpoint>)> {
         let store = self.store_for(agent_id);
         let versions = store.version(agent_id, subject_id, session_id).await.ok()?;
-        // `version()` also reports the newest checkpoint, so no backward scan
-        // is needed. Read from the checkpoint itself: it carries the summary of
-        // everything before it, and its own event is skipped by decode_messages.
-        let after = versions.checkpoint.saturating_sub(1);
+        // Stores clamp the cursor to the newest checkpoint, so only the active
+        // window is read. The checkpoint summary comes from version metadata.
         let history = store
             .load_message_history(
                 agent_id,
                 subject_id,
                 session_id,
-                (after > 0).then_some(after),
+                Some(versions.checkpoint),
                 usize::MAX,
             )
             .await
             .ok()?;
-        let checkpoint = history
-            .iter()
-            .rev()
-            .find(|event| event.kind == MessageKind::Checkpoint)
-            .and_then(|event| serde_json::from_str::<SummaryCheckpoint>(&event.data.content).ok());
+        let checkpoint = versions
+            .checkpoint_summary
+            .as_deref()
+            .and_then(|summary| serde_json::from_str::<SummaryCheckpoint>(summary).ok());
         let mut messages = decode_messages(history)?;
 
         let key = key(agent_id, subject_id, session_id);
@@ -945,7 +942,7 @@ mod tests {
         // version() reports the checkpoint, so exactly one history read is
         // needed, starting at the checkpoint event itself.
         assert_eq!(reads.len(), 1, "unexpected history reads: {reads:?}");
-        assert_eq!(reads[0], Some(300));
+        assert_eq!(reads[0], Some(301));
     }
 
     #[tokio::test]
@@ -1174,6 +1171,10 @@ mod tests {
                 )
                 .await
                 .unwrap();
+            registry
+                .append(AGENT, SUBJECT, &id, 2, ChatMessage::user("after checkpoint"))
+                .await
+                .unwrap();
             registry.close().await.unwrap();
             id
         };
@@ -1181,7 +1182,7 @@ mod tests {
         registry.set_persistent_session(AGENT, true);
         let history = registry.history(AGENT, SUBJECT, &id).await.unwrap();
         assert_eq!(history.len(), 1);
-        assert_eq!(history[0].content, "before restart");
+        assert_eq!(history[0].content, "after checkpoint");
     }
 
     #[tokio::test]

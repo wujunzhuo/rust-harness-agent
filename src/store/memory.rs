@@ -179,9 +179,25 @@ impl SessionStore for MemorySessionStore {
         let key = Self::key(agent, subject, session);
         Self::live(&state, &key)?;
         let record = &state.sessions[&key];
+        let checkpoint_summary = state
+            .messages
+            .get(&key)
+            .and_then(|messages| {
+                messages
+                    .iter()
+                    .rev()
+                    .find(|message| message.kind == crate::store::MessageKind::Checkpoint)
+            })
+            .and_then(|message| {
+                serde_json::from_str::<serde_json::Value>(&message.data.content)
+                    .ok()?
+                    .get("covered_messages")
+                    .map(|_| message.data.content.clone())
+            });
         Ok(StoreVersion {
             version: record.version,
             checkpoint: record.checkpoint,
+            checkpoint_summary,
         })
     }
 
@@ -228,13 +244,19 @@ impl SessionStore for MemorySessionStore {
         let state = self.lock();
         let key = Self::key(agent, subject, session);
         Self::live(&state, &key)?;
+        let checkpoint = state
+            .sessions
+            .get(&key)
+            .map(|record| record.checkpoint)
+            .unwrap_or(0);
+        let after = after_id.unwrap_or(0).max(checkpoint);
         Ok(state
             .messages
             .get(&key)
             .map(|messages| {
                 messages
                     .iter()
-                    .filter(|m| after_id.is_none_or(|after| m.seq > after))
+                    .filter(|m| m.seq > after)
                     .take(limit)
                     .cloned()
                     .collect()
@@ -294,7 +316,8 @@ mod tests {
             store.version("agent", "subject", "s1").await.unwrap(),
             StoreVersion {
                 version: 3,
-                checkpoint: 2
+                checkpoint: 2,
+            checkpoint_summary: None,
             }
         );
     }
@@ -310,7 +333,8 @@ mod tests {
             store.version("agent", "subject", "s1").await.unwrap(),
             StoreVersion {
                 version: 0,
-                checkpoint: 0
+                checkpoint: 0,
+            checkpoint_summary: None,
             }
         );
         assert_eq!(

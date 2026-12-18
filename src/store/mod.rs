@@ -68,10 +68,13 @@ pub type Result<T> = std::result::Result<T, StoreError>;
 /// the newest compaction checkpoint (zero when the session has none).
 /// Returned together so a turn can seek directly to the checkpoint instead of
 /// scanning the event log backwards.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct StoreVersion {
     pub version: u64,
     pub checkpoint: u64,
+    /// Serialized SummaryCheckpoint from the newest checkpoint event.
+    #[serde(default)]
+    pub checkpoint_summary: Option<String>,
 }
 
 #[derive(Debug, Error)]
@@ -238,7 +241,8 @@ pub trait SessionStore: Send + Sync {
         message: &StoredMessage,
     ) -> Result<u64>;
 
-    /// Events in seq order, including checkpoints. `after_seq` is exclusive.
+    /// Events from the newest checkpoint onward. `after_seq` is clamped to
+    /// that checkpoint, so callers can never read the log from the beginning.
     async fn load_message_history(
         &self,
         agent: &str,
@@ -413,7 +417,8 @@ mod tests {
             store.version("agent", "subject", "session").await.unwrap(),
             StoreVersion {
                 version: 0,
-                checkpoint: 0
+                checkpoint: 0,
+            checkpoint_summary: None,
             }
         );
         assert!(

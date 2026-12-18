@@ -95,6 +95,7 @@ impl HttpSessionStore {
     async fn error(response: reqwest::Response) -> StoreError {
         let status = response.status();
         let body = response.text().await.unwrap_or_default();
+        tracing::warn!(%status, body = %body.trim(), "http session store request failed");
         StoreError::Http(format!("HTTP {status}: {}", body.trim()))
     }
 }

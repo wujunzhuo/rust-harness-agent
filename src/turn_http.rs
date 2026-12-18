@@ -30,7 +30,7 @@ use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 
 use crate::agent::{BoundApp, ServerCtx};
-use crate::agent_config::load_by_id;
+use crate::agent::config::load_by_id;
 use crate::auth::AuthContext;
 use crate::context::ImageRef;
 use crate::error::http::{agent_error, error, session_error, tools_error};

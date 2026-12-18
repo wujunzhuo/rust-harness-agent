@@ -11,12 +11,12 @@ use axum::routing::get;
 use serde::Serialize;
 
 use harness_agent::agent::ServerCtx;
-use harness_agent::agent_config::load_by_id;
-use harness_agent::agent_profile::AgentProfileResolver;
+use harness_agent::agent::config::load_by_id;
+use harness_agent::agent::profile::AgentProfileResolver;
 use harness_agent::auth::{AuthContext, TokenVerifier};
 use harness_agent::config::ServerPolicy;
+use harness_agent::config::model_limits::ModelLimits;
 use harness_agent::error::http::{agent_error, error};
-use harness_agent::model_limits::ModelLimits;
 
 #[derive(Clone)]
 pub struct ApiState {

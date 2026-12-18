@@ -2,7 +2,9 @@
 
 use std::time::Duration;
 
-use crate::llm::TokenizerKind;
+use crate::context::ContextDefaults;
+
+pub mod model_limits;
 
 /// Built-in system prompt for agents that do not set one.
 pub const DEFAULT_SYSTEM_PROMPT: &str = "You are a general-purpose agent running on a server. Use the tools available to you when appropriate, and verify your work as you go. Workspaces provided by tools may be temporary. Be concise.";
@@ -37,35 +39,6 @@ impl Default for RuntimeLimits {
             turn_timeout: Duration::from_secs(TURN_TIMEOUT_SECS),
             max_tool_iterations: DEFAULT_MAX_TOOL_ITERATIONS,
             max_concurrent_tool_calls: DEFAULT_MAX_CONCURRENT_TOOL_CALLS,
-        }
-    }
-}
-
-/// Default context policy applied to every agent before per-agent overrides
-/// and model-limit lookup.
-#[derive(Debug, Clone)]
-pub struct ContextDefaults {
-    pub safety_margin_tokens: usize,
-    pub token_budget: Option<usize>,
-    pub max_turns: usize,
-    pub compress_at_ratio: f64,
-    pub compress_at_tokens: Option<usize>,
-    pub summary_target_ratio: f64,
-    pub summary_max_tokens: usize,
-    pub tokenizer: TokenizerKind,
-}
-
-impl Default for ContextDefaults {
-    fn default() -> Self {
-        Self {
-            safety_margin_tokens: crate::context::DEFAULT_SAFETY_MARGIN_TOKENS,
-            token_budget: None,
-            max_turns: crate::context::DEFAULT_MAX_TURNS,
-            compress_at_ratio: crate::context::DEFAULT_COMPRESS_AT_RATIO,
-            compress_at_tokens: None,
-            summary_target_ratio: crate::context::DEFAULT_SUMMARY_TARGET_RATIO,
-            summary_max_tokens: crate::context::DEFAULT_SUMMARY_MAX_TOKENS,
-            tokenizer: TokenizerKind::default(),
         }
     }
 }

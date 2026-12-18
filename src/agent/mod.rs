@@ -3,18 +3,21 @@
 //! [`BoundApp`] carries the verified identity and per-agent state for one turn.
 //! It is built from an authenticated [`AuthContext`] and a loaded [`LoadedAgent`].
 
+pub mod config;
+pub mod profile;
+
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Map, Value};
 
-use crate::agent_config::{AgentConfig, LoadedAgent};
-use crate::agent_profile::AgentProfileResolver;
+use crate::agent::config::{AgentConfig, LoadedAgent};
+use crate::agent::profile::AgentProfileResolver;
 use crate::auth::{AuthContext, TokenVerifier};
 use crate::config::ServerPolicy;
+use crate::config::model_limits::{DefaultModelLimits, ModelLimits};
 use crate::error::ToolError;
 use crate::llm::{LlmClient, chat::ChatClient};
-use crate::model_limits::{DefaultModelLimits, ModelLimits};
 use crate::session::{SessionCloseHook, SessionRegistry};
 use crate::store::{MemorySessionStore, SessionStore};
 use crate::tool::{EmptyToolFactory, ToolFactory, ToolRegistry};
@@ -134,10 +137,7 @@ impl ServerCtx {
         self
     }
 
-    pub(crate) fn semaphore_for(
-        &self,
-        agent: &crate::agent_config::LoadedAgent,
-    ) -> Arc<tokio::sync::Semaphore> {
+    pub(crate) fn semaphore_for(&self, agent: &LoadedAgent) -> Arc<tokio::sync::Semaphore> {
         let mut semaphores = self.tool_semaphores.lock().unwrap();
         match semaphores.get(&agent.agent_id) {
             Some((limit, semaphore)) if *limit == agent.config.max_concurrent_tool_calls => {

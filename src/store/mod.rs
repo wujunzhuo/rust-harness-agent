@@ -1,4 +1,4 @@
-//! Session storage interfaces. App configuration lives in [`crate::agent_profile`].
+//! Session storage interfaces. App configuration lives in [`crate::agent::profile`].
 //!
 //! The message log is append-only and wire-compatible with DSH's session
 //! events: each record is `{ "seq": n, "time": ms, "type": "...", "data": {} }`.

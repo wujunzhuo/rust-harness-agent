@@ -6,12 +6,12 @@
 
 use std::time::Duration;
 
-use crate::agent_profile::{AgentProfile, AgentProfileResolver};
+use crate::agent::profile::{AgentProfile, AgentProfileResolver};
 use crate::auth::AuthContext;
+use crate::config::model_limits::ModelLimits;
 use crate::config::{DEFAULT_SYSTEM_PROMPT, ServerPolicy};
 use crate::context::{ContextConfig, ContextOverrides};
 use crate::error::ProfileError;
-use crate::model_limits::ModelLimits;
 
 /// Per-agent runtime configuration built from an [`AgentProfile`] plus
 /// server-wide [`ServerPolicy`].
@@ -150,8 +150,8 @@ fn from_row(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent_profile::ConfiguredProfile;
-    use crate::model_limits::DefaultModelLimits;
+    use crate::agent::profile::ConfiguredProfile;
+    use crate::config::model_limits::DefaultModelLimits;
 
     fn auth(id: &str) -> AuthContext {
         AuthContext {
@@ -221,7 +221,7 @@ mod tests {
     async fn policy_and_model_limits_are_applied() {
         struct FixedModelLimits;
 
-        impl crate::model_limits::ModelLimits for FixedModelLimits {
+        impl crate::config::model_limits::ModelLimits for FixedModelLimits {
             fn limits(&self, _model: Option<&str>) -> (usize, usize) {
                 (1_000_000, 64_000)
             }

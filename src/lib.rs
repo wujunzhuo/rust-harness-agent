@@ -5,14 +5,11 @@
 //!
 
 pub mod agent;
-pub mod agent_config;
-pub mod agent_profile;
 pub mod auth;
 pub mod config;
 pub mod context;
 pub mod error;
 pub mod llm;
-pub mod model_limits;
 pub mod prompt;
 pub mod server;
 pub mod session;

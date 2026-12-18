@@ -9,9 +9,10 @@ use jsonwebtoken::{
     Algorithm, DecodingKey, EncodingKey, Header, TokenData, Validation, decode, encode,
 };
 
+use crate::error::AuthError;
+
 use super::{
-    AccessTokenClaims, AuthError, IssuedAccessToken, TokenVerifier, map_decode_error,
-    validate_secret,
+    AccessTokenClaims, IssuedAccessToken, TokenVerifier, map_decode_error, validate_secret,
 };
 
 /// Secret used by the standalone demo's in-memory `ServerCtx`.

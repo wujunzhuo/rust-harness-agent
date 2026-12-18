@@ -7,7 +7,8 @@
 use async_trait::async_trait;
 
 use crate::auth::AuthContext;
-use crate::store::{Result, StoreError};
+use crate::error::StoreError;
+use crate::store::Result;
 
 /// One configured agent: its LLM endpoint, credential and runtime settings.
 /// Budgets and limits are enforced separately and are not part of a profile.

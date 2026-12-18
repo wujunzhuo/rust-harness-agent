@@ -10,8 +10,8 @@ use std::time::Duration;
 use crate::agent_profile::AgentProfile;
 use crate::auth::{DEV_JWT_SECRET, HmacVerifier};
 use crate::config::ServerLimits;
+use crate::error::SessionError;
 use crate::mcp::{McpEndpoint, McpToolFactory, StaticEndpoints};
-use crate::session::SessionError;
 use crate::store::{SessionStore, SqliteStore};
 
 use super::ServerCtx;

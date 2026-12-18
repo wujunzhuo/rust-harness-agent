@@ -6,7 +6,7 @@
 
 use serde_json::json;
 
-use crate::session::SessionError;
+use super::session::SessionError;
 
 /// Errors that can occur while running a turn.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]

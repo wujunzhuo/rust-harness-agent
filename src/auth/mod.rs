@@ -7,10 +7,10 @@
 //! so the agent holds no signing key. HMAC issuance lives in the gated `demo`
 //! submodule.
 
-use std::fmt;
-
 use jsonwebtoken::{Algorithm, DecodingKey, TokenData, Validation, decode};
 use serde::{Deserialize, Serialize};
+
+pub use crate::error::AuthError;
 
 /// HMAC issuance and verification, used only by the standalone demo.
 #[cfg(feature = "demo")]
@@ -66,42 +66,6 @@ pub struct IssuedAccessToken {
     pub access_token: String,
     pub expires_at: i64,
 }
-
-/// Failures while issuing or verifying an access token.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AuthError {
-    /// The configured secret is too short or otherwise unusable.
-    WeakSecret,
-    /// Signing failed.
-    Sign,
-    /// The token is malformed or carries an unsupported algorithm.
-    Malformed,
-    /// Signature mismatch.
-    InvalidSignature,
-    /// `exp` is in the past.
-    Expired,
-    /// A required claim is empty.
-    MissingClaim,
-    /// The configured verification key could not be parsed.
-    InvalidKey,
-}
-
-impl fmt::Display for AuthError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let text = match self {
-            Self::WeakSecret => "jwt secret must be at least 32 bytes",
-            Self::Sign => "failed to sign access token",
-            Self::Malformed => "malformed access token",
-            Self::InvalidSignature => "invalid access token signature",
-            Self::Expired => "access token expired",
-            Self::MissingClaim => "access token is missing a required claim",
-            Self::InvalidKey => "invalid token verification key",
-        };
-        f.write_str(text)
-    }
-}
-
-impl std::error::Error for AuthError {}
 
 /// Validate the configured secret once at startup so a bad key fails
 /// fast instead of handing out tokens that no client can verify.

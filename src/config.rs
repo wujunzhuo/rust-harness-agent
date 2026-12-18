@@ -13,6 +13,8 @@ use serde::Deserialize;
 use crate::context::ContextConfig;
 use crate::llm::TokenizerKind;
 
+pub use crate::error::ConfigError;
+
 /// Built-in system prompt for agents that do not set one.
 pub const DEFAULT_SYSTEM_PROMPT: &str = "You are a general-purpose agent running on a server. Use the tools available to you when appropriate, and verify your work as you go. Workspaces provided by tools may be temporary. Be concise.";
 
@@ -173,26 +175,6 @@ fn default_bind_addr() -> String {
 
 fn default_db_path() -> PathBuf {
     PathBuf::from("data/sessions.db")
-}
-
-/// What went wrong loading the config file.
-#[derive(Debug, thiserror::Error)]
-pub enum ConfigError {
-    /// `config.yaml` is mandatory now: it holds the persistent JWT secret.
-    #[error("missing config file {}: copy config.example.yaml and set jwt_secret", path.display())]
-    Missing { path: PathBuf },
-    #[error("invalid JWT signing secret: {0}")]
-    WeakSecret(String),
-    #[error("cannot read config file {}: {source}", path.display())]
-    Io {
-        path: PathBuf,
-        source: std::io::Error,
-    },
-    #[error("config file {} is not valid: {source}", path.display())]
-    Parse {
-        path: PathBuf,
-        source: serde_yaml_ng::Error,
-    },
 }
 
 /// Per-agent runtime configuration built from an [`crate::agent_profile::AgentProfile`]

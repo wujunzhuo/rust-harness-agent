@@ -11,6 +11,8 @@ use crate::context::ContextConfig;
 use crate::model_limits::ModelLimits;
 use serde::Deserialize;
 
+pub use crate::error::ProfileError;
+
 /// A validated agent, ready to serve.
 #[derive(Debug, Clone)]
 pub struct LoadedAgent {
@@ -144,17 +146,6 @@ fn from_row(
         config,
         persistent_session: row.persistent_session,
     })
-}
-
-/// What went wrong looking up and validating one agent profile.
-#[derive(Debug, thiserror::Error)]
-pub enum ProfileError {
-    #[error("cannot load agent record from storage: {0}")]
-    Storage(String),
-    #[error("agent '{agent}': API key must be present and non-empty")]
-    BadApiKey { agent: String },
-    #[error("agent '{agent}': {message}")]
-    Invalid { agent: String, message: String },
 }
 
 #[cfg(test)]

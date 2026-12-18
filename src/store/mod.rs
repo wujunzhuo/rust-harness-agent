@@ -12,9 +12,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use thiserror::Error;
 
 use crate::context::{ImageRef, Role, ToolCallRequest};
+
+pub use crate::error::StoreError;
 
 pub fn now_millis() -> i64 {
     SystemTime::now()
@@ -75,26 +76,6 @@ pub struct StoreVersion {
     /// Serialized SummaryCheckpoint from the newest checkpoint event.
     #[serde(default)]
     pub checkpoint_summary: Option<String>,
-}
-
-#[derive(Debug, Error)]
-pub enum StoreError {
-    #[error("cannot open session database: {0}")]
-    Open(String),
-    #[error("database error: {0}")]
-    Sqlite(#[from] rusqlite::Error),
-    #[error("JSON error: {0}")]
-    Json(#[from] serde_json::Error),
-    #[error("invalid stored value: {0}")]
-    Decode(String),
-    #[error("session not found: {0}")]
-    NotFound(String),
-    #[error("storage channel closed")]
-    Channel,
-    #[error("version conflict: expected {expected}, found {found}")]
-    Conflict { expected: u64, found: u64 },
-    #[error("HTTP store error: {0}")]
-    Http(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

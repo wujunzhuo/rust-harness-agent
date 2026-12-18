@@ -9,8 +9,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde_json::json;
 
-use crate::agent_config::ProfileError;
-use crate::session::SessionError;
+use crate::error::{ProfileError, SessionError};
 
 /// Return `{ "error": reason }` with an explicit HTTP status.
 pub fn error(status: StatusCode, reason: &'static str) -> Response {

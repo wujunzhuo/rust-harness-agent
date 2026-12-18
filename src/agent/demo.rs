@@ -11,7 +11,6 @@ use crate::agent_profile::AgentProfile;
 use crate::auth::{DEV_JWT_SECRET, HmacVerifier};
 use crate::config::ServerLimits;
 use crate::error::SessionError;
-use crate::mcp::{McpEndpoint, McpToolFactory, StaticEndpoints};
 use crate::store::{SessionStore, SqliteStore};
 
 use super::ServerCtx;
@@ -93,15 +92,6 @@ impl ServerCtx {
         ctx.demo.signing_secret = Some(jwt_secret);
         ctx.demo.jwt_ttl = jwt_ttl;
         Ok(ctx)
-    }
-
-    /// Register tools from a fixed list of MCP endpoints.
-    pub fn with_mcp_tools(mut self, endpoints: Vec<McpEndpoint>, ttl: Duration) -> Self {
-        self.tools = Arc::new(McpToolFactory::with_ttl(
-            Arc::new(StaticEndpoints::new(endpoints)),
-            ttl,
-        ));
-        self
     }
 
     /// HMAC secret for the demo's local token issuance.

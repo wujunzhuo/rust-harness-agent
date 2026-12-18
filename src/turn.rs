@@ -26,7 +26,7 @@ use crate::error::{AgentError, ToolError};
 use crate::llm::{LlmDelta, LlmTokenCounter, validate_completion};
 use crate::prompt::{Prepared, build_prompt};
 use crate::session::SessionRegistry;
-use crate::tool::{AgentContext, ToolResult};
+use crate::tool::{ToolContext, ToolResult};
 use crate::turn_event::TurnEvent;
 
 /// Why a turn ended.
@@ -134,8 +134,7 @@ enum StreamEnd {
 /// All per-agent state (LLM client, config, tool registry) travels in `bound`,
 /// built from the resolved profile when the turn starts; sessions are
 /// addressed by `(bound.agent_id, bound.subject_id, session_id)`. The per-turn
-/// [`AgentContext`] (tool registry and execution backend) is built here from
-/// `bound`.
+/// [`ToolContext`] is built here from `bound`.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_turn(
     notify: &TurnNotifier,
@@ -170,12 +169,8 @@ pub async fn run_turn(
             request_model.clone(),
         )
         .await?;
-    // Per-turn tool context: the agent's tool registry and execution backend.
-    let mut ctx = AgentContext::with_execution(
-        bound.tools.clone(),
-        bound.execution.clone(),
-        bound.tool_semaphore.clone(),
-    );
+    // Per-turn tool context: the agent's tool registry and concurrency limit.
+    let mut ctx = ToolContext::new(bound.tools.clone(), bound.tool_semaphore.clone());
     // Remote tools (e.g. MCP) scope per-session state with `_meta.session_id`.
     // Without this, each backend invents its own session id and the harness
     // cannot delete that state when the agent session ends.
@@ -494,7 +489,7 @@ pub async fn run_turn(
 /// returned for persistence, with an error for each interrupted call.
 async fn run_tool_calls(
     notify: &TurnNotifier,
-    agent: &AgentContext,
+    agent: &ToolContext,
     session_id: &str,
     calls: &[ToolCallRequest],
     token: &CancellationToken,
@@ -543,7 +538,7 @@ async fn run_tool_calls(
 /// including interrupted calls, so every announced call receives a terminal
 /// update. It is cloned into every task, so it must be `Clone + Send`.
 async fn execute_tool_calls<F>(
-    agent: &AgentContext,
+    agent: &ToolContext,
     calls: &[ToolCallRequest],
     token: &CancellationToken,
     deadline: Instant,
@@ -570,7 +565,7 @@ where
 /// covers both waiting for a concurrency slot and running the tool itself.
 /// Timeout and cancellation signal the backend and wait for its cleanup.
 async fn execute_one(
-    agent: &AgentContext,
+    agent: &ToolContext,
     call: &ToolCallRequest,
     deadline: Instant,
     cancellation: &CancellationToken,
@@ -670,10 +665,52 @@ mod tests {
         }
     }
 
-    fn agent_with(tool: impl crate::tool::Tool + 'static) -> AgentContext {
+    fn agent_with(tool: impl crate::tool::Tool + 'static) -> ToolContext {
         let mut registry = ToolRegistry::new();
         registry.register(Arc::new(tool));
-        AgentContext::new(Arc::new(registry))
+        ToolContext::new(
+            Arc::new(registry),
+            Arc::new(tokio::sync::Semaphore::new(
+                crate::config::DEFAULT_MAX_CONCURRENT_TOOL_CALLS,
+            )),
+        )
+    }
+
+    #[derive(Debug, Default)]
+    struct TestEcho;
+
+    #[async_trait::async_trait]
+    impl crate::tool::Tool for TestEcho {
+        fn name(&self) -> &str {
+            "echo"
+        }
+        fn description(&self) -> &str {
+            "Echo the given message back verbatim."
+        }
+        fn input_schema(&self) -> serde_json::Value {
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "message": { "type": "string", "description": "Text to echo" }
+                },
+                "required": ["message"],
+            })
+        }
+        async fn execute(
+            &self,
+            arguments: serde_json::Value,
+            _ctx: &ToolContext,
+            _cancellation: &CancellationToken,
+        ) -> Result<ToolResult, ToolError> {
+            let message = arguments
+                .get("message")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| ToolError::failed("missing or invalid 'message' argument"))?;
+            Ok(ToolResult::text(
+                serde_json::to_string(&serde_json::json!({ "echoed": message }))
+                    .unwrap_or_default(),
+            ))
+        }
     }
 
     /// Tool that sleeps forever unless the timeout drops it.
@@ -693,7 +730,7 @@ mod tests {
         async fn execute(
             &self,
             _args: serde_json::Value,
-            _ctx: &AgentContext,
+            _ctx: &ToolContext,
             cancellation: &CancellationToken,
         ) -> Result<ToolResult, ToolError> {
             tokio::select! {
@@ -720,7 +757,7 @@ mod tests {
         async fn execute(
             &self,
             _args: serde_json::Value,
-            _ctx: &AgentContext,
+            _ctx: &ToolContext,
             _cancellation: &CancellationToken,
         ) -> Result<ToolResult, ToolError> {
             tokio::time::timeout(Duration::from_secs(5), self.0.wait())
@@ -736,7 +773,7 @@ mod tests {
 
     #[tokio::test]
     async fn known_tool_result_is_returned() {
-        let agent = agent_with(crate::tool::EchoTool);
+        let agent = agent_with(TestEcho);
         let result = execute_one(
             &agent,
             &call("c1", "echo", r#"{"message":"hi"}"#),
@@ -750,7 +787,7 @@ mod tests {
 
     #[tokio::test]
     async fn unknown_tool_is_an_error() {
-        let agent = agent_with(crate::tool::EchoTool);
+        let agent = agent_with(TestEcho);
         let err = execute_one(
             &agent,
             &call("c1", "missing", "{}"),
@@ -764,7 +801,7 @@ mod tests {
 
     #[tokio::test]
     async fn argument_parsing_rules() {
-        let agent = agent_with(crate::tool::EchoTool);
+        let agent = agent_with(TestEcho);
         // Garbage JSON is an error, not a panic.
         let err = execute_one(
             &agent,
@@ -823,7 +860,7 @@ mod tests {
             async fn execute(
                 &self,
                 _args: serde_json::Value,
-                _ctx: &AgentContext,
+                _ctx: &ToolContext,
                 cancellation: &CancellationToken,
             ) -> Result<ToolResult, ToolError> {
                 let active = self.0.fetch_add(1, Ordering::SeqCst) + 1;
@@ -841,11 +878,7 @@ mod tests {
         let peak = Arc::new(AtomicUsize::new(0));
         let mut registry = ToolRegistry::new();
         registry.register(Arc::new(ActiveTool(active, peak.clone())));
-        let agent = AgentContext::with_execution(
-            Arc::new(registry),
-            Arc::new(crate::execution::SubprocessBackend),
-            Arc::new(tokio::sync::Semaphore::new(2)),
-        );
+        let agent = ToolContext::new(Arc::new(registry), Arc::new(tokio::sync::Semaphore::new(2)));
         let calls: Vec<_> = (0..8)
             .map(|i| call(&format!("c{i}"), "active", "{}"))
             .collect();
@@ -865,11 +898,7 @@ mod tests {
     async fn queue_wait_counts_toward_the_tool_deadline() {
         let base = agent_with(SleepTool);
         // No permits are ever released, so the call can only leave by timeout.
-        let agent = AgentContext::with_execution(
-            base.tools.clone(),
-            base.execution.clone(),
-            Arc::new(tokio::sync::Semaphore::new(0)),
-        );
+        let agent = ToolContext::new(base.tools.clone(), Arc::new(tokio::sync::Semaphore::new(0)));
         let start = Instant::now();
         let err = execute_one(
             &agent,
@@ -900,7 +929,7 @@ mod tests {
             async fn execute(
                 &self,
                 _args: serde_json::Value,
-                _ctx: &AgentContext,
+                _ctx: &ToolContext,
                 cancellation: &CancellationToken,
             ) -> Result<ToolResult, ToolError> {
                 cancellation.cancelled().await;
@@ -912,11 +941,7 @@ mod tests {
 
         let cleaned = Arc::new(AtomicUsize::new(0));
         let base = agent_with(CleanupTool(cleaned.clone()));
-        let agent = AgentContext::with_execution(
-            base.tools.clone(),
-            base.execution.clone(),
-            Arc::new(tokio::sync::Semaphore::new(1)),
-        );
+        let agent = ToolContext::new(base.tools.clone(), Arc::new(tokio::sync::Semaphore::new(1)));
         let token = CancellationToken::new();
         let task_token = token.clone();
         let task_app = agent.clone();

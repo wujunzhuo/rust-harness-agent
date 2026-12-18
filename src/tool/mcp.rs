@@ -2,7 +2,7 @@
 //!
 //! This module is a thin adapter over the official `rmcp` client: it resolves
 //! an endpoint + credential for each agent, lists the remote tools once per
-//! cache window, and exposes each of them as a [`crate::tool::Tool`]. No
+//! cache window, and exposes each of them as a [`super::Tool`]. No
 //! space, key and skill handling lives here — the caller
 //! supplies an [`EndpointResolver`] closure for that.
 
@@ -26,7 +26,8 @@ use rmcp::{
 use serde_json::{Value, json};
 
 use crate::error::{McpError, ToolError};
-use crate::tool::{AgentBinding, AgentContext, Tool, ToolFactory, ToolRegistry, ToolResult};
+
+use super::{AgentBinding, Tool, ToolContext, ToolFactory, ToolRegistry, ToolResult};
 
 /// Where an MCP server lives and which credential to present.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,25 +47,6 @@ pub struct McpEndpoint {
 #[async_trait]
 pub trait EndpointResolver: Send + Sync {
     async fn resolve(&self, agent: &AgentBinding) -> Result<Vec<McpEndpoint>, McpError>;
-}
-
-/// Resolver that always returns the same set of endpoints.
-#[derive(Clone)]
-pub struct StaticEndpoints {
-    endpoints: Vec<McpEndpoint>,
-}
-
-impl StaticEndpoints {
-    pub fn new(endpoints: Vec<McpEndpoint>) -> Self {
-        Self { endpoints }
-    }
-}
-
-#[async_trait]
-impl EndpointResolver for StaticEndpoints {
-    async fn resolve(&self, _agent: &AgentBinding) -> Result<Vec<McpEndpoint>, McpError> {
-        Ok(self.endpoints.clone())
-    }
 }
 
 /// Keeps simple static/mock resolvers ergonomic: a plain closure still works
@@ -172,7 +154,7 @@ impl Tool for McpTool {
     async fn execute(
         &self,
         arguments: Value,
-        ctx: &AgentContext,
+        ctx: &ToolContext,
         cancellation: &tokio_util::sync::CancellationToken,
     ) -> Result<ToolResult, ToolError> {
         let arguments: JsonObject = match arguments {
@@ -476,12 +458,8 @@ mod tests {
         }
     }
 
-    fn context(tools: Arc<ToolRegistry>) -> AgentContext {
-        let mut ctx = AgentContext::with_execution(
-            tools,
-            Arc::new(crate::execution::SubprocessBackend),
-            Arc::new(Semaphore::new(2)),
-        );
+    fn context(tools: Arc<ToolRegistry>) -> ToolContext {
+        let mut ctx = ToolContext::new(tools, Arc::new(Semaphore::new(2)));
         ctx.session_id = "session-1".into();
         ctx.subject_id = "subject-1".into();
         ctx.metadata.insert("acme/context".into(), json!("ctx-1"));

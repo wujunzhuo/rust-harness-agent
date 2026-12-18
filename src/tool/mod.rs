@@ -1,15 +1,15 @@
-//! Tool trait, per-agent registry, and execution context.
+//! Tool trait, per-agent registry, call context and MCP-backed tools.
 //!
-//! A tool is a name, a description, a
-//! JSON Schema for its arguments, and an async `execute`. The agent loop
-//! feeds registered tools to the LLM (OpenAI function-calling format) and
-//! executes the calls the model requests.
+//! A tool is a name, a description, a JSON Schema for its arguments, and an
+//! async `execute`. The agent loop feeds registered tools to the LLM (OpenAI
+//! function-calling format) and executes the calls the model requests.
 //!
 //! Each turn builds its own [`ToolRegistry`]: registries are never global or
 //! shared, so turns cannot influence each other's tools. Every execution
-//! receives an [`AgentContext`] carrying the turn's tool registry and execution
-//! backend. Tools that need a workspace create their own temporary directory
-//! for the duration of one call.
+//! receives a [`ToolContext`] carrying the turn's tool registry and call
+//! metadata.
+
+pub mod mcp;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -21,7 +21,6 @@ use tokio::sync::Semaphore;
 use crate::auth::AuthContext;
 use crate::config::AgentConfig;
 use crate::error::ToolError;
-use crate::execution::{ExecutionBackend, SubprocessBackend};
 
 /// The agent a turn is bound to, passed to [`ToolFactory::build`].
 ///
@@ -41,8 +40,7 @@ pub struct AgentBinding {
 ///
 /// A fresh registry must be produced for every call: registries are per turn
 /// and never shared between turns. Implementations provide their own tools,
-/// including MCP-backed ones (see [`crate::mcp`]). Execution itself is
-/// independent — see [`ExecutionBackend`].
+/// including MCP-backed ones (see [`mcp`]).
 #[async_trait]
 pub trait ToolFactory: Send + Sync {
     async fn build(&self, agent: &AgentBinding) -> Result<ToolRegistry, ToolError>;
@@ -60,13 +58,11 @@ impl ToolFactory for EmptyToolFactory {
     }
 }
 
-/// Per-agent execution context handed to every tool call.
+/// Per-turn context handed to every tool call.
 #[derive(Clone)]
-pub struct AgentContext {
+pub struct ToolContext {
     /// This turn's isolated tool registry.
     pub tools: Arc<ToolRegistry>,
-    /// Pluggable command execution implementation.
-    pub execution: Arc<dyn ExecutionBackend>,
     /// Process-wide limit for concurrent tool executions belonging to this agent.
     pub tool_semaphore: Arc<Semaphore>,
     /// Session this tool call belongs to. Remote backends use it to scope
@@ -79,25 +75,10 @@ pub struct AgentContext {
     pub metadata: Map<String, Value>,
 }
 
-impl AgentContext {
-    pub fn new(tools: Arc<ToolRegistry>) -> Self {
-        Self::with_execution(
-            tools,
-            Arc::new(SubprocessBackend),
-            Arc::new(Semaphore::new(
-                crate::config::DEFAULT_MAX_CONCURRENT_TOOL_CALLS,
-            )),
-        )
-    }
-
-    pub fn with_execution(
-        tools: Arc<ToolRegistry>,
-        execution: Arc<dyn ExecutionBackend>,
-        tool_semaphore: Arc<Semaphore>,
-    ) -> Self {
+impl ToolContext {
+    pub fn new(tools: Arc<ToolRegistry>, tool_semaphore: Arc<Semaphore>) -> Self {
         Self {
             tools,
-            execution,
             tool_semaphore,
             session_id: String::new(),
             subject_id: String::new(),
@@ -140,7 +121,7 @@ pub trait Tool: Send + Sync {
     async fn execute(
         &self,
         arguments: Value,
-        ctx: &AgentContext,
+        ctx: &ToolContext,
         cancellation: &tokio_util::sync::CancellationToken,
     ) -> Result<ToolResult, ToolError>;
 
@@ -158,7 +139,7 @@ pub trait Tool: Send + Sync {
 }
 
 /// Name-keyed set of available tools. One instance per turn (see
-/// [`AgentContext`]); never shared globally.
+/// [`ToolContext`]); never shared globally.
 #[derive(Default, Clone)]
 pub struct ToolRegistry {
     tools: HashMap<String, Arc<dyn Tool>>,
@@ -200,53 +181,51 @@ impl ToolRegistry {
     }
 }
 
-/// Demo tool: echoes its `message` argument back verbatim. Not registered by
-/// default; kept as the smallest possible example of a custom tool.
-#[derive(Debug, Default)]
-pub struct EchoTool;
-
-#[async_trait]
-impl Tool for EchoTool {
-    fn name(&self) -> &str {
-        "echo"
-    }
-
-    fn description(&self) -> &str {
-        "Echo the given message back verbatim."
-    }
-
-    fn input_schema(&self) -> Value {
-        json!({
-            "type": "object",
-            "properties": {
-                "message": { "type": "string", "description": "Text to echo" }
-            },
-            "required": ["message"],
-        })
-    }
-
-    async fn execute(
-        &self,
-        arguments: Value,
-        _ctx: &AgentContext,
-        _cancellation: &tokio_util::sync::CancellationToken,
-    ) -> Result<ToolResult, ToolError> {
-        let message = arguments
-            .get("message")
-            .and_then(Value::as_str)
-            .ok_or_else(|| ToolError::failed("missing or invalid 'message' argument"))?;
-        Ok(ToolResult::text(
-            serde_json::to_string(&json!({ "echoed": message })).unwrap_or_default(),
-        ))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::AgentConfig;
     use crate::context::ContextConfig;
     use std::time::Duration;
+
+    #[derive(Debug, Default)]
+    struct TestEcho;
+
+    #[async_trait]
+    impl Tool for TestEcho {
+        fn name(&self) -> &str {
+            "echo"
+        }
+
+        fn description(&self) -> &str {
+            "Echo the given message back verbatim."
+        }
+
+        fn input_schema(&self) -> Value {
+            json!({
+                "type": "object",
+                "properties": {
+                    "message": { "type": "string", "description": "Text to echo" }
+                },
+                "required": ["message"],
+            })
+        }
+
+        async fn execute(
+            &self,
+            arguments: Value,
+            _ctx: &ToolContext,
+            _cancellation: &tokio_util::sync::CancellationToken,
+        ) -> Result<ToolResult, ToolError> {
+            let message = arguments
+                .get("message")
+                .and_then(Value::as_str)
+                .ok_or_else(|| ToolError::failed("missing or invalid 'message' argument"))?;
+            Ok(ToolResult::text(
+                serde_json::to_string(&json!({ "echoed": message })).unwrap_or_default(),
+            ))
+        }
+    }
 
     pub(crate) fn test_binding() -> AgentBinding {
         AgentBinding {
@@ -273,10 +252,10 @@ mod tests {
         }
     }
 
-    fn echo_app() -> AgentContext {
+    fn echo_app() -> ToolContext {
         let mut registry = ToolRegistry::new();
-        registry.register(Arc::new(EchoTool));
-        AgentContext::new(Arc::new(registry))
+        registry.register(Arc::new(TestEcho));
+        ToolContext::new(Arc::new(registry), Arc::new(Semaphore::new(4)))
     }
 
     #[tokio::test]
@@ -306,7 +285,7 @@ mod tests {
     #[test]
     fn registry_exposes_sorted_openai_specs() {
         let mut registry = ToolRegistry::new();
-        registry.register(Arc::new(EchoTool));
+        registry.register(Arc::new(TestEcho));
         let specs = registry.openai_specs();
         assert_eq!(specs.len(), 1);
         assert_eq!(specs[0]["type"], json!("function"));

@@ -28,9 +28,9 @@ use harness_agent::agent_profile::{AgentProfile, AgentProfileResolver};
 use harness_agent::auth::{AuthContext, HmacVerifier, issue_access_token, verify_access_token};
 use harness_agent::config::{ServerConfig, ServerLimits};
 use harness_agent::error::{EndpointValidationError, McpError};
-use harness_agent::mcp::{EndpointResolver, McpEndpoint, McpToolFactory};
 use harness_agent::server::build_router;
 use harness_agent::store::{MemorySessionStore, Result as StoreResult, SessionStore};
+use harness_agent::tool::mcp::{EndpointResolver, McpEndpoint, McpToolFactory};
 use harness_agent::tool::{AgentBinding, ToolFactory};
 use harness_agent::turn_http::{TurnHttpState, router as turn_router};
 

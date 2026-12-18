@@ -18,7 +18,6 @@ use crate::agent_profile::AgentProfileResolver;
 use crate::auth::{AuthContext, TokenVerifier};
 use crate::config::{AgentConfig, ServerLimits};
 use crate::error::ToolError;
-use crate::execution::{ExecutionBackend, SubprocessBackend};
 use crate::llm::{LlmClient, chat::ChatClient};
 use crate::model_limits::{DefaultModelLimits, ModelLimits};
 use crate::session::{SessionCloseHook, SessionRegistry};
@@ -46,8 +45,6 @@ pub struct ServerCtx {
     pub sessions: SessionRegistry,
     /// Server-enforced budgets and limits, applied to every agent.
     pub limits: ServerLimits,
-    /// Backend implementation for command-execution tools.
-    pub execution: Arc<dyn ExecutionBackend>,
     /// Factory for each turn's tool set.
     pub tools: Arc<dyn ToolFactory>,
     /// Extra MCP metadata, built for each turn from the verified auth
@@ -104,7 +101,6 @@ impl ServerCtx {
             store,
             #[cfg(feature = "demo")]
             demo: demo::DemoState::new(),
-            execution: Arc::new(SubprocessBackend),
             tools: Arc::new(EmptyToolFactory),
             tool_metadata: Arc::new(|_| Map::new()),
             tool_semaphores: Arc::new(Mutex::new(HashMap::new())),
@@ -118,11 +114,6 @@ impl ServerCtx {
     /// closes a session. The message log is never deleted by this path.
     pub fn with_session_close_hook(mut self, hook: SessionCloseHook) -> Self {
         self.session_close_hook = Some(hook);
-        self
-    }
-
-    pub fn with_execution(mut self, execution: Arc<dyn ExecutionBackend>) -> Self {
-        self.execution = execution;
         self
     }
 
@@ -195,8 +186,6 @@ pub struct BoundApp {
     pub state: AgentState,
     /// This turn's tool registry.
     pub tools: Arc<ToolRegistry>,
-    /// Backend used by command-execution tools.
-    pub execution: Arc<dyn ExecutionBackend>,
     /// Process-local per-agent limit shared across turns.
     pub tool_semaphore: Arc<tokio::sync::Semaphore>,
 }
@@ -205,7 +194,6 @@ impl BoundApp {
     pub(crate) async fn from_loaded(
         loaded: &LoadedAgent,
         auth: &AuthContext,
-        execution: Arc<dyn ExecutionBackend>,
         tools: Arc<dyn ToolFactory>,
         tool_semaphore: Arc<tokio::sync::Semaphore>,
         metadata: Map<String, Value>,
@@ -229,7 +217,6 @@ impl BoundApp {
                 config,
             },
             tools: Arc::new(registry),
-            execution,
             tool_semaphore,
         })
     }

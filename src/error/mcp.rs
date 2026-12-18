@@ -5,7 +5,7 @@ use std::time::Duration;
 /// Failure while resolving or talking to an MCP server.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum McpError {
-    /// An [`crate::mcp::EndpointResolver`] rejected the agent lookup.
+    /// An [`crate::tool::mcp::EndpointResolver`] rejected the agent lookup.
     #[error("{0}")]
     Resolver(String),
     /// A configured custom HTTP header name was invalid.

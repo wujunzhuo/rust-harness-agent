@@ -305,7 +305,6 @@ async fn turn(State(state): State<TurnHttpState>, headers: HeaderMap, body: Byte
     let bound = match BoundApp::from_loaded(
         &loaded,
         &auth,
-        state.ctx.execution.clone(),
         state.ctx.tools.clone(),
         state.ctx.semaphore_for(&loaded),
         (state.ctx.tool_metadata)(&auth),

@@ -9,8 +9,8 @@ A server-side agent engine in Rust. HTTP + SSE carries AG-UI 1.0; session histor
 - Store implementations: SQLite, Memory and HTTP.
 - Context and output limits come from `ModelLimits`; the default is `(128K, 4K)`. Per-agent overrides can be supplied through `AgentProfile.context_config_json`.
 - LLM protocols implement the `llm::LlmClient` trait, with protocol-neutral deltas. OpenAI-compatible chat completions lives in `llm::chat`; token counting lives in `llm::token`. New protocols (e.g. Anthropic Messages) can be added beside `chat`.
-- Tool sets are built per turn by `ToolFactory`; command execution is provided by `ExecutionBackend`. There are no built-in tools. The `mcp` module exposes remote MCP servers (streamable HTTP) as local tools through `rmcp`, with an `EndpointResolver` selecting the servers for each agent.
-- All error types live in the `error` module (`AgentError`, `AuthError`, `ConfigError`, `ProfileError`, `SessionError`, `StoreError`, `ToolError`, `ExecutionError`, `McpError`); HTTP error responses are in `error::http`.
+- Tool sets are built per turn by `ToolFactory`; there are no built-in tools. The `tool::mcp` module exposes remote MCP servers (streamable HTTP) as local tools through `rmcp`, with an `EndpointResolver` selecting the servers for each agent.
+- All error types live in the `error` module (`AgentError`, `AuthError`, `ConfigError`, `ProfileError`, `SessionError`, `StoreError`, `ToolError`, `McpError`); HTTP error responses are in `error::http`.
 
 ## Endpoints
 
@@ -28,7 +28,7 @@ Stored events have the shape `{seq, time, type, data}` with `type` values `user/
 
 1. Implement `AgentProfileResolver` and `TokenVerifier`.
 2. Pick a `SessionStore` (SQLite, Memory, HTTP or a custom implementation).
-3. Build a `ServerCtx` with `with_stores`, then add `with_tool_factory`, `with_execution`, `with_model_limits`, `with_tool_metadata` or `with_session_close_hook` as needed.
+3. Build a `ServerCtx` with `with_stores`, then add `with_tool_factory`, `with_model_limits`, `with_tool_metadata` or `with_session_close_hook` as needed.
 4. Call `server::serve(ctx, bind_addr)`, or mount `server::build_router(ctx)` together with `turn_http::router(TurnHttpState { ctx })` in your own router (the web demo adds its routes this way).
 
 ## Demo

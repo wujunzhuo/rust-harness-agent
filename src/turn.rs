@@ -671,7 +671,7 @@ mod tests {
         ToolContext::new(
             Arc::new(registry),
             Arc::new(tokio::sync::Semaphore::new(
-                crate::config::DEFAULT_MAX_CONCURRENT_TOOL_CALLS,
+                crate::policy::DEFAULT_MAX_CONCURRENT_TOOL_CALLS,
             )),
         )
     }

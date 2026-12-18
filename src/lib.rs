@@ -6,10 +6,10 @@
 
 pub mod agent;
 pub mod auth;
-pub mod config;
 pub mod context;
 pub mod error;
 pub mod llm;
+pub mod policy;
 pub mod prompt;
 pub mod server;
 pub mod session;

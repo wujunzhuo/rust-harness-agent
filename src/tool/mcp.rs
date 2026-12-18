@@ -444,7 +444,7 @@ mod tests {
                 llm_timeout: Duration::from_secs(5),
                 tool_timeout: Duration::from_secs(2),
                 turn_timeout: Duration::from_secs(10),
-                context: crate::context::ContextConfig::default(),
+                context: crate::context::ContextPolicy::default(),
                 system_prompt: String::new(),
                 max_tool_iterations: 4,
                 max_concurrent_tool_calls: 2,

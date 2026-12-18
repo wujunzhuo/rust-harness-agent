@@ -30,7 +30,7 @@ use uuid::Uuid;
 use harness_agent::agent::ServerCtx;
 use harness_agent::agent::profile::{AgentProfile, AgentProfileResolver};
 use harness_agent::auth::AuthContext;
-use harness_agent::config::ServerPolicy;
+use harness_agent::policy::ServerPolicy;
 use harness_agent::error::{EndpointValidationError, McpError};
 use harness_agent::server::build_router;
 use harness_agent::store::{MemorySessionStore, Result as StoreResult, SessionStore};

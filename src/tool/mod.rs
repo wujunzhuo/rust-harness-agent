@@ -185,7 +185,7 @@ impl ToolRegistry {
 mod tests {
     use super::*;
     use crate::agent::config::AgentConfig;
-    use crate::context::ContextConfig;
+    use crate::context::ContextPolicy;
     use std::time::Duration;
 
     #[derive(Debug, Default)]
@@ -238,7 +238,7 @@ mod tests {
                 llm_timeout: Duration::from_secs(120),
                 tool_timeout: Duration::from_secs(120),
                 turn_timeout: Duration::from_secs(600),
-                context: ContextConfig::default(),
+                context: ContextPolicy::default(),
                 system_prompt: String::new(),
                 max_tool_iterations: 32,
                 max_concurrent_tool_calls: 4,

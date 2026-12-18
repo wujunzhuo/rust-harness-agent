@@ -1,5 +1,4 @@
-//! Context policy configuration: server defaults, resolved per-agent config
-//! and per-agent overrides.
+//! Context policy: server defaults, resolved per-agent policy and overrides.
 
 use serde::Deserialize;
 
@@ -56,7 +55,7 @@ pub struct ContextOverrides {
 
 /// Context window policy, per agent.
 #[derive(Debug, Clone)]
-pub struct ContextConfig {
+pub struct ContextPolicy {
     /// Model's total context window in tokens (e.g. 131072 for 128k models).
     pub model_window: usize,
     /// Tokens reserved for the model's next reply.
@@ -80,7 +79,7 @@ pub struct ContextConfig {
     pub tokenizer: TokenizerKind,
 }
 
-impl Default for ContextConfig {
+impl Default for ContextPolicy {
     fn default() -> Self {
         Self {
             model_window: DEFAULT_MODEL_WINDOW,
@@ -97,7 +96,7 @@ impl Default for ContextConfig {
     }
 }
 
-impl ContextConfig {
+impl ContextPolicy {
     /// Merge server-wide [`ContextDefaults`], per-agent [`ContextOverrides`]
     /// and the model's default limits into one resolved context policy.
     pub fn resolve(

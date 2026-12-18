@@ -1043,10 +1043,10 @@ mod tests {
             llm_timeout: Duration::from_secs(60),
             tool_timeout: Duration::from_secs(60),
             turn_timeout: Duration::from_secs(300),
-            context: crate::context::ContextConfig::default(),
+            context: crate::context::ContextPolicy::default(),
             system_prompt: String::new(),
             max_tool_iterations: 1,
-            max_concurrent_tool_calls: crate::config::DEFAULT_MAX_CONCURRENT_TOOL_CALLS,
+            max_concurrent_tool_calls: crate::policy::DEFAULT_MAX_CONCURRENT_TOOL_CALLS,
         };
         ChatClient::new(&config)
     }

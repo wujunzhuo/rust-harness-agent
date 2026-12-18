@@ -8,10 +8,13 @@ use std::time::Duration;
 
 use crate::agent::profile::{AgentProfile, AgentProfileResolver};
 use crate::auth::AuthContext;
-use crate::config::model_limits::ModelLimits;
-use crate::config::{DEFAULT_SYSTEM_PROMPT, ServerPolicy};
-use crate::context::{ContextConfig, ContextOverrides};
+use crate::context::{ContextOverrides, ContextPolicy};
 use crate::error::ProfileError;
+use crate::policy::ServerPolicy;
+use crate::policy::model_limits::ModelLimits;
+
+/// Built-in system prompt for agents that do not set one.
+pub const DEFAULT_SYSTEM_PROMPT: &str = "You are a general-purpose agent running on a server. Use the tools available to you when appropriate, and verify your work as you go. Workspaces provided by tools may be temporary. Be concise.";
 
 /// Per-agent runtime configuration built from an [`AgentProfile`] plus
 /// server-wide [`ServerPolicy`].
@@ -36,7 +39,7 @@ pub struct AgentConfig {
     pub turn_timeout: Duration,
     /// Context window policy: exact token budget, compression thresholds
     /// and summary checkpointing.
-    pub context: ContextConfig,
+    pub context: ContextPolicy,
     /// System prompt prepended to every LLM request (not stored in sessions).
     pub system_prompt: String,
     /// Upper bound on LLM round-trips inside one user turn (tool loop budget).
@@ -111,7 +114,7 @@ fn from_row(
     let overrides = parse_overrides(row.context_config_json.as_deref())?;
     let (default_window, default_output) = model_limits.limits(llm_model.as_deref());
     let context =
-        ContextConfig::resolve(&policy.context, overrides, default_window, default_output);
+        ContextPolicy::resolve(&policy.context, overrides, default_window, default_output);
     let reserved = context
         .max_output_tokens
         .saturating_add(context.safety_margin_tokens);
@@ -151,7 +154,7 @@ fn from_row(
 mod tests {
     use super::*;
     use crate::agent::profile::ConfiguredProfile;
-    use crate::config::model_limits::DefaultModelLimits;
+    use crate::policy::model_limits::DefaultModelLimits;
 
     fn auth(id: &str) -> AuthContext {
         AuthContext {
@@ -221,16 +224,16 @@ mod tests {
     async fn policy_and_model_limits_are_applied() {
         struct FixedModelLimits;
 
-        impl crate::config::model_limits::ModelLimits for FixedModelLimits {
+        impl crate::policy::model_limits::ModelLimits for FixedModelLimits {
             fn limits(&self, _model: Option<&str>) -> (usize, usize) {
                 (1_000_000, 64_000)
             }
         }
 
         let policy = ServerPolicy {
-            runtime: crate::config::RuntimeLimits {
+            runtime: crate::policy::RuntimeLimits {
                 max_tool_iterations: 7,
-                ..crate::config::RuntimeLimits::default()
+                ..crate::policy::RuntimeLimits::default()
             },
             ..ServerPolicy::default()
         };

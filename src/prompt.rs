@@ -22,7 +22,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
 use crate::context::{
-    ChatMessage, ContextConfig, KEEP_RECENT_TOOL_RESULTS, Role, SummaryCheckpoint,
+    ChatMessage, ContextPolicy, KEEP_RECENT_TOOL_RESULTS, Role, SummaryCheckpoint,
     elide_old_tool_results, retention_start, turn_count,
 };
 use crate::error::AgentError;
@@ -110,7 +110,7 @@ async fn fill_token_counts(
 /// Build the message list for the next LLM call.
 #[allow(clippy::too_many_arguments)]
 pub async fn build_prompt(
-    cfg: &ContextConfig,
+    cfg: &ContextPolicy,
     system_prompt: &str,
     tool_tokens: usize,
     llm: &dyn LlmClient,
@@ -392,7 +392,7 @@ fn editable_history(summary: &str, tail: &[ChatMessage]) -> Vec<ChatMessage> {
 
 fn overflow_error(
     counter: &LlmTokenCounter,
-    cfg: &ContextConfig,
+    cfg: &ContextPolicy,
     history: &[ChatMessage],
     reserved: usize,
 ) -> AgentError {
@@ -415,7 +415,7 @@ enum SummaryAttempt {
 
 async fn summarize_prefix(
     counter: &LlmTokenCounter,
-    cfg: &ContextConfig,
+    cfg: &ContextPolicy,
     llm: &dyn LlmClient,
     llm_timeout: Duration,
     token: &CancellationToken,
@@ -462,7 +462,7 @@ enum ChunkOutcome {
 
 async fn summarize_chunk(
     counter: &LlmTokenCounter,
-    cfg: &ContextConfig,
+    cfg: &ContextPolicy,
     llm: &dyn LlmClient,
     llm_timeout: Duration,
     token: &CancellationToken,
@@ -548,22 +548,22 @@ mod tests {
             llm_timeout: Duration::from_secs(5),
             tool_timeout: Duration::from_secs(5),
             turn_timeout: Duration::from_secs(30),
-            context: ContextConfig::default(),
+            context: ContextPolicy::default(),
             system_prompt: String::new(),
             max_tool_iterations: 1,
-            max_concurrent_tool_calls: crate::config::DEFAULT_MAX_CONCURRENT_TOOL_CALLS,
+            max_concurrent_tool_calls: crate::policy::DEFAULT_MAX_CONCURRENT_TOOL_CALLS,
         };
         crate::llm::ChatClient::new(&cfg)
     }
 
-    fn test_cfg() -> ContextConfig {
-        ContextConfig {
+    fn test_cfg() -> ContextPolicy {
+        ContextPolicy {
             model_window: 8_192,
             max_output_tokens: 512,
             safety_margin_tokens: 64,
             token_budget: Some(4_000),
             tokenizer: TokenizerKind::Cl100kBase,
-            ..ContextConfig::default()
+            ..ContextPolicy::default()
         }
     }
 
@@ -668,7 +668,7 @@ mod tests {
     async fn fixed_parts_that_do_not_fit_are_reported_as_overflow() {
         let sessions = SessionRegistry::new();
         let id = sessions.create("agent", "subject").await.unwrap();
-        let cfg = ContextConfig {
+        let cfg = ContextPolicy {
             model_window: 100,
             max_output_tokens: 50,
             safety_margin_tokens: 40,
@@ -705,7 +705,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let cfg = ContextConfig {
+        let cfg = ContextPolicy {
             model_window: 2_048,
             max_output_tokens: 256,
             safety_margin_tokens: 64,
@@ -747,7 +747,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let cfg = ContextConfig {
+        let cfg = ContextPolicy {
             model_window: 4_096,
             max_output_tokens: 256,
             safety_margin_tokens: 64,

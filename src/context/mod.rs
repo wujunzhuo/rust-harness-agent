@@ -18,9 +18,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::llm::{LlmTokenCounter, TokenizerKind};
 
-pub mod config;
+pub mod policy;
 
-pub use config::{ContextConfig, ContextDefaults, ContextOverrides};
+pub use policy::{ContextDefaults, ContextOverrides, ContextPolicy};
 
 /// Default total context window assumed for an agent that does not override it.
 pub const DEFAULT_MODEL_WINDOW: usize = 131_072;
@@ -318,7 +318,7 @@ mod tests {
             token_budget: Some(50_000),
             ..ContextOverrides::default()
         };
-        let cfg = ContextConfig::resolve(&defaults, overrides, 128_000, 4_096);
+        let cfg = ContextPolicy::resolve(&defaults, overrides, 128_000, 4_096);
         assert_eq!(cfg.model_window, 200_000);
         assert_eq!(cfg.max_output_tokens, 8_000);
         assert_eq!(cfg.max_turns, 1_000);
@@ -333,16 +333,16 @@ mod tests {
 
     #[test]
     fn history_budget_reserves_output_safety_and_tools() {
-        let cfg = ContextConfig {
+        let cfg = ContextPolicy {
             model_window: 10_000,
             max_output_tokens: 1_000,
             safety_margin_tokens: 500,
             token_budget: None,
-            ..ContextConfig::default()
+            ..ContextPolicy::default()
         };
         assert_eq!(cfg.history_budget(1_500), Some(7_000));
         // An explicit budget is capped by the available window.
-        let capped = ContextConfig {
+        let capped = ContextPolicy {
             token_budget: Some(9_000),
             ..cfg
         };
@@ -353,12 +353,12 @@ mod tests {
 
     #[test]
     fn large_windows_are_supported() {
-        let cfg = ContextConfig {
+        let cfg = ContextPolicy {
             model_window: 131_072,
             max_output_tokens: 8_192,
             safety_margin_tokens: 1_024,
             token_budget: None,
-            ..ContextConfig::default()
+            ..ContextPolicy::default()
         };
         assert_eq!(cfg.window_budget(2_000), Some(119_856));
         assert_eq!(cfg.history_budget(2_000), Some(119_856));
@@ -366,11 +366,11 @@ mod tests {
 
     #[test]
     fn compression_trigger_supports_ratio_and_absolute_tokens() {
-        let cfg = ContextConfig::default();
+        let cfg = ContextPolicy::default();
         assert_eq!(cfg.compress_threshold(10_000), 8_000);
-        let absolute = ContextConfig {
+        let absolute = ContextPolicy {
             compress_at_tokens: Some(4_000),
-            ..ContextConfig::default()
+            ..ContextPolicy::default()
         };
         assert_eq!(absolute.compress_threshold(10_000), 4_000);
         // Absolute triggers are capped by the budget.

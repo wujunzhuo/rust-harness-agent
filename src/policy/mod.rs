@@ -1,13 +1,10 @@
-//! Server-wide runtime limits and context defaults.
+//! Server-wide policy: runtime limits, context defaults and model limits.
 
 use std::time::Duration;
 
 use crate::context::ContextDefaults;
 
 pub mod model_limits;
-
-/// Built-in system prompt for agents that do not set one.
-pub const DEFAULT_SYSTEM_PROMPT: &str = "You are a general-purpose agent running on a server. Use the tools available to you when appropriate, and verify your work as you go. Workspaces provided by tools may be temporary. Be concise.";
 
 /// Server-enforced LLM deadline for one streaming request.
 pub const LLM_TIMEOUT_SECS: u64 = 120;

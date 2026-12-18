@@ -9,7 +9,6 @@ use std::time::Duration;
 
 use crate::agent_profile::AgentProfile;
 use crate::auth::{DEV_JWT_SECRET, HmacVerifier};
-use crate::builtin::BuiltinToolFactory;
 use crate::config::ServerLimits;
 use crate::mcp::{McpEndpoint, McpToolFactory, StaticEndpoints};
 use crate::session::SessionError;
@@ -77,7 +76,6 @@ impl ServerCtx {
             Arc::new(HmacVerifier::new(DEV_JWT_SECRET)),
         )
         .with_signing_secret(DEV_JWT_SECRET)
-        .with_tool_factory(Arc::new(BuiltinToolFactory))
     }
 
     /// Standalone wiring: one SQLite file for agents and the default session

@@ -11,10 +11,9 @@ use serde::Deserialize;
 
 use crate::context::ContextConfig;
 use crate::llm_token::TokenizerKind;
-use crate::mcp::McpEndpoint;
 
 /// Built-in system prompt for agents that do not set one.
-pub const DEFAULT_SYSTEM_PROMPT: &str = "You are a general-purpose agent running on a server. Your only tool is `bash`, which runs a single shell command in a fresh temporary directory. There is no persistent workspace and no file-editing tool: use shell commands to inspect data, run programs and produce results, and verify your work as you go. Be concise.";
+pub const DEFAULT_SYSTEM_PROMPT: &str = "You are a general-purpose agent running on a server. Use the tools available to you when appropriate, and verify your work as you go. Workspaces provided by tools may be temporary. Be concise.";
 
 /// Default path of the server config file (relative to the cwd).
 pub const DEFAULT_CONFIG_PATH: &str = "config.yaml";
@@ -87,12 +86,7 @@ pub struct ServerConfig {
     /// Lifetime of an issued `access_token`.
     pub jwt_ttl: Duration,
     /// Lifetime of demo sessions and their in-memory profiles.
-    /// Lifetime of demo sessions and their in-memory profiles.
     pub session_ttl_secs: u64,
-    /// Optional static MCP endpoints.
-    pub mcp_endpoints: Vec<McpEndpoint>,
-    /// Cache lifetime for MCP tool listings.
-    pub mcp_ttl: Duration,
 }
 
 impl ServerConfig {
@@ -128,8 +122,6 @@ impl ServerConfig {
             jwt_secret: file.jwt_secret,
             jwt_ttl: Duration::from_secs(file.jwt_ttl_secs),
             session_ttl_secs: file.session_ttl_secs,
-            mcp_endpoints: file.mcp.endpoints(),
-            mcp_ttl: Duration::from_secs(file.mcp.tools_cache_ttl_secs),
         })
     }
 }
@@ -148,61 +140,6 @@ struct ServerConfigFile {
     jwt_ttl_secs: u64,
     #[serde(default = "default_session_ttl_secs")]
     session_ttl_secs: u64,
-    #[serde(default)]
-    mcp: McpFile,
-}
-
-/// Optional static MCP endpoints. An empty `servers` list disables MCP tools.
-#[derive(Debug, Deserialize)]
-#[serde(default, rename_all = "snake_case")]
-struct McpFile {
-    servers: Vec<McpServerFile>,
-    tools_cache_ttl_secs: u64,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(default, rename_all = "snake_case")]
-struct McpServerFile {
-    endpoint: String,
-    token: String,
-    headers: std::collections::HashMap<String, String>,
-}
-
-impl Default for McpServerFile {
-    fn default() -> Self {
-        Self {
-            endpoint: String::new(),
-            token: String::new(),
-            headers: std::collections::HashMap::new(),
-        }
-    }
-}
-
-impl McpFile {
-    fn endpoints(&self) -> Vec<McpEndpoint> {
-        self.servers
-            .iter()
-            .filter(|server| !server.endpoint.trim().is_empty())
-            .map(|server| McpEndpoint {
-                url: server.endpoint.clone(),
-                token: server.token.clone(),
-                headers: server
-                    .headers
-                    .iter()
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect(),
-            })
-            .collect()
-    }
-}
-
-impl Default for McpFile {
-    fn default() -> Self {
-        Self {
-            servers: Vec::new(),
-            tools_cache_ttl_secs: 60,
-        }
-    }
 }
 
 impl Default for ServerConfigFile {
@@ -213,7 +150,6 @@ impl Default for ServerConfigFile {
             jwt_secret: String::new(),
             jwt_ttl_secs: default_jwt_ttl_secs(),
             session_ttl_secs: default_session_ttl_secs(),
-            mcp: McpFile::default(),
         }
     }
 }

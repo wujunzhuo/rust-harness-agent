@@ -788,6 +788,59 @@ button.chip:hover:not(:disabled) {
   background: var(--surface-soft);
 }
 
+/* MCP servers dialog */
+.mcp-list { display: grid; gap: 10px; }
+.mcp-row {
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface-soft);
+}
+.mcp-row-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 9px;
+}
+.mcp-row-index {
+  color: var(--muted);
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: .08em;
+  text-transform: uppercase;
+}
+.mcp-row label { display: block; margin: 0 0 5px; font-size: 11px; font-weight: 600; color: var(--text-soft); }
+.mcp-row input { height: 38px; font-size: 12.5px; }
+.mcp-row input + label { margin-top: 9px; }
+.mcp-remove {
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #fff;
+  color: var(--muted);
+  box-shadow: none;
+}
+.mcp-remove:hover:not(:disabled) {
+  color: var(--err);
+  border-color: #f3c9c9;
+  background: var(--err-soft);
+  transform: none;
+  box-shadow: none;
+  filter: none;
+}
+.mcp-remove svg { width: 14px; height: 14px; }
+.mcp-empty {
+  padding: 16px;
+  text-align: center;
+  color: var(--muted);
+  font-size: 12.5px;
+  border: 1px dashed var(--line-strong);
+  border-radius: 12px;
+}
+#addMcp { margin-top: 12px; }
+
 /* Toast */
 #toast {
   position: fixed;
@@ -852,6 +905,8 @@ button.chip:hover:not(:disabled) {
   .select-wrap select { min-width: 0; max-width: 130px; }
   #promptBtn { width: 34px; padding: 0; }
   #promptBtn .btn-label { display: none; }
+  #mcpBtn { width: 34px; padding: 0; }
+  #mcpBtn .btn-label { display: none; }
   main { border-radius: 16px; }
   #chat { padding: 16px 12px; gap: 12px; }
   .msg-row { gap: 7px; }

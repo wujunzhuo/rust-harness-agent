@@ -17,7 +17,7 @@ use tokio_util::sync::CancellationToken;
 
 /// Max bytes retained from each captured stream. Producers that write more
 /// are stopped early so one command cannot exhaust the shared process's memory;
-/// the builtin tool still trims the text to 32k chars for the model.
+/// callers still trim the text before sending it to the model.
 const MAX_CAPTURE_BYTES: u64 = 256 * 1024;
 
 /// Normalized result of a command execution.

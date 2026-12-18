@@ -24,26 +24,49 @@ use uuid::Uuid;
 use harness_agent::agent::ServerCtx;
 use harness_agent::agent_profile::{AgentProfile, AgentProfileResolver};
 use harness_agent::auth::{AuthContext, HmacVerifier, issue_access_token, verify_access_token};
-use harness_agent::builtin::BuiltinToolFactory;
 use harness_agent::config::{ServerConfig, ServerLimits};
-use harness_agent::mcp::{McpToolFactory, StaticEndpoints};
+use harness_agent::mcp::{EndpointResolver, McpEndpoint, McpToolFactory};
 use harness_agent::server::build_router;
 use harness_agent::store::{MemorySessionStore, Result as StoreResult, SessionStore};
-use harness_agent::tool::ToolFactory;
+use harness_agent::tool::{AgentBinding, ToolFactory};
 use harness_agent::turn_http::{TurnHttpState, router as turn_router};
 
 /// Profiles created at login, kept only until their TTL expires.
+/// Each agent also owns the MCP servers it configured in the browser.
 #[derive(Clone, Default)]
 struct DemoProfiles {
-    entries: Arc<RwLock<HashMap<String, (AgentProfile, Instant)>>>,
+    entries: Arc<RwLock<HashMap<String, (AgentProfile, Vec<McpEndpoint>, Instant)>>>,
 }
 
 impl DemoProfiles {
     async fn insert(&self, agent_id: String, profile: AgentProfile, ttl: Duration) {
-        self.entries
-            .write()
-            .await
-            .insert(agent_id, (profile, Instant::now() + ttl));
+        self.entries.write().await.insert(
+            agent_id,
+            (profile, Vec::new(), Instant::now() + ttl),
+        );
+    }
+
+    /// MCP endpoints are looked up per agent on every turn, so changes made
+    /// through the page take effect on the next request.
+    async fn mcp_for(&self, agent_id: &str) -> Option<Vec<McpEndpoint>> {
+        let entries = self.entries.read().await;
+        let (_, endpoints, expires) = entries.get(agent_id)?;
+        (*expires > Instant::now()).then(|| endpoints.clone())
+    }
+
+    async fn set_mcp(&self, agent_id: &str, endpoints: Vec<McpEndpoint>) -> bool {
+        let mut entries = self.entries.write().await;
+        match entries.get_mut(agent_id) {
+            Some((_, stored, expires)) if *expires > Instant::now() => {
+                *stored = endpoints;
+                true
+            }
+            Some(_) => {
+                entries.remove(agent_id);
+                false
+            }
+            None => false,
+        }
     }
 }
 
@@ -55,7 +78,7 @@ impl DemoProfiles {
         system_prompt: Option<String>,
     ) -> Option<AgentProfile> {
         let mut entries = self.entries.write().await;
-        let (profile, _expires) = entries.get_mut(agent_id)?;
+        let (profile, _, _expires) = entries.get_mut(agent_id)?;
         if let Some(model) = model {
             profile.llm_model = Some(model);
         }
@@ -71,13 +94,29 @@ impl AgentProfileResolver for DemoProfiles {
     async fn profile_by_id(&self, auth: &AuthContext) -> StoreResult<Option<AgentProfile>> {
         let mut entries = self.entries.write().await;
         match entries.get(&auth.agent_id) {
-            Some((profile, expires)) if *expires > Instant::now() => Ok(Some(profile.clone())),
+            Some((profile, _, expires)) if *expires > Instant::now() => Ok(Some(profile.clone())),
             Some(_) => {
                 entries.remove(&auth.agent_id);
                 Ok(None)
             }
             None => Ok(None),
         }
+    }
+}
+
+/// Resolves each agent's own MCP servers from the demo's in-memory store.
+struct DemoMcpResolver {
+    profiles: Arc<DemoProfiles>,
+}
+
+#[async_trait]
+impl EndpointResolver for DemoMcpResolver {
+    async fn resolve(&self, agent: &AgentBinding) -> Result<Vec<McpEndpoint>, String> {
+        Ok(self
+            .profiles
+            .mcp_for(&agent.agent_id)
+            .await
+            .unwrap_or_default())
     }
 }
 
@@ -91,6 +130,21 @@ struct DemoState {
 
 fn error(status: StatusCode, reason: &str) -> Response {
     (status, Json(json!({ "error": reason }))).into_response()
+}
+
+/// Resolve the agent id from the demo JWT, or build the 401 response.
+fn authenticated_agent(
+    state: &DemoState,
+    headers: &axum::http::HeaderMap,
+) -> Result<String, Response> {
+    let token = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .unwrap_or("");
+    let claims = verify_access_token(&state.jwt_secret, token)
+        .map_err(|_| error(StatusCode::UNAUTHORIZED, "invalid_token"))?;
+    Ok(claims.agent_id)
 }
 
 #[derive(Debug, Deserialize)]
@@ -239,6 +293,107 @@ async fn update_profile(
     }
 }
 
+#[derive(Debug, Deserialize)]
+struct McpServerInput {
+    endpoint: String,
+    token: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct McpConfigUpdate {
+    servers: Vec<McpServerInput>,
+}
+
+/// Keep validation to the bare minimum: a well-formed http(s) URL. Self-hosted
+/// users own both the server and the endpoint, so localhost and private hosts
+/// are intentionally allowed. The token is never echoed back to the browser.
+fn validate_endpoint(raw: &str) -> Result<String, String> {
+    let url = raw.trim();
+    if url.is_empty() {
+        return Err("endpoint is required".into());
+    }
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return Err("endpoint must start with http:// or https://".into());
+    }
+    let host = url.split_once("://").map(|(_, rest)| rest).unwrap_or("");
+    if host.is_empty() || host.starts_with('/') {
+        return Err("endpoint must include a host".into());
+    }
+    Ok(url.to_string())
+}
+
+async fn get_mcp(
+    State(state): State<DemoState>,
+    headers: axum::http::HeaderMap,
+) -> Response {
+    let agent_id = match authenticated_agent(&state, &headers) {
+        Ok(agent_id) => agent_id,
+        Err(response) => return response,
+    };
+    match state.profiles.mcp_for(&agent_id).await {
+        Some(endpoints) => Json(json!({
+            "servers": endpoints
+                .iter()
+                .map(|endpoint| json!({
+                    "endpoint": endpoint.url,
+                    "has_token": !endpoint.token.is_empty(),
+                }))
+                .collect::<Vec<_>>(),
+        }))
+        .into_response(),
+        None => Json(json!({ "expired": true })).into_response(),
+    }
+}
+
+async fn set_mcp(
+    State(state): State<DemoState>,
+    headers: axum::http::HeaderMap,
+    Json(input): Json<McpConfigUpdate>,
+) -> Response {
+    let agent_id = match authenticated_agent(&state, &headers) {
+        Ok(agent_id) => agent_id,
+        Err(response) => return response,
+    };
+    let existing = state.profiles.mcp_for(&agent_id).await;
+    let mut endpoints = Vec::new();
+    for (index, server) in input.servers.into_iter().enumerate() {
+        if endpoints.len() >= 32 {
+            return error(StatusCode::BAD_REQUEST, "too_many_servers");
+        }
+        let url = match validate_endpoint(&server.endpoint) {
+            Ok(url) => url,
+            Err(reason) => {
+                return error(
+                    StatusCode::BAD_REQUEST,
+                    &format!("server {}: {}", index + 1, reason),
+                )
+            }
+        };
+        // A blank token means "keep the token already stored for this URL",
+        // so opening the dialog never leaks or clobbers the saved credential.
+        let mut token = server.token.unwrap_or_default().trim().to_string();
+        if token.is_empty() {
+            if let Some(previous) = existing
+                .as_ref()
+                .and_then(|list| list.iter().find(|endpoint| endpoint.url == url))
+            {
+                token = previous.token.clone();
+            }
+        }
+        endpoints.push(McpEndpoint {
+            url,
+            token,
+            headers: Vec::new(),
+        });
+    }
+    let count = endpoints.len();
+    if !state.profiles.set_mcp(&agent_id, endpoints).await {
+        return Json(json!({ "expired": true })).into_response();
+    }
+    tracing::info!(agent_id = %agent_id, servers = count, "demo MCP servers updated");
+    Json(json!({ "ok": true })).into_response()
+}
+
 async fn index() -> Html<&'static str> {
     Html(include_str!("../../web/index.html"))
 }
@@ -274,6 +429,7 @@ fn demo_router(state: DemoState) -> Router {
         .route("/vendor/markdown-it.min.js", get(vendor))
         .route("/api/login", post(login))
         .route("/api/profile", post(update_profile))
+        .route("/api/mcp", get(get_mcp).post(set_mcp))
         .with_state(state)
 }
 
@@ -295,15 +451,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let ttl = Duration::from_secs(config.session_ttl_secs);
     let profiles = Arc::new(DemoProfiles::default());
     let sessions: Arc<dyn SessionStore> = Arc::new(MemorySessionStore::with_ttl(ttl));
-    let has_mcp = !config.mcp_endpoints.is_empty();
-    let tool_factory: Arc<dyn ToolFactory> = if has_mcp {
-        Arc::new(McpToolFactory::with_ttl(
-            Arc::new(StaticEndpoints::new(config.mcp_endpoints)),
-            config.mcp_ttl,
-        ))
-    } else {
-        Arc::new(BuiltinToolFactory)
-    };
+    // The demo has no built-in tools: every agent gets exactly the MCP
+    // servers it configured on the page. Library users can still install any
+    // ToolFactory on their own ServerCtx.
+    let tool_factory: Arc<dyn ToolFactory> = Arc::new(McpToolFactory::new(Arc::new(
+        DemoMcpResolver {
+            profiles: profiles.clone(),
+        },
+    )));
     let ctx = ServerCtx::with_stores(
         profiles.clone(),
         sessions,
@@ -326,11 +481,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("serving http://{bind} (AG-UI + demo /api)");
     tracing::info!(
         bind = %bind,
-        tools = if has_mcp { "mcp" } else { "builtin:bash" },
+        tools = "mcp (per-agent)",
         session_ttl_secs = config.session_ttl_secs,
         "web-demo started"
     );
     let listener = tokio::net::TcpListener::bind(&bind).await?;
     axum::serve(listener, app).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn new_agent_starts_without_any_mcp_servers() {
+        let profiles = DemoProfiles::default();
+        profiles
+            .insert(
+                "agent-1".into(),
+                AgentProfile::default(),
+                Duration::from_secs(60),
+            )
+            .await;
+        assert!(profiles.mcp_for("agent-1").await.unwrap().is_empty());
+    }
 }

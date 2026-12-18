@@ -10,8 +10,6 @@ pub mod agent_profile;
 #[cfg(feature = "demo")]
 pub mod api;
 pub mod auth;
-#[cfg(feature = "demo")]
-pub mod builtin;
 pub mod config;
 pub mod context;
 pub mod error;

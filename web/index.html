@@ -64,6 +64,10 @@
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6"/></svg>
           <span class="btn-label">System prompt</span>
         </button>
+        <button id="mcpBtn" class="ghost small" type="button" title="Configure MCP servers">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2v4M12 18v4M4.9 4.9l2.8 2.8M16.3 16.3l2.8 2.8M2 12h4M18 12h4M4.9 19.1l2.8-2.8M16.3 7.7l2.8-2.8"/><circle cx="12" cy="12" r="3"/></svg>
+          <span class="btn-label">MCP servers</span>
+        </button>
       </div>
     </header>
 
@@ -90,6 +94,33 @@
         <div class="settings-foot">
           <button id="cancelPrompt" class="ghost" type="button">Cancel</button>
           <button id="applyPrompt" type="button">Save changes</button>
+        </div>
+      </section>
+    </div>
+
+    <div id="mcpBackdrop" class="settings-backdrop">
+      <section id="mcpDialog" class="settings" role="dialog" aria-modal="true" aria-labelledby="mcpTitle">
+        <div class="settings-head">
+          <div class="settings-title">
+            <span class="settings-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2v4M12 18v4M4.9 4.9l2.8 2.8M16.3 16.3l2.8 2.8M2 12h4M18 12h4M4.9 19.1l2.8-2.8M16.3 7.7l2.8-2.8"/><circle cx="12" cy="12" r="3"/></svg>
+            </span>
+            <div>
+              <h2 id="mcpTitle">MCP servers</h2>
+              <p>Add remote MCP endpoints. Their tools become available on the next message.</p>
+            </div>
+          </div>
+          <button id="closeMcp" class="icon-button" type="button" aria-label="Close">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6L6 18M6 6l12 12"/></svg>
+          </button>
+        </div>
+        <div class="settings-content">
+          <div id="mcpList" class="mcp-list"></div>
+          <button id="addMcp" class="ghost small" type="button">+ Add server</button>
+        </div>
+        <div class="settings-foot">
+          <button id="cancelMcp" class="ghost" type="button">Cancel</button>
+          <button id="connectMcp" type="button">Connect</button>
         </div>
       </section>
     </div>
@@ -221,6 +252,7 @@
       $("status").classList.remove("ok", "busy");
       $("statusText").textContent = "Ready";
       $("settingsBackdrop").classList.remove("on");
+      $("mcpBackdrop").classList.remove("on");
       $("chat").innerHTML = welcomeTemplate;
       followOutput = true;
       updateScrollButton();
@@ -291,6 +323,94 @@
       toastTimer = setTimeout(() => toast.classList.remove("on"), 2000);
     }
     function closePrompt() { $("settingsBackdrop").classList.remove("on"); }
+    function closeMcp() { $("mcpBackdrop").classList.remove("on"); }
+
+    function mcpRow(endpoint = "", hasToken = false) {
+      const row = document.createElement("div");
+      row.className = "mcp-row";
+      row.innerHTML =
+        '<div class="mcp-row-head"><span class="mcp-row-index"></span>' +
+        '<button type="button" class="mcp-remove" aria-label="Remove server" title="Remove">' +
+        '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6L6 18M6 6l12 12"/></svg></button></div>' +
+        '<label>Endpoint URL</label><input type="url" spellcheck="false" autocomplete="off" placeholder="https://mcp.example.com/mcp" />' +
+        '<label>Bearer token</label><input type="password" autocomplete="off" placeholder="Optional bearer token" />';
+      row.querySelector(".mcp-remove").onclick = () => {
+        row.remove();
+        renumberMcpRows();
+      };
+      const inputs = row.querySelectorAll("input");
+      inputs[0].value = endpoint;
+      inputs[1].placeholder = hasToken ? "Saved — leave blank to keep" : "Optional bearer token";
+      row._url = inputs[0];
+      row._token = inputs[1];
+      return row;
+    }
+
+    function renumberMcpRows() {
+      $("mcpList").querySelectorAll(".mcp-row-index").forEach((node, index) => {
+        node.textContent = "Server " + (index + 1);
+      });
+    }
+
+    async function openMcp() {
+      if (!token) return;
+      const list = $("mcpList");
+      list.innerHTML = '<div class="mcp-empty">Loading…</div>';
+      $("mcpBackdrop").classList.add("on");
+      try {
+        const res = await fetch("/api/mcp", { headers: { Authorization: "Bearer " + token } });
+        const data = await res.json().catch(() => ({}));
+        if (res.status === 401 || res.status === 404 || data.expired) {
+          expireSession("Session expired — please reconnect.");
+          return;
+        }
+        if (!res.ok) throw new Error("could not load MCP servers");
+        list.innerHTML = "";
+        const servers = Array.isArray(data.servers) ? data.servers : [];
+        for (const server of servers) {
+          if (server && typeof server.endpoint === "string") {
+            list.appendChild(mcpRow(server.endpoint, !!server.has_token));
+          }
+        }
+        if (!list.children.length) {
+          list.innerHTML = '<div class="mcp-empty">No MCP servers configured yet.</div>';
+        }
+        renumberMcpRows();
+      } catch (err) {
+        showToast(String(err.message || err), true);
+      }
+    }
+
+    async function saveMcp() {
+      if (!token) return;
+      const servers = [];
+      for (const row of $("mcpList").querySelectorAll(".mcp-row")) {
+        const endpoint = row._url.value.trim();
+        if (endpoint) servers.push({ endpoint, token: row._token.value.trim() });
+      }
+      const button = $("connectMcp");
+      button.disabled = true;
+      try {
+        const res = await fetch("/api/mcp", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: "Bearer " + token },
+          body: JSON.stringify({ servers }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (res.status === 401 || res.status === 404 || data.expired) {
+          expireSession("Session expired — please reconnect.");
+          return;
+        }
+        if (!res.ok) throw new Error(data.error || "could not save MCP servers");
+        closeMcp();
+        showToast(servers.length ? "MCP servers connected" : "MCP servers cleared");
+      } catch (err) {
+        showToast(String(err.message || err), true);
+      } finally {
+        button.disabled = false;
+      }
+    }
+
     function block(kind, label) {
       dismissWelcome();
       const box = document.createElement("div");
@@ -657,8 +777,26 @@
     $("closePrompt").onclick = closePrompt;
     $("cancelPrompt").onclick = closePrompt;
     $("settingsBackdrop").onclick = (event) => { if (event.target === $("settingsBackdrop")) closePrompt(); };
-    document.addEventListener("keydown", (event) => { if (event.key === "Escape") closePrompt(); });
     $("applyPrompt").onclick = () => updateProfile({ system_prompt: $("systemPrompt").value });
+
+    $("mcpBtn").onclick = openMcp;
+    $("closeMcp").onclick = closeMcp;
+    $("cancelMcp").onclick = closeMcp;
+    $("mcpBackdrop").onclick = (event) => { if (event.target === $("mcpBackdrop")) closeMcp(); };
+    $("connectMcp").onclick = saveMcp;
+    $("addMcp").onclick = () => {
+      const list = $("mcpList");
+      const empty = list.querySelector(".mcp-empty");
+      if (empty) empty.remove();
+      list.appendChild(mcpRow());
+      renumberMcpRows();
+      list.querySelector(".mcp-row:last-child input").focus();
+    };
+    document.addEventListener("keydown", (event) => {
+      if (event.key !== "Escape") return;
+      closePrompt();
+      closeMcp();
+    });
 
     $("toggleKey").onclick = () => {
       const input = $("apiKey");

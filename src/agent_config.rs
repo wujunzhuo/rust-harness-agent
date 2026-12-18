@@ -9,6 +9,7 @@ use crate::auth::AuthContext;
 use crate::config::{AgentConfig, DEFAULT_SYSTEM_PROMPT, ServerLimits};
 use crate::context::ContextConfig;
 use crate::model_limits::ModelLimits;
+use serde::Deserialize;
 
 /// A validated agent, ready to serve.
 #[derive(Debug, Clone)]
@@ -21,6 +22,31 @@ pub struct LoadedAgent {
     pub config: AgentConfig,
     /// Whether this agent's sessions should outlive the connection.
     pub persistent_session: bool,
+}
+
+/// Optional per-agent overrides for context/compression tuning.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct ContextOverrides {
+    pub model_window: Option<usize>,
+    pub max_output_tokens: Option<usize>,
+    pub safety_margin_tokens: Option<usize>,
+    pub token_budget: Option<usize>,
+    pub max_turns: Option<usize>,
+    pub compress_at_ratio: Option<f64>,
+    pub compress_at_tokens: Option<usize>,
+    pub summary_target_ratio: Option<f64>,
+    pub summary_max_tokens: Option<usize>,
+}
+
+fn parse_overrides(raw: Option<&str>) -> Result<ContextOverrides, ProfileError> {
+    let Some(raw) = raw.filter(|text| !text.trim().is_empty()) else {
+        return Ok(ContextOverrides::default());
+    };
+    serde_json::from_str(raw).map_err(|err| ProfileError::Invalid {
+        agent: String::new(),
+        message: format!("invalid context_config_json: {err}"),
+    })
 }
 
 /// Read the agent named by a verified access token.
@@ -62,8 +88,21 @@ fn from_row(
         });
     }
     let llm_model = row.llm_model.filter(|model| !model.trim().is_empty());
-    let (model_window, max_output_tokens) = model_limits.limits(llm_model.as_deref());
-    let reserved = max_output_tokens.saturating_add(limits.safety_margin_tokens);
+    let overrides = parse_overrides(row.context_config_json.as_deref())?;
+    let (default_window, default_output) = model_limits.limits(llm_model.as_deref());
+    let model_window = overrides.model_window.unwrap_or(default_window);
+    let max_output_tokens = overrides.max_output_tokens.unwrap_or(default_output);
+    let safety = overrides.safety_margin_tokens.unwrap_or(limits.safety_margin_tokens);
+    let max_turns = overrides.max_turns.unwrap_or(limits.max_turns).clamp(1, 1_000);
+    let compress_at_ratio = overrides
+        .compress_at_ratio
+        .unwrap_or(limits.compress_at_ratio)
+        .clamp(0.01, 1.0);
+    let summary_target_ratio = overrides
+        .summary_target_ratio
+        .unwrap_or(limits.summary_target_ratio)
+        .clamp(0.01, 1.0);
+    let reserved = max_output_tokens.saturating_add(safety);
     if reserved >= model_window {
         return Err(ProfileError::Invalid {
             agent,
@@ -83,13 +122,13 @@ fn from_row(
         context: ContextConfig {
             model_window,
             max_output_tokens,
-            safety_margin_tokens: limits.safety_margin_tokens,
-            token_budget: limits.token_budget,
-            max_turns: limits.max_turns,
-            compress_at_ratio: limits.compress_at_ratio,
-            compress_at_tokens: limits.compress_at_tokens,
-            summary_target_ratio: limits.summary_target_ratio,
-            summary_max_tokens: limits.summary_max_tokens,
+            safety_margin_tokens: safety,
+            token_budget: overrides.token_budget.or(limits.token_budget),
+            max_turns,
+            compress_at_ratio,
+            compress_at_tokens: overrides.compress_at_tokens.or(limits.compress_at_tokens),
+            summary_target_ratio,
+            summary_max_tokens: overrides.summary_max_tokens.unwrap_or(limits.summary_max_tokens),
             tokenizer: limits.tokenizer,
         },
         system_prompt: row
@@ -140,7 +179,34 @@ mod tests {
             llm_api_key: "provider-key".into(),
             system_prompt: None,
             persistent_session: true,
+            context_config_json: None,
         }
+    }
+
+    #[tokio::test]
+    async fn profile_overrides_are_merged_into_context_config() {
+        let mut row = profile();
+        row.context_config_json = Some(
+            r#"{"max_turns":8,"compress_at_ratio":0.5,"summary_target_ratio":0.4}"#.into(),
+        );
+        let resolver = ConfiguredProfile::new(row);
+        let loaded = load_by_id(
+            &resolver,
+            &ServerLimits::default(),
+            &DefaultModelLimits,
+            &AuthContext {
+                agent_id: "agent".into(),
+                subject_id: "user".into(),
+                model: None,
+                llm_base_url: None,
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(loaded.config.context.max_turns, 8);
+        assert_eq!(loaded.config.context.compress_at_ratio, 0.5);
+        assert_eq!(loaded.config.context.summary_target_ratio, 0.4);
     }
 
     #[tokio::test]

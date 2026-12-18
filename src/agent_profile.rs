@@ -20,6 +20,8 @@ pub struct AgentProfile {
     /// `None` means use the built-in system prompt.
     pub system_prompt: Option<String>,
     pub persistent_session: bool,
+    /// JSON object of per-agent ContextConfig overrides (max_turns, ratios, etc.).
+    pub context_config_json: Option<String>,
 }
 
 impl Default for AgentProfile {
@@ -31,6 +33,7 @@ impl Default for AgentProfile {
             llm_api_key: String::new(),
             system_prompt: None,
             persistent_session: false,
+            context_config_json: None,
         }
     }
 }

@@ -146,6 +146,7 @@ async fn login(State(state): State<DemoState>, Json(input): Json<LoginRequest>) 
         llm_api_key: input.llm_api_key.trim().to_string(),
         system_prompt: None,
         persistent_session: false,
+        context_config_json: None,
     };
     state
         .profiles

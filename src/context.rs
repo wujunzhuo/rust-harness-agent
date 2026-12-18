@@ -16,7 +16,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::llm_token::{LlmTokenCounter, TokenizerKind};
+use crate::llm::{LlmTokenCounter, TokenizerKind};
 
 /// Default total context window assumed for an agent that does not override it.
 pub const DEFAULT_MODEL_WINDOW: usize = 131_072;
@@ -41,8 +41,8 @@ pub const KEEP_RECENT_TOOL_RESULTS: usize = 4;
 pub const INTERRUPTED_TURN_NOTICE: &str =
     "[Previous turn was interrupted before it produced a final answer.]";
 
-/// Role of an internal chat message. Mirrors the OpenAI-compatible chat
-/// completions format used by [`crate::llm`].
+/// Role of an internal chat message. Shared across protocol adapters in
+/// [`crate::llm`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Role {
@@ -215,7 +215,7 @@ pub struct ContextConfig {
     /// Maximum tokens in a generated summary.
     pub summary_max_tokens: usize,
     /// BPE encoding used for counting.
-    pub tokenizer: crate::llm_token::TokenizerKind,
+    pub tokenizer: crate::llm::TokenizerKind,
 }
 
 impl Default for ContextConfig {
@@ -230,7 +230,7 @@ impl Default for ContextConfig {
             compress_at_tokens: None,
             summary_target_ratio: DEFAULT_SUMMARY_TARGET_RATIO,
             summary_max_tokens: DEFAULT_SUMMARY_MAX_TOKENS,
-            tokenizer: crate::llm_token::TokenizerKind::Cl100kBase,
+            tokenizer: crate::llm::TokenizerKind::Cl100kBase,
         }
     }
 }
@@ -389,7 +389,7 @@ pub fn elide_old_tool_results(messages: &[ChatMessage], keep_recent: usize) -> V
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::llm_token::{LlmTokenCounter, TokenizerKind};
+    use crate::llm::{LlmTokenCounter, TokenizerKind};
 
     fn counter() -> LlmTokenCounter {
         LlmTokenCounter::new(TokenizerKind::Cl100kBase)

@@ -23,8 +23,7 @@ use uuid::Uuid;
 use crate::agent::BoundApp;
 use crate::context::{ChatMessage, ImageRef, ToolCallRequest};
 use crate::error::AgentError;
-use crate::llm::{LlmDelta, validate_completion};
-use crate::llm_token::LlmTokenCounter;
+use crate::llm::{LlmDelta, LlmTokenCounter, validate_completion};
 use crate::prompt::{Prepared, build_prompt};
 use crate::session::SessionRegistry;
 use crate::tool::{AgentContext, ToolResult};
@@ -209,7 +208,7 @@ pub async fn run_turn(
                 context_cfg,
                 &bound.state.config.system_prompt,
                 tool_tokens,
-                &bound.state.llm,
+                bound.state.llm.as_ref(),
                 bound
                     .state
                     .config

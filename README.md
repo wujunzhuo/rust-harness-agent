@@ -8,6 +8,7 @@ A server-side agent engine in Rust. HTTP + SSE carries AG-UI 1.0; session histor
 - `AgentProfile` holds an LLM endpoint, model, system prompt, credential, session persistence flag and optional per-agent context overrides. `AgentProfileResolver` is the lookup interface.
 - Store implementations: SQLite, Memory and HTTP.
 - Context and output limits come from `ModelLimits`; the default is `(128K, 4K)`. Per-agent overrides can be supplied through `AgentProfile.context_config_json`.
+- LLM protocols implement the `llm::LlmClient` trait, with protocol-neutral deltas. OpenAI-compatible chat completions lives in `llm::chat`; token counting lives in `llm::token`. New protocols (e.g. Anthropic Messages) can be added beside `chat`.
 - Tool sets are built per turn by `ToolFactory`; command execution is provided by `ExecutionBackend`. There are no built-in tools. The `mcp` module exposes remote MCP servers (streamable HTTP) as local tools through `rmcp`, with an `EndpointResolver` selecting the servers for each agent.
 
 ## Endpoints

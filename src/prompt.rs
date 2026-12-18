@@ -26,8 +26,7 @@ use crate::context::{
     elide_old_tool_results, retention_start, turn_count,
 };
 use crate::error::AgentError;
-use crate::llm::LlmClient;
-use crate::llm_token::LlmTokenCounter;
+use crate::llm::{LlmClient, LlmTokenCounter};
 use crate::session::SessionRegistry;
 
 /// Result of preparing one prompt.
@@ -114,7 +113,7 @@ pub async fn build_prompt(
     cfg: &ContextConfig,
     system_prompt: &str,
     tool_tokens: usize,
-    llm: &LlmClient,
+    llm: &dyn LlmClient,
     llm_timeout: Duration,
     sessions: &SessionRegistry,
     agent_id: &str,
@@ -417,7 +416,7 @@ enum SummaryAttempt {
 async fn summarize_prefix(
     counter: &LlmTokenCounter,
     cfg: &ContextConfig,
-    llm: &LlmClient,
+    llm: &dyn LlmClient,
     llm_timeout: Duration,
     token: &CancellationToken,
     prior: &str,
@@ -464,7 +463,7 @@ enum ChunkOutcome {
 async fn summarize_chunk(
     counter: &LlmTokenCounter,
     cfg: &ContextConfig,
-    llm: &LlmClient,
+    llm: &dyn LlmClient,
     llm_timeout: Duration,
     token: &CancellationToken,
     prior: &str,
@@ -539,9 +538,9 @@ fn render_message(out: &mut String, msg: &ChatMessage) {
 mod tests {
     use super::*;
     use crate::config::AgentConfig;
-    use crate::llm_token::TokenizerKind;
+    use crate::llm::TokenizerKind;
 
-    fn test_llm() -> LlmClient {
+    fn test_llm() -> crate::llm::ChatClient {
         let cfg = AgentConfig {
             llm_base_url: "http://127.0.0.1:9/v1".into(),
             llm_api_key: String::new(),
@@ -554,7 +553,7 @@ mod tests {
             max_tool_iterations: 1,
             max_concurrent_tool_calls: crate::config::DEFAULT_MAX_CONCURRENT_TOOL_CALLS,
         };
-        LlmClient::new(&cfg)
+        crate::llm::ChatClient::new(&cfg)
     }
 
     fn test_cfg() -> ContextConfig {

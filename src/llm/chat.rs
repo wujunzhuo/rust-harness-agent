@@ -16,6 +16,7 @@ use std::sync::Arc;
 use std::task::{Context as TaskContext, Poll};
 use std::time::Duration;
 
+use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
 use futures::Stream;
 use futures::stream::{StreamExt, unfold};
@@ -28,115 +29,19 @@ use crate::config::AgentConfig;
 use crate::context::{ChatMessage, Role};
 use crate::error::AgentError;
 
-/// Absolute instant by which one LLM request must be completely finished.
-/// Created once by the caller and shared by every I/O phase in this module.
-pub type Deadline = Instant;
+use super::{Deadline, DeltaStream, FinishReason, LlmClient, LlmDelta, validate_completion};
 
 /// Fallback backoff when a retryable failure has no usable `Retry-After`.
 const RETRY_BACKOFF: Duration = Duration::from_millis(500);
 
-/// One incremental piece of a streamed assistant response.
-#[derive(Debug, Clone, PartialEq)]
-pub enum LlmDelta {
-    /// Model name reported by the provider in a response chunk.
-    Model(String),
-    /// A fragment of the model's reasoning/thinking output.
-    Reasoning(String),
-    /// A fragment of assistant text.
-    Text(String),
-    /// A new tool call started. `index` disambiguates parallel calls.
-    ToolCallStart {
-        index: usize,
-        id: String,
-        name: String,
-    },
-    /// A fragment of a tool call's JSON arguments (accumulate per `index`).
-    ToolCallArguments { index: usize, fragment: String },
-    /// The provider reported why the completion ended (`finish_reason`).
-    FinishReason(FinishReason),
-    /// Billed token counts from the provider's final `usage` chunk. Absent
-    /// when the provider does not report usage.
-    Usage {
-        prompt_tokens: u64,
-        completion_tokens: u64,
-        total_tokens: u64,
-    },
-}
-
-/// Why a chat completion stream ended, as reported by the provider in the
-/// final chunk's `finish_reason` (absent when the stream just ended at
-/// `[DONE]`/EOF without one).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum FinishReason {
-    /// The model produced a complete reply.
-    Stop,
-    /// The reply was cut off by an output token cap or the provider's length limit.
-    Length,
-    /// The model stopped to request tool calls.
-    ToolCalls,
-    /// The provider aborted the completion (content filter, backend error).
-    ContentFilter,
-    /// A provider-specific reason, kept verbatim.
-    Other(String),
-}
-
-impl FinishReason {
-    /// Parse the wire value of `finish_reason`.
-    fn from_wire(value: &str) -> Self {
-        match value {
-            "stop" => Self::Stop,
-            "length" => Self::Length,
-            "tool_calls" => Self::ToolCalls,
-            "content_filter" => Self::ContentFilter,
-            other => Self::Other(other.to_string()),
-        }
-    }
-
-    /// The wire value as reported by the provider (verbatim for `Other`).
-    pub fn as_wire(&self) -> &str {
-        match self {
-            Self::Stop => "stop",
-            Self::Length => "length",
-            Self::ToolCalls => "tool_calls",
-            Self::ContentFilter => "content_filter",
-            Self::Other(value) => value,
-        }
-    }
-}
-
-/// Validate the terminal chunk before saving a reply or acting on tool calls.
-/// Providers that send only `[DONE]`, or use a custom reason, remain supported.
-pub(crate) fn validate_completion(
-    reason: Option<&FinishReason>,
-    has_tool_calls: bool,
-) -> Result<(), AgentError> {
-    let message = match reason {
-        Some(reason @ (FinishReason::Length | FinishReason::ContentFilter)) => format!(
-            "completion ended with finish_reason={}; the answer is incomplete",
-            reason.as_wire()
-        ),
-        Some(FinishReason::Stop) if has_tool_calls => {
-            "completion ended with finish_reason=stop but included tool calls".into()
-        }
-        Some(FinishReason::ToolCalls) if !has_tool_calls => {
-            "completion ended with finish_reason=tool_calls but no tool calls were received".into()
-        }
-        _ => return Ok(()),
-    };
-    Err(AgentError::LlmProvider {
-        message,
-        status: None,
-    })
-}
-
 /// Client for one OpenAI-compatible provider.
 #[derive(Clone)]
-pub struct LlmClient {
+pub struct ChatClient {
     http: Client,
     config: AgentConfig,
 }
 
-impl LlmClient {
+impl ChatClient {
     /// Model name sent in chat-completions requests. `None` omits the field.
     pub fn model(&self) -> Option<&str> {
         self.config
@@ -178,7 +83,7 @@ impl LlmClient {
         deadline: Deadline,
         messages: Vec<ChatMessage>,
         tools: &[Value],
-    ) -> Result<Pin<Box<dyn Stream<Item = Result<LlmDelta, AgentError>> + Send>>, AgentError> {
+    ) -> Result<DeltaStream, AgentError> {
         let limit = i32::try_from(self.config.context.max_output_tokens).map_err(|_| {
             AgentError::Internal("max output tokens exceeds the supported integer range".into())
         })?;
@@ -198,7 +103,7 @@ impl LlmClient {
         messages: Vec<ChatMessage>,
         tools: &[Value],
         max_completion_tokens: Option<u32>,
-    ) -> Result<Pin<Box<dyn Stream<Item = Result<LlmDelta, AgentError>> + Send>>, AgentError> {
+    ) -> Result<DeltaStream, AgentError> {
         let messages = Arc::new(messages);
         // Only failures before the body starts streaming are safe to retry:
         // once deltas reach the client, replaying them would duplicate output.
@@ -355,6 +260,31 @@ impl LlmClient {
             });
         }
         Ok(text)
+    }
+}
+
+#[async_trait]
+impl LlmClient for ChatClient {
+    fn model(&self) -> Option<&str> {
+        ChatClient::model(self)
+    }
+
+    async fn stream_chat(
+        &self,
+        deadline: Deadline,
+        messages: Vec<ChatMessage>,
+        tools: &[Value],
+    ) -> Result<DeltaStream, AgentError> {
+        ChatClient::stream_chat(self, deadline, messages, tools).await
+    }
+
+    async fn complete(
+        &self,
+        deadline: Deadline,
+        messages: Vec<ChatMessage>,
+        max_completion_tokens: u32,
+    ) -> Result<String, AgentError> {
+        ChatClient::complete(self, deadline, messages, max_completion_tokens).await
     }
 }
 
@@ -660,7 +590,7 @@ fn deltas_from_chunk(chunk: &Value) -> Vec<LlmDelta> {
     deltas
 }
 
-/// Byte-stream state machine behind [`LlmClient::stream_chat`].
+/// Byte-stream state machine behind [`ChatClient::stream_chat`].
 ///
 /// Buffers partial SSE lines, serves one [`LlmDelta`] per poll (extra deltas
 /// from a multi-delta line are queued in `pending`), and stops at `[DONE]`,
@@ -1098,7 +1028,7 @@ mod tests {
 
     // -- deadline coverage ---------------------------------------------------
 
-    fn test_client(base_url: &str) -> LlmClient {
+    fn test_client(base_url: &str) -> ChatClient {
         let config = AgentConfig {
             llm_base_url: base_url.into(),
             llm_api_key: String::new(),
@@ -1111,7 +1041,7 @@ mod tests {
             max_tool_iterations: 1,
             max_concurrent_tool_calls: crate::config::DEFAULT_MAX_CONCURRENT_TOOL_CALLS,
         };
-        LlmClient::new(&config)
+        ChatClient::new(&config)
     }
 
     /// Serve one handler at the chat-completions path on a random port.

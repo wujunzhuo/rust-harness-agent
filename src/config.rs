@@ -11,7 +11,7 @@ use std::time::Duration;
 use serde::Deserialize;
 
 use crate::context::ContextConfig;
-use crate::llm_token::TokenizerKind;
+use crate::llm::TokenizerKind;
 
 /// Built-in system prompt for agents that do not set one.
 pub const DEFAULT_SYSTEM_PROMPT: &str = "You are a general-purpose agent running on a server. Use the tools available to you when appropriate, and verify your work as you go. Workspaces provided by tools may be temporary. Be concise.";

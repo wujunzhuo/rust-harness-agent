@@ -31,7 +31,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::context::{ChatMessage, INTERRUPTED_TURN_NOTICE, Role, SummaryCheckpoint};
-use crate::llm_token::TokenizerKind;
+use crate::llm::TokenizerKind;
 use crate::store::{
     MemorySessionStore, MessageData, MessageKind, SessionMeta, SessionStore, SqliteStore,
     StoreError, StoredMessage, now_millis,

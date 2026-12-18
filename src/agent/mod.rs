@@ -18,7 +18,7 @@ use crate::agent_profile::AgentProfileResolver;
 use crate::auth::{AuthContext, TokenVerifier};
 use crate::config::{AgentConfig, ServerLimits};
 use crate::execution::{ExecutionBackend, SubprocessBackend};
-use crate::llm::LlmClient;
+use crate::llm::{LlmClient, chat::ChatClient};
 use crate::model_limits::{DefaultModelLimits, ModelLimits};
 use crate::session::{SessionCloseHook, SessionRegistry};
 use crate::store::{MemorySessionStore, SessionStore};
@@ -174,7 +174,7 @@ impl ServerCtx {
 #[derive(Clone)]
 pub struct AgentState {
     /// LLM provider client for this agent.
-    pub llm: LlmClient,
+    pub llm: Arc<dyn LlmClient>,
     /// This agent's runtime configuration.
     pub config: Arc<AgentConfig>,
 }
@@ -224,7 +224,7 @@ impl BoundApp {
             subject_id: auth.subject_id.clone(),
             auth: auth.clone(),
             state: AgentState {
-                llm: LlmClient::new(&config),
+                llm: Arc::new(ChatClient::new(&config)),
                 config,
             },
             tools: Arc::new(registry),

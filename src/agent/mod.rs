@@ -2,11 +2,6 @@
 //!
 //! [`BoundApp`] carries the verified identity and per-agent state for one turn.
 //! It is built from an authenticated [`AuthContext`] and a loaded [`LoadedAgent`].
-//!
-//! Standalone-demo helpers live in the gated `demo` submodule.
-
-#[cfg(feature = "demo")]
-mod demo;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -55,14 +50,10 @@ pub struct ServerCtx {
     /// Context/output limits per model. A lookup table can be supplied;
     /// the default is a conservative 128K/4K.
     pub model_limits: Arc<dyn ModelLimits>,
-    /// Verifies access tokens presented by clients. A public key can be used;
-    /// the standalone demo uses HMAC with a shared secret.
+    /// Verifies access tokens presented by clients (public key or HMAC).
     pub verifier: Arc<dyn TokenVerifier>,
     /// Optional best-effort cleanup invoked by `POST /v1/turn/close`.
     pub session_close_hook: Option<SessionCloseHook>,
-    /// Standalone-demo state, compiled only with the `demo` feature.
-    #[cfg(feature = "demo")]
-    pub demo: demo::DemoState,
 }
 
 impl ServerCtx {
@@ -99,8 +90,6 @@ impl ServerCtx {
             sessions: SessionRegistry::with_stores(sessions, memory_sessions),
             limits,
             store,
-            #[cfg(feature = "demo")]
-            demo: demo::DemoState::new(),
             tools: Arc::new(EmptyToolFactory),
             tool_metadata: Arc::new(|_| Map::new()),
             tool_semaphores: Arc::new(Mutex::new(HashMap::new())),

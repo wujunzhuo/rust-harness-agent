@@ -121,7 +121,7 @@ impl SessionRegistry {
         Self::with_store(SqliteStore::memory())
     }
 
-    /// Use a specific default store backend (used by `ServerCtx::open`).
+    /// Use a specific default store backend.
     pub fn with_store(store: Arc<dyn SessionStore>) -> Self {
         Self::with_stores(store, Arc::new(MemorySessionStore::new()))
     }

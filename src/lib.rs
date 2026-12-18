@@ -7,8 +7,6 @@
 pub mod agent;
 pub mod agent_config;
 pub mod agent_profile;
-#[cfg(feature = "demo")]
-pub mod api;
 pub mod auth;
 pub mod config;
 pub mod context;

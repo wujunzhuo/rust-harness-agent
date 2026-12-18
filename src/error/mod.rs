@@ -6,7 +6,6 @@
 
 pub mod agent;
 pub mod auth;
-pub mod config;
 pub mod http;
 pub mod mcp;
 pub mod profile;
@@ -16,7 +15,6 @@ pub mod tool;
 
 pub use agent::AgentError;
 pub use auth::AuthError;
-pub use config::ConfigError;
 pub use mcp::{EndpointValidationError, McpError};
 pub use profile::ProfileError;
 pub use session::{SessionCloseError, SessionError};

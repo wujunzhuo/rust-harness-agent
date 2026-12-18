@@ -1,7 +1,4 @@
-//! HMAC access tokens for the standalone demo only.
-//!
-//! Compiled only with the `demo` feature, so a build without it does not
-//! compile any signing key or HMAC code at all.
+//! HMAC access tokens for the standalone web demo.
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -9,14 +6,8 @@ use jsonwebtoken::{
     Algorithm, DecodingKey, EncodingKey, Header, TokenData, Validation, decode, encode,
 };
 
-use crate::error::AuthError;
-
-use super::{
-    AccessTokenClaims, IssuedAccessToken, TokenVerifier, map_decode_error, validate_secret,
-};
-
-/// Secret used by the standalone demo's in-memory `ServerCtx`.
-pub const DEV_JWT_SECRET: &str = "harness-agent-dev-only-jwt-secret-0123456789";
+use harness_agent::auth::{AccessTokenClaims, IssuedAccessToken, TokenVerifier, validate_secret};
+use harness_agent::error::AuthError;
 
 fn now_secs() -> i64 {
     SystemTime::now()
@@ -36,8 +27,6 @@ fn decoding_key(secret: &str) -> Result<DecodingKey, AuthError> {
 }
 
 /// Issue a long-lived access token for `(agent_id, subject)`.
-/// Only compiled for the standalone demo; other tokens come from the
-/// configured issuer.
 pub fn issue_access_token(
     secret: &str,
     ttl: Duration,
@@ -73,7 +62,7 @@ fn verification(secret: &str) -> Result<(DecodingKey, Validation), AuthError> {
     Ok((decoding_key(secret)?, validation))
 }
 
-/// Verify an HMAC access token issued by the standalone demo.
+/// Verify an HMAC access token issued by the standalone web demo.
 pub fn verify_access_token(
     secret: &str,
     access_token: &str,
@@ -87,10 +76,21 @@ pub fn verify_access_token(
     Ok(claims)
 }
 
-/// HS256 verifier for the standalone demo and tests.
-///
-/// This is the only verifier that can also issue tokens. Other setups should
-/// use [`super::AsymmetricVerifier`] so the agent never holds a signing key.
+fn map_decode_error(err: &jsonwebtoken::errors::Error) -> AuthError {
+    use jsonwebtoken::errors::ErrorKind::*;
+    match err.kind() {
+        ExpiredSignature => AuthError::Expired,
+        InvalidToken
+        | InvalidAlgorithm
+        | UnsupportedAlgorithm
+        | MissingRequiredClaim(_)
+        | InvalidClaimFormat(_) => AuthError::Malformed,
+        InvalidSignature => AuthError::InvalidSignature,
+        _ => AuthError::Malformed,
+    }
+}
+
+/// HS256 verifier for the web demo: it holds the shared signing secret.
 #[derive(Clone)]
 pub struct HmacVerifier {
     secret: String,
@@ -101,16 +101,6 @@ impl HmacVerifier {
         Self {
             secret: secret.into(),
         }
-    }
-
-    /// Issue a token signed by this verifier (demo and tests).
-    pub fn issue(
-        &self,
-        ttl: Duration,
-        agent_id: &str,
-        subject: &str,
-    ) -> Result<IssuedAccessToken, AuthError> {
-        issue_access_token(&self.secret, ttl, agent_id, subject)
     }
 }
 

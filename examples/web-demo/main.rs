@@ -5,6 +5,10 @@
 //! with the session TTL. The browser keeps the JWT in sessionStorage; closing
 //! the tab drops it.
 
+mod api;
+mod auth;
+mod config;
+
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -25,14 +29,17 @@ use uuid::Uuid;
 
 use harness_agent::agent::ServerCtx;
 use harness_agent::agent_profile::{AgentProfile, AgentProfileResolver};
-use harness_agent::auth::{AuthContext, HmacVerifier, issue_access_token, verify_access_token};
-use harness_agent::config::{ServerConfig, ServerLimits};
+use harness_agent::auth::AuthContext;
+use harness_agent::config::ServerLimits;
 use harness_agent::error::{EndpointValidationError, McpError};
 use harness_agent::server::build_router;
 use harness_agent::store::{MemorySessionStore, Result as StoreResult, SessionStore};
 use harness_agent::tool::mcp::{EndpointResolver, McpEndpoint, McpToolFactory};
 use harness_agent::tool::{AgentBinding, ToolFactory};
 use harness_agent::turn_http::{TurnHttpState, router as turn_router};
+
+use crate::auth::{HmacVerifier, issue_access_token, verify_access_token};
+use crate::config::ServerConfig;
 
 /// Profiles created at login, kept only until their TTL expires.
 /// Each agent also owns the MCP servers it configured in the browser.
@@ -398,7 +405,7 @@ async fn set_mcp(
 }
 
 async fn index() -> Html<&'static str> {
-    Html(include_str!("../../web/index.html"))
+    Html(include_str!("web/index.html"))
 }
 
 async fn vendor() -> Response {
@@ -408,7 +415,7 @@ async fn vendor() -> Response {
             header::CONTENT_TYPE,
             HeaderValue::from_static("application/javascript"),
         )],
-        include_str!("../../web/vendor/markdown-it.min.js"),
+        include_str!("web/vendor/markdown-it.min.js"),
     )
         .into_response()
 }
@@ -420,7 +427,7 @@ async fn stylesheet() -> Response {
             header::CONTENT_TYPE,
             HeaderValue::from_static("text/css; charset=utf-8"),
         )],
-        include_str!("../../web/style.css"),
+        include_str!("web/style.css"),
     )
         .into_response()
 }
@@ -469,6 +476,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Arc::new(HmacVerifier::new(config.jwt_secret.clone())),
     )
     .with_tool_factory(tool_factory);
+    let api_state = api::ApiState::from_ctx(&ctx);
     let state = DemoState {
         profiles,
         jwt_secret: config.jwt_secret,
@@ -478,6 +486,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let app = Router::new()
         .merge(build_router(ctx.clone()))
         .merge(turn_router(TurnHttpState { ctx }))
+        .merge(api::router(api_state))
         .merge(demo_router(state))
         .layer(CorsLayer::permissive());
     let bind = config.bind_addr;

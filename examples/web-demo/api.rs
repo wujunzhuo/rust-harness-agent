@@ -1,7 +1,6 @@
-//! Business REST API mounted under `/api/`.
-//!
+//! Demo REST API mounted under `/api/`.
+
 use std::sync::Arc;
-use std::time::Duration;
 
 use axum::Json;
 use axum::Router;
@@ -11,47 +10,32 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use serde::Serialize;
 
-use crate::agent::ServerCtx;
-use crate::agent_config::load_by_id;
-use crate::agent_profile::{AgentProfile, AgentProfileResolver};
-use crate::auth::{AuthContext, TokenVerifier};
-use crate::config::ServerLimits;
-use crate::error::http::{agent_error, error};
-use crate::model_limits::DefaultModelLimits;
+use harness_agent::agent::ServerCtx;
+use harness_agent::agent_config::load_by_id;
+use harness_agent::agent_profile::AgentProfileResolver;
+use harness_agent::auth::{AuthContext, TokenVerifier};
+use harness_agent::config::ServerLimits;
+use harness_agent::error::http::{agent_error, error};
+use harness_agent::model_limits::DefaultModelLimits;
 
 #[derive(Clone)]
 pub struct ApiState {
     /// Profile lookup for already verified tokens.
     pub store: Arc<dyn AgentProfileResolver>,
-    /// Profile carried from `ServerCtx`.
-    pub profile: AgentProfile,
     /// Verifies access tokens on every REST request.
     pub verifier: Arc<dyn TokenVerifier>,
-    /// Demo HMAC secret carried from `ServerCtx`.
-    pub signing_secret: Option<String>,
-    /// Demo JWT lifetime carried from `ServerCtx`.
-    pub jwt_ttl: Duration,
-    /// Shared HTTP client carried from `ServerCtx`.
-    pub http: reqwest::Client,
 }
 
 impl ApiState {
-    /// Build the REST state from a server context, using the same agent
-    /// resolver and token verifier as the turn endpoint.
-    pub fn from_ctx(ctx: &ServerCtx, http: reqwest::Client) -> Self {
+    pub fn from_ctx(ctx: &ServerCtx) -> Self {
         Self {
             store: ctx.store.clone(),
-            profile: ctx.demo.profile.clone(),
             verifier: ctx.verifier.clone(),
-            signing_secret: ctx.demo.signing_secret.clone(),
-            jwt_ttl: ctx.demo.jwt_ttl,
-            http,
         }
     }
 }
 
-/// Build the `/api/*` router. `server::serve` merges it when the `demo`
-/// feature is enabled.
+/// Build the `/api/*` router.
 pub fn router(state: ApiState) -> Router {
     Router::new()
         .route("/api/agent", get(agent_info))

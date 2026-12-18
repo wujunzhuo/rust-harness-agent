@@ -4,19 +4,14 @@
 //! chosen by the token issuer and carried in the JWT's standard `sub`
 //! claim. Rust only verifies the token and uses `sub` / `agent_id` as namespace
 //! keys. [`AsymmetricVerifier`] verifies tokens with a public key,
-//! so the agent holds no signing key. HMAC issuance lives in the gated `demo`
-//! submodule.
+//! so the agent holds no signing key. Token issuance is external; the
+//! `web-demo` example implements HMAC issuance/verification on top of these
+//! primitives.
 
 use jsonwebtoken::{Algorithm, DecodingKey, TokenData, Validation, decode};
 use serde::{Deserialize, Serialize};
 
 use crate::error::AuthError;
-
-/// HMAC issuance and verification, used only by the standalone demo.
-#[cfg(feature = "demo")]
-mod demo;
-#[cfg(feature = "demo")]
-pub use demo::{DEV_JWT_SECRET, HmacVerifier, issue_access_token, verify_access_token};
 
 /// Minimum length of the configured signing secret. Short secrets make an
 /// offline brute force of the HMAC key practical.
@@ -95,8 +90,8 @@ fn map_decode_error(err: &jsonwebtoken::errors::Error) -> AuthError {
 ///
 /// The engine never decides who the users are: it only verifies the
 /// token and uses `agent_id` / `sub` as namespace keys. External issuers
-/// use [`AsymmetricVerifier`] with a configured public key; the
-/// standalone demo and tests use [`HmacVerifier`].
+/// use [`AsymmetricVerifier`] with a configured public key; the `web-demo`
+/// example implements an HMAC verifier on top of these types.
 pub trait TokenVerifier: Send + Sync {
     fn verify(&self, access_token: &str) -> Result<AccessTokenClaims, AuthError>;
 }

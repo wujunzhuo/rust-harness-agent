@@ -14,7 +14,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use ag_ui::{Event, SseFormatter, TextMessageRole};
+use ag_ui::{Event, RunFinishedEvent, RunOutcome, SseFormatter, TextMessageRole, TokenUsage};
 use axum::Router;
 use axum::body::Body;
 use axum::extract::State;
@@ -23,7 +23,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use bytes::Bytes;
 use futures::stream::unfold;
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
@@ -130,8 +130,12 @@ fn last_user_prompt_values(messages: &[Value]) -> (String, Vec<ImageRef>) {
 /// counterpart (e.g. a tool call with an empty name).
 fn event_line(event: TurnEvent) -> Option<Event> {
     match event {
-        TurnEvent::Message { text } => Some(Event::text_message_content(MESSAGE_ID, text)),
-        TurnEvent::Thought { text } => Some(Event::reasoning_message_content(REASONING_ID, text)),
+        TurnEvent::MessageStart { id } => Some(Event::text_message_start(id, TextMessageRole::Assistant)),
+        TurnEvent::Message { id, text } => Some(Event::text_message_content(id, text)),
+        TurnEvent::MessageEnd { id } => Some(Event::text_message_end(id)),
+        TurnEvent::ThoughtStart { id } => Some(Event::reasoning_message_start(id)),
+        TurnEvent::Thought { id, text } => Some(Event::reasoning_message_content(id, text)),
+        TurnEvent::ThoughtEnd { id } => Some(Event::reasoning_message_end(id)),
         TurnEvent::ToolCall {
             id,
             name,
@@ -146,13 +150,12 @@ fn event_line(event: TurnEvent) -> Option<Event> {
         }
         TurnEvent::ToolResult { id, result, error } => {
             let content = result.or(error).unwrap_or_default();
-            Some(Event::tool_call_result(MESSAGE_ID, id, content))
+            Some(Event::tool_call_result(TOOL_RESULT_MESSAGE_ID, id, content))
         }
     }
 }
 
-const MESSAGE_ID: &str = "assistant";
-const REASONING_ID: &str = "reasoning";
+const TOOL_RESULT_MESSAGE_ID: &str = "assistant";
 
 /// Cancel the in-progress turn for a session. The slot stays occupied until
 /// the turn task observes the cancellation, so a later send can start cleanly.
@@ -311,6 +314,16 @@ async fn turn(State(state): State<TurnHttpState>, headers: HeaderMap, body: Byte
         Ok(bound) => bound,
         Err(err) => return tools_error(&err),
     };
+    tracing::info!(
+        agent_id = %agent_id,
+        subject = %subject,
+        session_id = %session_id,
+        run_id = %run_id,
+        prompt_chars = prompt.chars().count(),
+        images = images.len(),
+        tools = bound.tools.openai_specs().len(),
+        "turn request"
+    );
 
     let formatter = Arc::new(SseFormatter::new());
     let encode_event = |formatter: &SseFormatter, event: &Event| -> Option<Bytes> {
@@ -330,15 +343,6 @@ async fn turn(State(state): State<TurnHttpState>, headers: HeaderMap, body: Byte
         &formatter,
         &Event::run_started(session_id.clone(), run_id.clone()),
     ) {
-        let _ = tx.send(line);
-    }
-    if let Some(line) = encode_event(
-        &formatter,
-        &Event::text_message_start(MESSAGE_ID, TextMessageRole::Assistant),
-    ) {
-        let _ = tx.send(line);
-    }
-    if let Some(line) = encode_event(&formatter, &Event::reasoning_message_start(REASONING_ID)) {
         let _ = tx.send(line);
     }
 
@@ -391,16 +395,38 @@ async fn turn(State(state): State<TurnHttpState>, headers: HeaderMap, body: Byte
             .sessions
             .end_turn(&run_agent, &run_sub, &run_sid, &turn_handle)
             .await;
-        if let Some(line) = encode_event(&formatter, &Event::text_message_end(MESSAGE_ID)) {
-            let _ = final_tx.send(line);
-        }
-        if let Some(line) = encode_event(&formatter, &Event::reasoning_message_end(REASONING_ID)) {
-            let _ = final_tx.send(line);
-        }
+        let fallback_model = bound.state.llm.model().map(str::to_string);
         let finished = match result {
-            Ok(_) => Event::run_finished_success(run_sid.clone(), run_rid.clone()),
+            Ok(turn) => {
+                tracing::info!(
+                    session_id = %run_sid,
+                    outcome = ?turn.outcome,
+                    usage = ?turn.usage,
+                    "turn finished"
+                );
+                let model = turn
+                    .usage
+                    .as_ref()
+                    .and_then(|usage| usage.model.clone())
+                    .or(fallback_model);
+                let mut finished = RunFinishedEvent::new(run_sid.clone(), run_rid.clone())
+                    .with_outcome(RunOutcome::Success);
+                if let Some(model) = &model {
+                    finished = finished.with_result(json!({ "model": model }));
+                }
+                if let Some(usage) = turn.usage {
+                    finished = finished.with_usage(vec![TokenUsage {
+                        model: usage.model.or(model),
+                        input_tokens: Some(usage.input_tokens),
+                        output_tokens: Some(usage.output_tokens),
+                        total_tokens: Some(usage.total_tokens),
+                        ..TokenUsage::default()
+                    }]);
+                }
+                finished.into()
+            }
             Err(err) => {
-                tracing::error!(err = %err, "turn failed");
+                tracing::error!(err = %err, session_id = %run_sid, "turn failed");
                 Event::run_error(err.to_string())
             }
         };
@@ -436,14 +462,31 @@ mod tests {
 
     #[test]
     fn turn_events_map_to_ag_ui_events() {
-        let message = event_line(TurnEvent::Message { text: "hi".into() }).unwrap();
+        let start = event_line(TurnEvent::MessageStart { id: "m1".into() }).unwrap();
+        assert_eq!(start.event_type(), ag_ui::EventType::TextMessageStart);
+
+        let message =
+            event_line(TurnEvent::Message { id: "m1".into(), text: "hi".into() }).unwrap();
         assert!(matches!(message, Event::TextMessageContent(_)));
         assert_eq!(message.event_type(), ag_ui::EventType::TextMessageContent);
 
-        let thought = event_line(TurnEvent::Thought { text: "why".into() }).unwrap();
+        let thought_start = event_line(TurnEvent::ThoughtStart { id: "r1".into() }).unwrap();
+        assert_eq!(
+            thought_start.event_type(),
+            ag_ui::EventType::ReasoningMessageStart
+        );
+
+        let thought =
+            event_line(TurnEvent::Thought { id: "r1".into(), text: "why".into() }).unwrap();
         assert_eq!(
             thought.event_type(),
             ag_ui::EventType::ReasoningMessageContent
+        );
+
+        let thought_end = event_line(TurnEvent::ThoughtEnd { id: "r1".into() }).unwrap();
+        assert_eq!(
+            thought_end.event_type(),
+            ag_ui::EventType::ReasoningMessageEnd
         );
 
         let call = event_line(TurnEvent::ToolCall {

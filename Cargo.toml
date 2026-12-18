@@ -9,7 +9,7 @@ license = "Apache-2.0"
 # The standalone demo's REST API and HMAC token issuance.
 # Library users can build with `default-features = false` to exclude these.
 default = ["demo"]
-demo = []
+demo = ["dep:tracing-subscriber"]
 
 [[bin]]
 name = "web-demo"
@@ -17,16 +17,12 @@ path = "src/bin/web-demo.rs"
 required-features = ["demo"]
 
 [dependencies]
-# Async trait objects for the Tool trait (object-safe async fn).
 async-trait = "0.1"
-# AG-UI 1.0 protocol types and SSE framing.
 ag-ui = "1.0"
 axum = "0.8"
-# Permissive CORS so browsers can call the SSE endpoint directly.
-tower-http = { version = "0.6", features = ["cors"] }
+tower-http = { version = "0.7", features = ["cors"] }
 bytes = "1"
 futures = "0.3"
-# OpenAI-compatible chat completions client (SSE streaming).
 reqwest = { version = "0.13", default-features = false, features = [
     "rustls",
     "json",
@@ -34,9 +30,7 @@ reqwest = { version = "0.13", default-features = false, features = [
 ] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-# Single YAML config file for process settings (apps live in SQLite). Parses JSON too.
 serde_yaml_ng = "0.10"
-# Session persistence: one SQLite file, owned by a dedicated storage thread.
 rusqlite = { version = "0.44", features = ["bundled"] }
 thiserror = "2"
 tokio = { version = "1", features = [
@@ -46,25 +40,20 @@ tokio = { version = "1", features = [
     "sync",
     "time",
     "signal",
-    # bash tool subprocess execution
     "process",
     "io-util",
 ] }
 tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"], optional = true }
 uuid = { version = "1", features = ["v7"] }
-# Provides tokio_util::sync::CancellationToken used to interrupt in-flight turns.
 tokio-util = "0.7"
 libc = "0.2"
-# Per-call temporary workspaces for the subprocess execution backend.
 tempfile = "3"
-# Exact BPE token counting for context budgeting (OpenAI-compatible encodings).
 tiktoken-rs = "0.12"
 jsonwebtoken = { version = "12.0.0", default-features = false, features = [
     "aws_lc_rs",
     "use_pem",
 ] }
-# Official MCP SDK. Client + streamable HTTP transport only; rmcp handles the
-# JSON-RPC lifecycle and maps our tools onto any MCP-compliant service.
 rmcp = { version = "3.13", default-features = false, features = [
     "client",
     "transport-streamable-http-client-reqwest",
@@ -72,7 +61,4 @@ rmcp = { version = "3.13", default-features = false, features = [
 ] }
 
 [dev-dependencies]
-# Serializes the timing-sensitive end-to-end tests in tests/ws_flow.rs, which
-# each spin up a real mock LLM + AG-UI server; running them in parallel causes
-# CPU contention that makes a few of them flaky.
 serial_test = "4"

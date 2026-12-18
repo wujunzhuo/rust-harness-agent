@@ -193,7 +193,7 @@ pub async fn run_turn(
     // Tool definitions count against the model window too.
     let tool_tokens = counter.count(&serde_json::to_string(&tool_specs).unwrap_or_default());
 
-    for _iteration in 0..bound.state.config.max_tool_iterations {
+    for iteration in 0..bound.state.config.max_tool_iterations {
         if token.is_cancelled() {
             return Ok(TurnOutcome::Cancelled.into());
         }
@@ -232,12 +232,26 @@ pub async fn run_turn(
                     // The stored history was unbalanced by a crash. Tell the
                     // client in-band; the in-memory marker only aligns the
                     // prompt and is never written back.
-                    send_chunk(notify, crate::context::INTERRUPTED_TURN_NOTICE);
+                    let id = format!("notice-{iteration}");
+                    notify(TurnEvent::MessageStart { id: id.clone() });
+                    notify(TurnEvent::Message {
+                        id: id.clone(),
+                        text: crate::context::INTERRUPTED_TURN_NOTICE.to_string(),
+                    });
+                    notify(TurnEvent::MessageEnd { id });
                 }
                 messages
             }
             Prepared::Cancelled => return Ok(TurnOutcome::Cancelled.into()),
         };
+
+        tracing::debug!(
+            session_id = %session_id,
+            iteration,
+            messages = llm_messages.len(),
+            tools = tool_specs.len(),
+            "calling LLM"
+        );
 
         // One absolute deadline for this LLM call: it starts before `send()`
         // and is carried through headers and the whole stream, so a slow
@@ -259,6 +273,12 @@ pub async fn run_turn(
         let mut tool_calls: BTreeMap<usize, PartialToolCall> = BTreeMap::new();
         // Why the provider ended this completion, if it reported one.
         let mut finish_reason = None;
+        // Each LLM round owns its own visible message and reasoning blocks so
+        // tool loops do not merge every round into one card.
+        let mut thought_seq = 0usize;
+        let mut message_seq = 0usize;
+        let mut thought_id: Option<String> = None;
+        let mut message_id: Option<String> = None;
 
         let stream_end = loop {
             tokio::select! {
@@ -282,13 +302,42 @@ pub async fn run_turn(
                             totals.2 = totals.2.saturating_add(total_tokens);
                         }
                         LlmDelta::Reasoning(text) => {
-                            send_thought_chunk(notify, &text);
+                            if let Some(id) = message_id.take() {
+                                notify(TurnEvent::MessageEnd { id });
+                            }
+                            if thought_id.is_none() {
+                                thought_seq += 1;
+                                let id = format!("reasoning-{iteration}-{thought_seq}");
+                                notify(TurnEvent::ThoughtStart { id: id.clone() });
+                                thought_id = Some(id);
+                            }
+                            let id = thought_id.clone().unwrap_or_default();
+                            notify(TurnEvent::Thought {
+                                id,
+                                text,
+                            });
                         }
                         LlmDelta::Text(text) => {
+                            if let Some(id) = thought_id.take() {
+                                notify(TurnEvent::ThoughtEnd { id });
+                            }
+                            if message_id.is_none() {
+                                message_seq += 1;
+                                let id = format!("assistant-{iteration}-{message_seq}");
+                                notify(TurnEvent::MessageStart { id: id.clone() });
+                                message_id = Some(id);
+                            }
+                            let id = message_id.clone().unwrap_or_default();
                             content.push_str(&text);
-                            send_chunk(notify, &text);
+                            notify(TurnEvent::Message { id, text });
                         }
                         LlmDelta::ToolCallStart { index, id, name } => {
+                            if let Some(thought) = thought_id.take() {
+                                notify(TurnEvent::ThoughtEnd { id: thought });
+                            }
+                            if let Some(message) = message_id.take() {
+                                notify(TurnEvent::MessageEnd { id: message });
+                            }
                             if index >= MAX_TOOL_CALLS_PER_RESPONSE {
                                 break StreamEnd::Failed(AgentError::LlmProvider {
                                     message: format!("provider requested too many tool calls (limit {MAX_TOOL_CALLS_PER_RESPONSE})"),
@@ -299,6 +348,9 @@ pub async fn run_turn(
                             merge_tool_call_start(call, id, name);
                         }
                         LlmDelta::ToolCallArguments { index, fragment } => {
+                            if let Some(thought) = thought_id.take() {
+                                notify(TurnEvent::ThoughtEnd { id: thought });
+                            }
                             if index >= MAX_TOOL_CALLS_PER_RESPONSE {
                                 break StreamEnd::Failed(AgentError::LlmProvider {
                                     message: format!("provider requested too many tool calls (limit {MAX_TOOL_CALLS_PER_RESPONSE})"),
@@ -318,6 +370,12 @@ pub async fn run_turn(
                 },
             }
         };
+        if let Some(id) = thought_id.take() {
+            notify(TurnEvent::ThoughtEnd { id });
+        }
+        if let Some(id) = message_id.take() {
+            notify(TurnEvent::MessageEnd { id });
+        }
 
         match stream_end {
             StreamEnd::Cancelled => return Ok(TurnOutcome::Cancelled.into()),
@@ -334,6 +392,14 @@ pub async fn run_turn(
         if token.is_cancelled() {
             return Ok(TurnOutcome::Cancelled.into());
         }
+        tracing::debug!(
+            session_id = %session_id,
+            iteration,
+            finish_reason = ?finish_reason,
+            tool_calls = tool_calls.len(),
+            reply_chars = content.chars().count(),
+            "LLM response complete"
+        );
         validate_completion(finish_reason.as_ref(), !tool_calls.is_empty())?;
         if tool_calls.is_empty() {
             sessions
@@ -352,7 +418,7 @@ pub async fn run_turn(
             return Ok(turn_result(
                 TurnOutcome::EndTurn,
                 usage_totals,
-                reported_model,
+                reported_model.or_else(|| request_model.clone()),
             ));
         }
 
@@ -375,6 +441,12 @@ pub async fn run_turn(
         // Calls run in parallel up to the agent-wide semaphore limit. The same
         // absolute deadline covers queueing and execution, and cancellation
         // stops them cooperatively.
+        tracing::info!(
+            session_id = %session_id,
+            calls = calls.len(),
+            tools = ?calls.iter().map(|call| call.name.as_str()).collect::<Vec<_>>(),
+            "executing tool calls"
+        );
         let tool_deadline = turn_deadline.min(Instant::now() + bound.state.config.tool_timeout);
         let outcomes =
             run_tool_calls(notify, &ctx, &session_id, &calls, &token, tool_deadline).await;
@@ -407,7 +479,7 @@ pub async fn run_turn(
     Ok(turn_result(
         TurnOutcome::MaxTurnRequests,
         usage_totals,
-        reported_model,
+        reported_model.or_else(|| request_model.clone()),
     ))
 }
 
@@ -430,15 +502,37 @@ async fn run_tool_calls(
     token: &CancellationToken,
     deadline: Instant,
 ) -> Vec<Result<ToolResult, String>> {
+    let session_label = session_id.to_string();
     for call in calls {
+        tracing::info!(
+            session_id = %session_label,
+            call_id = %call.id,
+            tool = %call.name,
+            "tool call started"
+        );
         send_tool_call_started(notify, call);
     }
 
     // The callback owns clones of the connection handle and session id, and
     // is cloned into each parallel task — no `Sync` bound needed.
     let notify_cx = notify.clone();
-    let _ = session_id;
     let on_result = move |call: &ToolCallRequest, result: &Result<ToolResult, String>| {
+        match result {
+            Ok(result) => tracing::info!(
+                session_id = %session_label,
+                call_id = %call.id,
+                tool = %call.name,
+                output_chars = result.text.chars().count(),
+                "tool call finished"
+            ),
+            Err(err) => tracing::warn!(
+                session_id = %session_label,
+                call_id = %call.id,
+                tool = %call.name,
+                err = %err,
+                "tool call failed"
+            ),
+        }
         send_tool_call_finished(&notify_cx, call, result);
     };
     execute_tool_calls(agent, calls, token, deadline, on_result).await
@@ -557,20 +651,6 @@ fn send_tool_call_finished(
         id: call.id.clone(),
         result: result_text,
         error: error_text,
-    });
-}
-
-/// Send one `agent_message_chunk` update.
-fn send_chunk(notify: &TurnNotifier, text: &str) {
-    notify(TurnEvent::Message {
-        text: text.to_string(),
-    });
-}
-
-/// Send one `agent_thought_chunk` update (model reasoning, not final answer).
-fn send_thought_chunk(notify: &TurnNotifier, text: &str) {
-    notify(TurnEvent::Thought {
-        text: text.to_string(),
     });
 }
 

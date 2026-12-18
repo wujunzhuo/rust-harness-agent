@@ -243,9 +243,17 @@ impl LlmClient {
         max_completion_tokens: Option<u32>,
     ) -> Result<reqwest::Response, (AgentError, Option<Duration>)> {
         let body = PromptBody::new(self.model(), messages, tools, max_completion_tokens);
+        let url = self.config.chat_completions_url();
+        tracing::debug!(
+            model = self.model().unwrap_or("<provider-default>"),
+            messages = body.messages.len(),
+            tools = tools.len(),
+            url = %url,
+            "sending chat completion request"
+        );
         let mut request = self
             .http
-            .post(self.config.chat_completions_url())
+            .post(&url)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .header(reqwest::header::ACCEPT, "text/event-stream")
             .body(reqwest::Body::wrap_stream(body));
@@ -265,6 +273,11 @@ impl LlmClient {
             Err(_) => return Err((AgentError::Timeout, None)),
         };
         let status = response.status();
+        tracing::debug!(
+            status = %status,
+            model = ?self.model(),
+            "LLM response received"
+        );
 
         if status == StatusCode::TOO_MANY_REQUESTS {
             let retry_after_ms = response
@@ -281,6 +294,11 @@ impl LlmClient {
         }
 
         if !status.is_success() {
+            tracing::warn!(
+                status = %status,
+                model = ?self.model(),
+                "LLM request failed"
+            );
             // Error bodies are untrusted too: the status is already known, so
             // a stalled body must not keep the request alive past `deadline`.
             let detail = match tokio::time::timeout_at(deadline, response.text()).await {
@@ -590,15 +608,18 @@ fn deltas_from_chunk(chunk: &Value) -> Vec<LlmDelta> {
         };
         // Reasoning fields differ between OpenAI-compatible providers:
         // DeepSeek/Qwen/vLLM use `reasoning_content`, OpenRouter uses
-        // `reasoning`, some proxies use `thinking`.
-        let reasoning = delta
-            .get("reasoning_content")
-            .and_then(Value::as_str)
-            .or_else(|| delta.get("reasoning").and_then(Value::as_str))
-            .or_else(|| delta.get("thinking").and_then(Value::as_str));
-        if let Some(text) = reasoning
-            && !text.is_empty()
-        {
+        // `reasoning`, some proxies use `thinking`. Skip empty strings so a
+        // provider padding `reasoning_content: ""` does not shadow another
+        // field carrying the real reasoning text.
+        let reasoning = ["reasoning_content", "reasoning", "thinking"]
+            .into_iter()
+            .find_map(|key| {
+                delta
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .filter(|text| !text.is_empty())
+            });
+        if let Some(text) = reasoning {
             deltas.push(LlmDelta::Reasoning(text.to_string()));
         }
         if let Some(text) = delta.get("content").and_then(Value::as_str)
@@ -835,6 +856,12 @@ mod tests {
         // Empty reasoning is ignored.
         let chunk = json!({"choices": [{"delta": {"reasoning_content": ""}}]});
         assert!(deltas_from_chunk(&chunk).is_empty());
+        // An empty field must not shadow the real reasoning in another field.
+        let chunk = json!({"choices": [{"delta": {"reasoning_content": "", "reasoning": "actual"}}]});
+        assert_eq!(
+            deltas_from_chunk(&chunk),
+            vec![LlmDelta::Reasoning("actual".into())]
+        );
     }
 
     #[test]

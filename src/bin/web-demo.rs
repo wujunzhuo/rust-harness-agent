@@ -24,10 +24,12 @@ use uuid::Uuid;
 use harness_agent::agent::ServerCtx;
 use harness_agent::agent_profile::{AgentProfile, AgentProfileResolver};
 use harness_agent::auth::{AuthContext, HmacVerifier, issue_access_token, verify_access_token};
+use harness_agent::builtin::BuiltinToolFactory;
 use harness_agent::config::{ServerConfig, ServerLimits};
 use harness_agent::mcp::{McpToolFactory, StaticEndpoints};
 use harness_agent::server::build_router;
 use harness_agent::store::{MemorySessionStore, Result as StoreResult, SessionStore};
+use harness_agent::tool::ToolFactory;
 use harness_agent::turn_http::{TurnHttpState, router as turn_router};
 
 /// Profiles created at login, kept only until their TTL expires.
@@ -102,9 +104,11 @@ struct LoginRequest {
 async fn login(State(state): State<DemoState>, Json(input): Json<LoginRequest>) -> Response {
     let base_url = input.llm_base_url.trim().trim_end_matches('/');
     if base_url.is_empty() || input.llm_api_key.trim().is_empty() || input.sub.trim().is_empty() {
+        tracing::warn!("rejected login request: missing base URL, API key or subject");
         return error(StatusCode::BAD_REQUEST, "invalid_request");
     }
     let url = format!("{base_url}/models");
+    tracing::debug!(endpoint = %url, "checking LLM credentials");
     let response = match tokio::time::timeout(Duration::from_secs(15), async {
         state
             .http
@@ -116,9 +120,13 @@ async fn login(State(state): State<DemoState>, Json(input): Json<LoginRequest>) 
     .await
     {
         Ok(Ok(response)) => response,
-        _ => return error(StatusCode::BAD_GATEWAY, "llm_unavailable"),
+        _ => {
+            tracing::warn!(endpoint = %base_url, "LLM endpoint unavailable during login");
+            return error(StatusCode::BAD_GATEWAY, "llm_unavailable");
+        }
     };
     if !response.status().is_success() {
+        tracing::warn!(endpoint = %base_url, status = %response.status(), "LLM credentials rejected");
         return error(StatusCode::UNAUTHORIZED, "invalid_llm_credentials");
     }
     let body: Value = response.json().await.unwrap_or(Value::Null);
@@ -157,6 +165,13 @@ async fn login(State(state): State<DemoState>, Json(input): Json<LoginRequest>) 
         Ok(issued) => issued,
         Err(err) => return error(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
     };
+    tracing::info!(
+        agent_id = %agent_id,
+        endpoint = %base_url,
+        model = ?model,
+        models = models.len(),
+        "demo login succeeded"
+    );
     Json(json!({
         "access_token": issued.access_token,
         "expires_at": issued.expires_at,
@@ -185,21 +200,38 @@ async fn update_profile(
         .unwrap_or("");
     let claims = match verify_access_token(&state.jwt_secret, token) {
         Ok(claims) => claims,
-        Err(_) => return error(StatusCode::UNAUTHORIZED, "invalid_token"),
+        Err(_) => {
+            tracing::debug!("rejected profile update: invalid access token");
+            return error(StatusCode::UNAUTHORIZED, "invalid_token");
+        }
     };
     let model = input.model.filter(|model| !model.trim().is_empty());
     let system_prompt = input.system_prompt.filter(|text| !text.trim().is_empty());
+    let model_updated = model.is_some();
+    let prompt_updated = system_prompt.is_some();
     match state
         .profiles
         .update(&claims.agent_id, model, system_prompt)
         .await
     {
-        Some(profile) => Json(json!({
-            "model": profile.llm_model,
-            "system_prompt": profile.system_prompt,
-        }))
-        .into_response(),
-        None => error(StatusCode::NOT_FOUND, "profile_expired"),
+        Some(profile) => {
+            tracing::info!(
+                agent_id = %claims.agent_id,
+                model = ?profile.llm_model,
+                model_updated,
+                prompt_updated,
+                "demo profile updated"
+            );
+            Json(json!({
+                "model": profile.llm_model,
+                "system_prompt": profile.system_prompt,
+            }))
+            .into_response()
+        }
+        None => {
+            tracing::debug!(agent_id = %claims.agent_id, "profile update failed: profile expired");
+            error(StatusCode::NOT_FOUND, "profile_expired")
+        }
     }
 }
 
@@ -219,33 +251,62 @@ async fn vendor() -> Response {
         .into_response()
 }
 
+async fn stylesheet() -> Response {
+    (
+        StatusCode::OK,
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/css; charset=utf-8"),
+        )],
+        include_str!("../../web/style.css"),
+    )
+        .into_response()
+}
+
 fn demo_router(state: DemoState) -> Router {
     Router::new()
         .route("/", get(index))
+        .route("/style.css", get(stylesheet))
         .route("/vendor/markdown-it.min.js", get(vendor))
         .route("/api/login", post(login))
         .route("/api/profile", post(update_profile))
         .with_state(state)
 }
 
+fn init_tracing() {
+    use tracing_subscriber::EnvFilter;
+
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_target(false)
+        .compact()
+        .init();
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    init_tracing();
     let config = ServerConfig::load(Path::new(ServerConfig::DEFAULT_CONFIG_PATH))?;
     let ttl = Duration::from_secs(config.session_ttl_secs);
     let profiles = Arc::new(DemoProfiles::default());
     let sessions: Arc<dyn SessionStore> = Arc::new(MemorySessionStore::with_ttl(ttl));
-    let mut ctx = ServerCtx::with_stores(
+    let has_mcp = !config.mcp_endpoints.is_empty();
+    let tool_factory: Arc<dyn ToolFactory> = if has_mcp {
+        Arc::new(McpToolFactory::with_ttl(
+            Arc::new(StaticEndpoints::new(config.mcp_endpoints)),
+            config.mcp_ttl,
+        ))
+    } else {
+        Arc::new(BuiltinToolFactory)
+    };
+    let ctx = ServerCtx::with_stores(
         profiles.clone(),
         sessions,
         ServerLimits::default(),
         Arc::new(HmacVerifier::new(config.jwt_secret.clone())),
-    );
-    if !config.mcp_endpoints.is_empty() {
-        ctx = ctx.with_tool_factory(Arc::new(McpToolFactory::with_ttl(
-            Arc::new(StaticEndpoints::new(config.mcp_endpoints)),
-            config.mcp_ttl,
-        )));
-    }
+    )
+    .with_tool_factory(tool_factory);
     let state = DemoState {
         profiles,
         jwt_secret: config.jwt_secret,
@@ -259,6 +320,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .layer(CorsLayer::permissive());
     let bind = config.bind_addr;
     println!("serving http://{bind} (AG-UI + demo /api)");
+    tracing::info!(
+        bind = %bind,
+        tools = if has_mcp { "mcp" } else { "builtin:bash" },
+        session_ttl_secs = config.session_ttl_secs,
+        "web-demo started"
+    );
     let listener = tokio::net::TcpListener::bind(&bind).await?;
     axum::serve(listener, app).await?;
     Ok(())

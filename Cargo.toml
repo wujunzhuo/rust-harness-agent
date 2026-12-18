@@ -1,6 +1,6 @@
 [package]
 name = "harness-agent"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2024"
 description = "A minimal server-side agent speaking AG-UI over HTTP + SSE"
 license = "Apache-2.0"

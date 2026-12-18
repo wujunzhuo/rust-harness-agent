@@ -15,6 +15,8 @@ use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
+use crate::error::ExecutionError;
+
 /// Max bytes retained from each captured stream. Producers that write more
 /// are stopped early so one command cannot exhaust the shared process's memory;
 /// callers still trim the text before sending it to the model.
@@ -36,7 +38,7 @@ pub trait ExecutionBackend: Send + Sync {
         &self,
         command: &str,
         cancellation: &CancellationToken,
-    ) -> Result<ExecutionOutput, String>;
+    ) -> Result<ExecutionOutput, ExecutionError>;
 }
 
 /// Default backend: runs `bash -c` as a local subprocess.
@@ -72,13 +74,13 @@ impl ExecutionBackend for SubprocessBackend {
         &self,
         command: &str,
         cancellation: &CancellationToken,
-    ) -> Result<ExecutionOutput, String> {
+    ) -> Result<ExecutionOutput, ExecutionError> {
         if cancellation.is_cancelled() {
-            return Err("execution cancelled".into());
+            return Err(ExecutionError::Cancelled);
         }
         // One fresh workspace per call, removed on return (including cancel).
         let workdir =
-            tempfile::tempdir().map_err(|err| format!("failed to create workdir: {err}"))?;
+            tempfile::tempdir().map_err(|err| ExecutionError::Workdir(err.to_string()))?;
         let mut command_builder = Command::new("bash");
         command_builder
             .arg("-c")
@@ -92,11 +94,11 @@ impl ExecutionBackend for SubprocessBackend {
         command_builder.process_group(0);
         let mut child = command_builder
             .spawn()
-            .map_err(|e| format!("failed to start bash: {e}"))?;
+            .map_err(|e| ExecutionError::Spawn(e.to_string()))?;
         #[cfg(unix)]
         let mut group = ProcessGroup(child.id());
-        let mut stdout = child.stdout.take().ok_or("bash stdout was not piped")?;
-        let mut stderr = child.stderr.take().ok_or("bash stderr was not piped")?;
+        let mut stdout = child.stdout.take().ok_or(ExecutionError::MissingStdout)?;
+        let mut stderr = child.stderr.take().ok_or(ExecutionError::MissingStderr)?;
         let mut stdout_bytes = Vec::new();
         let mut stderr_bytes = Vec::new();
         // Take at most the cap: a huge producer must not grow these buffers
@@ -121,7 +123,7 @@ impl ExecutionBackend for SubprocessBackend {
                             match result {
                                 Ok(bytes) => capped |= bytes as u64 >= MAX_CAPTURE_BYTES,
                                 Err(err) => {
-                                    return Some(Err(format!("failed to read bash stdout: {err}")));
+                                    return Some(Err(ExecutionError::ReadStdout(err.to_string())));
                                 }
                             }
                         }
@@ -130,7 +132,7 @@ impl ExecutionBackend for SubprocessBackend {
                             match result {
                                 Ok(bytes) => capped |= bytes as u64 >= MAX_CAPTURE_BYTES,
                                 Err(err) => {
-                                    return Some(Err(format!("failed to read bash stderr: {err}")));
+                                    return Some(Err(ExecutionError::ReadStderr(err.to_string())));
                                 }
                             }
                         }
@@ -138,7 +140,7 @@ impl ExecutionBackend for SubprocessBackend {
                             match status {
                                 Ok(status) => break status,
                                 Err(err) => {
-                                    return Some(Err(format!("failed to wait for bash: {err}")));
+                                    return Some(Err(ExecutionError::Wait(err.to_string())));
                                 }
                             }
                         }
@@ -158,12 +160,12 @@ impl ExecutionBackend for SubprocessBackend {
                 #[cfg(unix)]
                 group.kill();
                 if !stdout_done && let Err(err) = (&mut stdout_read).await {
-                    return Some(Err(format!("failed to read bash stdout: {err}")));
+                    return Some(Err(ExecutionError::ReadStdout(err.to_string())));
                 }
                 if !stderr_done && let Err(err) = (&mut stderr_read).await {
-                    return Some(Err(format!("failed to read bash stderr: {err}")));
+                    return Some(Err(ExecutionError::ReadStderr(err.to_string())));
                 }
-                Some(Ok::<_, String>(status))
+                Some(Ok::<_, ExecutionError>(status))
             } => result,
         };
         let status = match outcome {
@@ -178,7 +180,7 @@ impl ExecutionBackend for SubprocessBackend {
                 let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
                 return Err(match failed {
                     Some(Err(err)) => err,
-                    _ => "execution cancelled".into(),
+                    _ => ExecutionError::Cancelled,
                 });
             }
         };
@@ -223,7 +225,7 @@ mod tests {
             .await
             .expect("cancelled subprocess should stop promptly")
             .unwrap();
-        assert!(result.unwrap_err().contains("cancelled"));
+        assert!(result.unwrap_err().to_string().contains("cancelled"));
     }
 
     #[cfg(unix)]

@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::context::{ImageRef, Role, ToolCallRequest};
 
-pub use crate::error::StoreError;
+use crate::error::StoreError;
 
 pub fn now_millis() -> i64 {
     SystemTime::now()

@@ -11,7 +11,7 @@ use crate::context::ContextConfig;
 use crate::model_limits::ModelLimits;
 use serde::Deserialize;
 
-pub use crate::error::ProfileError;
+use crate::error::ProfileError;
 
 /// A validated agent, ready to serve.
 #[derive(Debug, Clone)]

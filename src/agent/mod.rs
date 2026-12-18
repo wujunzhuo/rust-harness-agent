@@ -17,6 +17,7 @@ use crate::agent_config::LoadedAgent;
 use crate::agent_profile::AgentProfileResolver;
 use crate::auth::{AuthContext, TokenVerifier};
 use crate::config::{AgentConfig, ServerLimits};
+use crate::error::ToolError;
 use crate::execution::{ExecutionBackend, SubprocessBackend};
 use crate::llm::{LlmClient, chat::ChatClient};
 use crate::model_limits::{DefaultModelLimits, ModelLimits};
@@ -208,7 +209,7 @@ impl BoundApp {
         tools: Arc<dyn ToolFactory>,
         tool_semaphore: Arc<tokio::sync::Semaphore>,
         metadata: Map<String, Value>,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, ToolError> {
         let config = Arc::new(loaded.config.clone());
         let registry = tools
             .build(&crate::tool::AgentBinding {

@@ -23,3 +23,10 @@ impl From<StoreError> for SessionError {
         }
     }
 }
+
+/// Failure reported by a [`crate::session::SessionCloseHook`].
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SessionCloseError {
+    #[error("{0}")]
+    Failed(String),
+}

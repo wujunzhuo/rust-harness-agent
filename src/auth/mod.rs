@@ -10,7 +10,7 @@
 use jsonwebtoken::{Algorithm, DecodingKey, TokenData, Validation, decode};
 use serde::{Deserialize, Serialize};
 
-pub use crate::error::AuthError;
+use crate::error::AuthError;
 
 /// HMAC issuance and verification, used only by the standalone demo.
 #[cfg(feature = "demo")]

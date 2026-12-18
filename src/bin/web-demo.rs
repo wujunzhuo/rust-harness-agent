@@ -27,6 +27,7 @@ use harness_agent::agent::ServerCtx;
 use harness_agent::agent_profile::{AgentProfile, AgentProfileResolver};
 use harness_agent::auth::{AuthContext, HmacVerifier, issue_access_token, verify_access_token};
 use harness_agent::config::{ServerConfig, ServerLimits};
+use harness_agent::error::{EndpointValidationError, McpError};
 use harness_agent::mcp::{EndpointResolver, McpEndpoint, McpToolFactory};
 use harness_agent::server::build_router;
 use harness_agent::store::{MemorySessionStore, Result as StoreResult, SessionStore};
@@ -113,7 +114,7 @@ struct DemoMcpResolver {
 
 #[async_trait]
 impl EndpointResolver for DemoMcpResolver {
-    async fn resolve(&self, agent: &AgentBinding) -> Result<Vec<McpEndpoint>, String> {
+    async fn resolve(&self, agent: &AgentBinding) -> Result<Vec<McpEndpoint>, McpError> {
         Ok(self
             .profiles
             .mcp_for(&agent.agent_id)
@@ -309,17 +310,17 @@ struct McpConfigUpdate {
 /// Keep validation to the bare minimum: a well-formed http(s) URL. Self-hosted
 /// users own both the server and the endpoint, so localhost and private hosts
 /// are intentionally allowed. The token is never echoed back to the browser.
-fn validate_endpoint(raw: &str) -> Result<String, String> {
+fn validate_endpoint(raw: &str) -> Result<String, EndpointValidationError> {
     let url = raw.trim();
     if url.is_empty() {
-        return Err("endpoint is required".into());
+        return Err(EndpointValidationError::Required);
     }
     if !(url.starts_with("http://") || url.starts_with("https://")) {
-        return Err("endpoint must start with http:// or https://".into());
+        return Err(EndpointValidationError::InvalidScheme);
     }
     let host = url.split_once("://").map(|(_, rest)| rest).unwrap_or("");
     if host.is_empty() || host.starts_with('/') {
-        return Err("endpoint must include a host".into());
+        return Err(EndpointValidationError::MissingHost);
     }
     Ok(url.to_string())
 }
@@ -368,7 +369,7 @@ async fn set_mcp(
                 return error(
                     StatusCode::BAD_REQUEST,
                     &format!("server {}: {}", index + 1, reason),
-                )
+                );
             }
         };
         // A blank token means "keep the token already stored for this URL",

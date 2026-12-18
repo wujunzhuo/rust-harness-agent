@@ -16,7 +16,7 @@ use crate::agent_config::load_by_id;
 use crate::agent_profile::{AgentProfile, AgentProfileResolver};
 use crate::auth::{AuthContext, TokenVerifier};
 use crate::config::ServerLimits;
-use crate::http_error::{agent_error, error};
+use crate::error::http::{agent_error, error};
 use crate::model_limits::DefaultModelLimits;
 
 #[derive(Clone)]

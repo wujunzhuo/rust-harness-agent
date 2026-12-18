@@ -22,7 +22,7 @@ use uuid::Uuid;
 
 use crate::agent::BoundApp;
 use crate::context::{ChatMessage, ImageRef, ToolCallRequest};
-use crate::error::AgentError;
+use crate::error::{AgentError, ToolError};
 use crate::llm::{LlmDelta, LlmTokenCounter, validate_completion};
 use crate::prompt::{Prepared, build_prompt};
 use crate::session::SessionRegistry;
@@ -85,8 +85,6 @@ fn turn_result(
 
 /// Maximum tool calls accepted from one assistant response.
 const MAX_TOOL_CALLS_PER_RESPONSE: usize = 64;
-const INTERRUPTED_TOOL_RESULT: &str =
-    "turn cancelled; tool execution interrupted or skipped, result unknown";
 
 /// Attach an exact token count so the store can persist it and later prompt
 /// assembly can reuse it instead of re-encoding the message.
@@ -501,7 +499,7 @@ async fn run_tool_calls(
     calls: &[ToolCallRequest],
     token: &CancellationToken,
     deadline: Instant,
-) -> Vec<Result<ToolResult, String>> {
+) -> Vec<Result<ToolResult, ToolError>> {
     let session_label = session_id.to_string();
     for call in calls {
         tracing::info!(
@@ -516,7 +514,7 @@ async fn run_tool_calls(
     // The callback owns clones of the turn notifier and session id, and is
     // cloned into each parallel task — no `Sync` bound needed.
     let notify_cx = notify.clone();
-    let on_result = move |call: &ToolCallRequest, result: &Result<ToolResult, String>| {
+    let on_result = move |call: &ToolCallRequest, result: &Result<ToolResult, ToolError>| {
         match result {
             Ok(result) => tracing::info!(
                 session_id = %session_label,
@@ -550,9 +548,9 @@ async fn execute_tool_calls<F>(
     token: &CancellationToken,
     deadline: Instant,
     on_result: F,
-) -> Vec<Result<ToolResult, String>>
+) -> Vec<Result<ToolResult, ToolError>>
 where
-    F: Fn(&ToolCallRequest, &Result<ToolResult, String>) + Clone + Send,
+    F: Fn(&ToolCallRequest, &Result<ToolResult, ToolError>) + Clone + Send,
 {
     let futures = calls.iter().map(|call| {
         let agent = agent.clone();
@@ -576,20 +574,20 @@ async fn execute_one(
     call: &ToolCallRequest,
     deadline: Instant,
     cancellation: &CancellationToken,
-) -> Result<ToolResult, String> {
+) -> Result<ToolResult, ToolError> {
     let arguments = parse_arguments(&call.arguments)?;
     let Some(tool) = agent.tools.get(&call.name) else {
-        return Err(format!("unknown tool '{}'", call.name));
+        return Err(ToolError::UnknownTool(call.name.clone()));
     };
     let child_token = cancellation.child_token();
     let timer = tokio::time::sleep_until(deadline);
     tokio::pin!(timer);
     let permit = tokio::select! {
         biased;
-        _ = cancellation.cancelled() => return Err(INTERRUPTED_TOOL_RESULT.into()),
+        _ = cancellation.cancelled() => return Err(ToolError::Interrupted),
         _ = &mut timer => return Err(tool_timeout_message(call)),
         permit = agent.tool_semaphore.clone().acquire_owned() => {
-            permit.map_err(|_| "tool execution limit is closed".to_string())?
+            permit.map_err(|_| ToolError::ExecutionLimitClosed)?
         }
     };
     let execution = tool.execute(arguments, agent, &child_token);
@@ -599,7 +597,7 @@ async fn execute_one(
         _ = cancellation.cancelled() => {
             child_token.cancel();
             let _ = execution.await;
-            Err(INTERRUPTED_TOOL_RESULT.into())
+            Err(ToolError::Interrupted)
         }
         result = &mut execution => result,
         _ = &mut timer => {
@@ -612,18 +610,20 @@ async fn execute_one(
     result
 }
 
-fn tool_timeout_message(call: &ToolCallRequest) -> String {
-    format!("tool '{}' timed out (including queue wait)", call.name)
+fn tool_timeout_message(call: &ToolCallRequest) -> ToolError {
+    ToolError::TimedOut {
+        tool: call.name.clone(),
+    }
 }
 
 /// Parse accumulated argument fragments. Empty arguments mean "no arguments"
 /// (valid for argument-less tools); anything else must be JSON.
-fn parse_arguments(raw: &str) -> Result<serde_json::Value, String> {
+fn parse_arguments(raw: &str) -> Result<serde_json::Value, ToolError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Ok(serde_json::json!({}));
     }
-    serde_json::from_str(trimmed).map_err(|e| format!("malformed JSON arguments: {e}"))
+    serde_json::from_str(trimmed).map_err(|e| ToolError::InvalidArguments(e.to_string()))
 }
 
 /// Send one `session/update` announcing a tool call (status `in_progress`).
@@ -641,7 +641,7 @@ fn send_tool_call_started(notify: &TurnNotifier, call: &ToolCallRequest) {
 fn send_tool_call_finished(
     notify: &TurnNotifier,
     call: &ToolCallRequest,
-    result: &Result<ToolResult, String>,
+    result: &Result<ToolResult, ToolError>,
 ) {
     let (result_text, error_text) = match result {
         Ok(tool_result) => (Some(tool_result.text.clone()), None),
@@ -695,10 +695,10 @@ mod tests {
             _args: serde_json::Value,
             _ctx: &AgentContext,
             cancellation: &CancellationToken,
-        ) -> Result<ToolResult, String> {
+        ) -> Result<ToolResult, ToolError> {
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_secs(30)) => Ok(ToolResult::text("done")),
-                _ = cancellation.cancelled() => Err("cancelled".into()),
+                _ = cancellation.cancelled() => Err(ToolError::failed("cancelled")),
             }
         }
     }
@@ -722,10 +722,12 @@ mod tests {
             _args: serde_json::Value,
             _ctx: &AgentContext,
             _cancellation: &CancellationToken,
-        ) -> Result<ToolResult, String> {
+        ) -> Result<ToolResult, ToolError> {
             tokio::time::timeout(Duration::from_secs(5), self.0.wait())
                 .await
-                .map_err(|_| "barrier never filled: calls did not run in parallel".to_string())?;
+                .map_err(|_| {
+                    ToolError::failed("barrier never filled: calls did not run in parallel")
+                })?;
             Ok(ToolResult::text("released"))
         }
     }
@@ -757,7 +759,7 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(err.contains("unknown tool"), "{err}");
+        assert!(err.to_string().contains("unknown tool"), "{err}");
     }
 
     #[tokio::test]
@@ -772,7 +774,7 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(err.contains("malformed JSON"), "{err}");
+        assert!(err.to_string().contains("malformed JSON"), "{err}");
         // Empty arguments mean `{}` (valid for argument-less tools); echo
         // then rejects the missing `message`.
         let err = execute_one(
@@ -783,7 +785,7 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(err.contains("message"), "{err}");
+        assert!(err.to_string().contains("message"), "{err}");
     }
 
     #[tokio::test]
@@ -798,7 +800,7 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(err.contains("timed out"), "{err}");
+        assert!(err.to_string().contains("timed out"), "{err}");
         assert!(start.elapsed() < Duration::from_secs(5));
     }
 
@@ -823,7 +825,7 @@ mod tests {
                 _args: serde_json::Value,
                 _ctx: &AgentContext,
                 cancellation: &CancellationToken,
-            ) -> Result<ToolResult, String> {
+            ) -> Result<ToolResult, ToolError> {
                 let active = self.0.fetch_add(1, Ordering::SeqCst) + 1;
                 self.1.fetch_max(active, Ordering::SeqCst);
                 tokio::select! {
@@ -877,7 +879,7 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(err.contains("timed out"), "{err}");
+        assert!(err.to_string().contains("timed out"), "{err}");
         assert!(start.elapsed() < Duration::from_secs(2));
     }
 
@@ -900,11 +902,11 @@ mod tests {
                 _args: serde_json::Value,
                 _ctx: &AgentContext,
                 cancellation: &CancellationToken,
-            ) -> Result<ToolResult, String> {
+            ) -> Result<ToolResult, ToolError> {
                 cancellation.cancelled().await;
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 self.0.store(1, Ordering::SeqCst);
-                Err("cancelled after cleanup".into())
+                Err(ToolError::failed("cancelled after cleanup"))
             }
         }
 
@@ -935,7 +937,13 @@ mod tests {
         assert_eq!(cleaned.load(Ordering::SeqCst), 0);
         assert_eq!(agent.tool_semaphore.available_permits(), 0);
 
-        assert!(task.await.unwrap().unwrap_err().contains("cancelled"));
+        assert!(
+            task.await
+                .unwrap()
+                .unwrap_err()
+                .to_string()
+                .contains("cancelled")
+        );
         assert_eq!(cleaned.load(Ordering::SeqCst), 1);
         assert_eq!(agent.tool_semaphore.available_permits(), 1);
     }

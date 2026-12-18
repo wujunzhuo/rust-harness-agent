@@ -14,7 +14,9 @@ use reqwest::{Client, Method, Url};
 use serde::Deserialize;
 use std::sync::Arc;
 
-use super::{Result, SessionMeta, SessionStore, StoreError, StoreVersion, StoredMessage};
+use crate::error::StoreError;
+
+use super::{Result, SessionMeta, SessionStore, StoreVersion, StoredMessage};
 
 /// Supplies the `Authorization: Bearer` value for each store request.
 ///

@@ -8,9 +8,9 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use tokio::sync::{mpsc, oneshot};
 
-use super::{
-    MessageKind, Result, SessionMeta, SessionStore, StoreError, StoreVersion, StoredMessage,
-};
+use crate::error::StoreError;
+
+use super::{MessageKind, Result, SessionMeta, SessionStore, StoreVersion, StoredMessage};
 
 impl From<mpsc::error::SendError<Command>> for StoreError {
     fn from(_: mpsc::error::SendError<Command>) -> Self {

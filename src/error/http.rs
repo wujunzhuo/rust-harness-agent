@@ -1,15 +1,15 @@
-//! Consistent JSON error responses for the engine's HTTP endpoints.
+//! Error responses shared by the engine's HTTP endpoints.
 //!
-//! Reasons reuse the stable discriminators from [`crate::error::AgentError`],
-//! so the same failure means the same thing over AG-UI and HTTP. Internal error
-//! text is logged server-side and never exposed in the response body.
+//! Reasons reuse the stable discriminators from [`super::AgentError`], so the
+//! same failure means the same thing over AG-UI and HTTP. Internal error text
+//! is logged server-side and never exposed in the response body.
 
 use axum::Json;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde_json::json;
 
-use crate::error::{ProfileError, SessionError};
+use super::{ProfileError, SessionError, ToolError};
 
 /// Return `{ "error": reason }` with an explicit HTTP status.
 pub fn error(status: StatusCode, reason: &'static str) -> Response {
@@ -40,7 +40,7 @@ pub fn session_error(err: &SessionError) -> Response {
 }
 
 /// A tool set could not be assembled for the agent.
-pub fn tools_error(err: &str) -> Response {
+pub fn tools_error(err: &ToolError) -> Response {
     tracing::error!(err = %err, "tool binding failed");
     error(StatusCode::INTERNAL_SERVER_ERROR, "tools_error")
 }

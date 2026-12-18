@@ -25,6 +25,7 @@ use rmcp::{
 };
 use serde_json::{Value, json};
 
+use crate::error::{McpError, ToolError};
 use crate::tool::{AgentBinding, AgentContext, Tool, ToolFactory, ToolRegistry, ToolResult};
 
 /// Where an MCP server lives and which credential to present.
@@ -44,7 +45,7 @@ pub struct McpEndpoint {
 /// agent never sees how that mapping works.
 #[async_trait]
 pub trait EndpointResolver: Send + Sync {
-    async fn resolve(&self, agent: &AgentBinding) -> Result<Vec<McpEndpoint>, String>;
+    async fn resolve(&self, agent: &AgentBinding) -> Result<Vec<McpEndpoint>, McpError>;
 }
 
 /// Resolver that always returns the same set of endpoints.
@@ -61,7 +62,7 @@ impl StaticEndpoints {
 
 #[async_trait]
 impl EndpointResolver for StaticEndpoints {
-    async fn resolve(&self, _agent: &AgentBinding) -> Result<Vec<McpEndpoint>, String> {
+    async fn resolve(&self, _agent: &AgentBinding) -> Result<Vec<McpEndpoint>, McpError> {
         Ok(self.endpoints.clone())
     }
 }
@@ -71,9 +72,9 @@ impl EndpointResolver for StaticEndpoints {
 #[async_trait]
 impl<F> EndpointResolver for F
 where
-    F: Fn(&AgentBinding) -> Result<Vec<McpEndpoint>, String> + Send + Sync,
+    F: Fn(&AgentBinding) -> Result<Vec<McpEndpoint>, McpError> + Send + Sync,
 {
-    async fn resolve(&self, agent: &AgentBinding) -> Result<Vec<McpEndpoint>, String> {
+    async fn resolve(&self, agent: &AgentBinding) -> Result<Vec<McpEndpoint>, McpError> {
         self(agent)
     }
 }
@@ -107,14 +108,21 @@ struct McpClient {
 }
 
 impl McpClient {
-    async fn connect(endpoint: &McpEndpoint) -> Result<Self, String> {
+    async fn connect(endpoint: &McpEndpoint) -> Result<Self, McpError> {
         let mut custom_headers = HashMap::new();
         for (name, value) in &endpoint.headers {
-            let name = HeaderName::from_bytes(name.as_bytes())
-                .map_err(|err| format!("invalid MCP header name {name}: {err}"))?;
-            let value = HeaderValue::from_str(value)
-                .map_err(|err| format!("invalid MCP header value for {name}: {err}"))?;
-            custom_headers.insert(name, value);
+            let header_name = HeaderName::from_bytes(name.as_bytes()).map_err(|err| {
+                McpError::InvalidHeaderName {
+                    name: name.clone(),
+                    message: err.to_string(),
+                }
+            })?;
+            let header_value =
+                HeaderValue::from_str(value).map_err(|err| McpError::InvalidHeaderValue {
+                    name: header_name.as_str().to_string(),
+                    message: err.to_string(),
+                })?;
+            custom_headers.insert(header_name, header_value);
         }
         let config = StreamableHttpClientTransportConfig::with_uri(endpoint.url.clone())
             .auth_header(endpoint.token.clone())
@@ -126,16 +134,16 @@ impl McpClient {
         )
         .serve_with_lifecycle(transport, ClientLifecycleMode::Initialize)
         .await
-        .map_err(|err| format!("MCP initialize failed: {err}"))?;
+        .map_err(|err| McpError::Initialize(err.to_string()))?;
         Ok(Self { service })
     }
 
-    async fn list_tools(&self) -> Result<Vec<ToolSpec>, String> {
+    async fn list_tools(&self) -> Result<Vec<ToolSpec>, McpError> {
         let tools = self
             .service
             .list_all_tools()
             .await
-            .map_err(|err| format!("MCP tools/list failed: {err}"))?;
+            .map_err(|err| McpError::ListTools(err.to_string()))?;
         Ok(tools.iter().map(ToolSpec::from).collect())
     }
 }
@@ -166,22 +174,20 @@ impl Tool for McpTool {
         arguments: Value,
         ctx: &AgentContext,
         cancellation: &tokio_util::sync::CancellationToken,
-    ) -> Result<ToolResult, String> {
+    ) -> Result<ToolResult, ToolError> {
         let arguments: JsonObject = match arguments {
             Value::Object(map) => map,
             Value::Null => JsonObject::new(),
             other => {
-                return Err(format!(
-                    "MCP tool arguments must be a JSON object, got {}",
-                    match other {
-                        Value::String(_) => "string",
-                        Value::Array(_) => "array",
-                        Value::Number(_) => "number",
-                        Value::Bool(_) => "boolean",
-                        Value::Null => "null",
-                        _ => "object",
-                    }
-                ));
+                let kind = match other {
+                    Value::String(_) => "string",
+                    Value::Array(_) => "array",
+                    Value::Number(_) => "number",
+                    Value::Bool(_) => "boolean",
+                    Value::Null => "null",
+                    _ => "object",
+                };
+                return Err(McpError::InvalidArguments(kind.to_string()).into());
             }
         };
 
@@ -206,11 +212,11 @@ impl Tool for McpTool {
         let call = self.client.service.call_tool(params);
         let result = tokio::select! {
             biased;
-            _ = cancellation.cancelled() => return Err("execution cancelled".into()),
+            _ = cancellation.cancelled() => return Err(ToolError::Cancelled),
             res = tokio::time::timeout(self.timeout, call) => {
                 match res {
-                    Ok(result) => result.map_err(|err| format!("MCP tools/call failed: {err}"))?,
-                    Err(_) => return Err(format!("MCP tool timed out after {:?}", self.timeout)),
+                    Ok(result) => result.map_err(|err| McpError::CallFailed(err.to_string()))?,
+                    Err(_) => return Err(McpError::ToolTimeout(self.timeout).into()),
                 }
             }
         };
@@ -266,7 +272,7 @@ impl McpToolFactory {
         }
     }
 
-    async fn cached(&self, endpoint: &McpEndpoint) -> Result<CachedEndpoint, String> {
+    async fn cached(&self, endpoint: &McpEndpoint) -> Result<CachedEndpoint, McpError> {
         // Headers can carry per-user identity (on-behalf-of), so they are part
         // of the cache key: two users must never share an MCP client.
         let key = (
@@ -293,7 +299,7 @@ impl McpToolFactory {
 
 #[async_trait]
 impl ToolFactory for McpToolFactory {
-    async fn build(&self, agent: &AgentBinding) -> Result<ToolRegistry, String> {
+    async fn build(&self, agent: &AgentBinding) -> Result<ToolRegistry, ToolError> {
         let endpoints = self.resolver.resolve(agent).await?;
         let mut registry = ToolRegistry::new();
         for endpoint in &endpoints {
@@ -327,7 +333,7 @@ mod tests {
             Err(err) => err,
         };
         assert!(
-            err.contains("invalid MCP header name"),
+            err.to_string().contains("invalid MCP header name"),
             "unexpected error: {err}"
         );
     }
@@ -488,7 +494,7 @@ mod tests {
 
     #[async_trait::async_trait]
     impl EndpointResolver for AsyncResolver {
-        async fn resolve(&self, agent: &AgentBinding) -> Result<Vec<McpEndpoint>, String> {
+        async fn resolve(&self, agent: &AgentBinding) -> Result<Vec<McpEndpoint>, McpError> {
             // An implementation awaits its internal HTTP lookup here.
             tokio::time::sleep(Duration::from_millis(1)).await;
             if agent.agent_id == "agent" {
@@ -498,7 +504,10 @@ mod tests {
                     headers: vec![],
                 }])
             } else {
-                Err(format!("unknown agent {}", agent.agent_id))
+                Err(McpError::Resolver(format!(
+                    "unknown agent {}",
+                    agent.agent_id
+                )))
             }
         }
     }
@@ -616,7 +625,7 @@ mod tests {
             .execute(json!({}), &ctx, &cancellation)
             .await
             .unwrap_err();
-        assert!(err.contains("cancelled"), "{err}");
+        assert!(err.to_string().contains("cancelled"), "{err}");
         assert!(started.elapsed() < Duration::from_secs(2));
     }
 }

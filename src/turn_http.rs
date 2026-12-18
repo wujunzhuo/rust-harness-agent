@@ -34,7 +34,7 @@ use crate::agent_config::load_by_id;
 use crate::auth::AuthContext;
 use crate::config::ServerLimits;
 use crate::context::ImageRef;
-use crate::http_error::{agent_error, error, session_error, tools_error};
+use crate::error::http::{agent_error, error, session_error, tools_error};
 use crate::model_limits::DefaultModelLimits;
 use crate::turn::{TurnNotifier, run_turn};
 use crate::turn_event::TurnEvent;

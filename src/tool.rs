@@ -20,6 +20,7 @@ use tokio::sync::Semaphore;
 
 use crate::auth::AuthContext;
 use crate::config::AgentConfig;
+use crate::error::ToolError;
 use crate::execution::{ExecutionBackend, SubprocessBackend};
 
 /// The agent a turn is bound to, passed to [`ToolFactory::build`].
@@ -44,7 +45,7 @@ pub struct AgentBinding {
 /// independent — see [`ExecutionBackend`].
 #[async_trait]
 pub trait ToolFactory: Send + Sync {
-    async fn build(&self, agent: &AgentBinding) -> Result<ToolRegistry, String>;
+    async fn build(&self, agent: &AgentBinding) -> Result<ToolRegistry, ToolError>;
 }
 
 /// Default factory with no tools. Callers opt in to capabilities by supplying
@@ -54,7 +55,7 @@ pub struct EmptyToolFactory;
 
 #[async_trait]
 impl ToolFactory for EmptyToolFactory {
-    async fn build(&self, _app: &AgentBinding) -> Result<ToolRegistry, String> {
+    async fn build(&self, _app: &AgentBinding) -> Result<ToolRegistry, ToolError> {
         Ok(ToolRegistry::new())
     }
 }
@@ -121,8 +122,8 @@ impl ToolResult {
 
 /// A tool the agent loop can execute.
 ///
-/// Failures are plain messages: the loop renders them as `error: ...` tool
-/// results the model can react to — a failing tool call is not a protocol
+/// Failures are [`ToolError`] values: the loop renders them as `error: ...`
+/// tool results the model can react to — a failing tool call is not a protocol
 /// error.
 #[async_trait]
 pub trait Tool: Send + Sync {
@@ -141,7 +142,7 @@ pub trait Tool: Send + Sync {
         arguments: Value,
         ctx: &AgentContext,
         cancellation: &tokio_util::sync::CancellationToken,
-    ) -> Result<ToolResult, String>;
+    ) -> Result<ToolResult, ToolError>;
 
     /// Serialize as one OpenAI chat-completions `tools[]` entry.
     fn to_openai(&self) -> Value {
@@ -229,11 +230,11 @@ impl Tool for EchoTool {
         arguments: Value,
         _ctx: &AgentContext,
         _cancellation: &tokio_util::sync::CancellationToken,
-    ) -> Result<ToolResult, String> {
+    ) -> Result<ToolResult, ToolError> {
         let message = arguments
             .get("message")
             .and_then(Value::as_str)
-            .ok_or_else(|| "missing or invalid 'message' argument".to_string())?;
+            .ok_or_else(|| ToolError::failed("missing or invalid 'message' argument"))?;
         Ok(ToolResult::text(
             serde_json::to_string(&json!({ "echoed": message })).unwrap_or_default(),
         ))
@@ -293,7 +294,7 @@ mod tests {
             .execute(json!({}), &agent, &cancellation)
             .await
             .unwrap_err();
-        assert!(err.contains("message"));
+        assert!(err.to_string().contains("message"));
     }
 
     #[tokio::test]

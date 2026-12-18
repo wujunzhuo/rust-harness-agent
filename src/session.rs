@@ -37,7 +37,7 @@ use crate::store::{
     StoredMessage, now_millis,
 };
 
-pub use crate::error::SessionError;
+use crate::error::{SessionCloseError, SessionError};
 
 /// Identity of a live prompt turn: the persisted per-session turn number plus
 /// its cancellation token. The token is process-local; `turn_id` is shared by
@@ -79,7 +79,11 @@ struct RegistryInner {
 /// Hook invoked when a client closes a session. It releases external
 /// resources and does not delete the stored message log.
 pub type SessionCloseHook = Arc<
-    dyn Fn(String, String, String) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>>
+    dyn Fn(
+            String,
+            String,
+            String,
+        ) -> Pin<Box<dyn Future<Output = Result<(), SessionCloseError>> + Send>>
         + Send
         + Sync,
 >;

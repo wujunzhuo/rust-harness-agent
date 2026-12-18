@@ -11,9 +11,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use tokio::time::sleep;
 
+use crate::error::StoreError;
 use crate::store::{
-    MessageKind, Result, SessionMeta, SessionStore, StoreError, StoreVersion, StoredMessage,
-    now_millis,
+    MessageKind, Result, SessionMeta, SessionStore, StoreVersion, StoredMessage, now_millis,
 };
 
 type Key = (String, String, String);

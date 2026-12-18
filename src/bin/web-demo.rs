@@ -230,7 +230,11 @@ async fn update_profile(
         }
         None => {
             tracing::debug!(agent_id = %claims.agent_id, "profile update failed: profile expired");
-            error(StatusCode::NOT_FOUND, "profile_expired")
+            // The demo profile lives only in this process. A token can outlive
+            // it after a restart, so report expiry without a 4xx response:
+            // browsers log every 4xx as a console error even when the client
+            // handles it. The client checks `expired` and reconnects.
+            Json(json!({ "expired": true })).into_response()
         }
     }
 }

@@ -615,11 +615,12 @@
           headers: { "Content-Type": "application/json", Authorization: "Bearer " + token },
           body: JSON.stringify(patch),
         });
-        if (res.status === 401 || res.status === 404) {
+        const data = await res.json().catch(() => ({}));
+        if (res.status === 401 || res.status === 404 || data.expired) {
           expireSession("Session expired — please reconnect.");
           return;
         }
-        if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || "update_failed");
+        if (!res.ok) throw new Error(data.error || "update_failed");
         showToast("Profile updated");
         if (Object.prototype.hasOwnProperty.call(patch, "system_prompt")) closePrompt();
       } catch (err) {
@@ -636,12 +637,12 @@
           headers: { "Content-Type": "application/json", Authorization: "Bearer " + token },
           body: "{}",
         });
-        if (res.status === 401 || res.status === 404) {
+        const data = await res.json().catch(() => ({}));
+        if (res.status === 401 || res.status === 404 || data.expired) {
           expireSession("Session expired — please reconnect.");
           return;
         }
         if (!res.ok) throw new Error("restore_failed");
-        const data = await res.json();
         const model = data.model || sessionStorage.getItem(K.model) || "";
         if (model) sessionStorage.setItem(K.model, model);
         populateModels(storedModels(), model);

@@ -58,7 +58,7 @@ mod http;
 mod memory;
 mod sqlite;
 
-pub use http::HttpSessionStore;
+pub use http::{HttpSessionStore, StoreTokenProvider};
 pub use memory::MemorySessionStore;
 pub use sqlite::SqliteStore;
 

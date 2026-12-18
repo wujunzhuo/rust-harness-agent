@@ -12,14 +12,21 @@
 use async_trait::async_trait;
 use reqwest::{Client, Method, Url};
 use serde::Deserialize;
+use std::sync::Arc;
 
 use super::{Result, SessionMeta, SessionStore, StoreError, StoreVersion, StoredMessage};
 
-#[derive(Clone, Debug)]
+/// Supplies the `Authorization: Bearer` value for each store request.
+///
+/// Callers provide a short-lived signed token (with caching if desired); the
+/// engine never keeps a static shared secret. `None` sends no auth header.
+pub type StoreTokenProvider = Arc<dyn Fn() -> Option<String> + Send + Sync>;
+
+#[derive(Clone)]
 pub struct HttpSessionStore {
     http: Client,
     base_url: String,
-    bearer: Option<String>,
+    token_provider: Option<StoreTokenProvider>,
 }
 
 #[derive(Deserialize)]
@@ -36,12 +43,23 @@ struct DeleteReply {
 }
 
 impl HttpSessionStore {
-    pub fn new(base_url: impl Into<String>, bearer: Option<String>) -> Self {
+    pub fn new(
+        base_url: impl Into<String>,
+        token_provider: Option<StoreTokenProvider>,
+    ) -> Self {
         Self {
             http: Client::new(),
             base_url: base_url.into().trim_end_matches('/').to_string(),
-            bearer,
+            token_provider,
         }
+    }
+
+    /// Fixed bearer, for tests and simple backends that do not use signed tokens.
+    pub fn with_bearer(base_url: impl Into<String>, bearer: Option<String>) -> Self {
+        let provider = bearer.map(|bearer| {
+            Arc::new(move || Some(bearer.clone())) as StoreTokenProvider
+        });
+        Self::new(base_url, provider)
     }
 
     fn request(
@@ -58,8 +76,10 @@ impl HttpSessionStore {
             }
         }
         let mut request = self.http.request(method, url);
-        if let Some(bearer) = &self.bearer {
-            request = request.bearer_auth(bearer);
+        if let Some(provider) = &self.token_provider {
+            if let Some(token) = provider() {
+                request = request.bearer_auth(token);
+            }
         }
         request
     }
@@ -335,7 +355,7 @@ mod tests {
         let base = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, agent).await.unwrap() });
 
-        let store = HttpSessionStore::new(base, Some("token".into()));
+        let store = HttpSessionStore::with_bearer(base, Some("token".into()));
         store
             .create_session("agent", "subject", "s1")
             .await

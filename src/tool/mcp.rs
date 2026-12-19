@@ -1,10 +1,11 @@
 //! MCP-backed tools.
 //!
 //! This module is a thin adapter over the official `rmcp` client: it resolves
-//! endpoints for each agent, caches connections and remote tool catalogs,
-//! and exposes each remote tool as a [`super::Tool`]. Endpoint resolution is
-//! supplied by the caller through an [`EndpointResolver`]; agent binding and
-//! credential lookup live there.
+//! endpoints for each agent, negotiates the modern MCP lifecycle (with legacy
+//! `initialize` fallback), caches connections and remote tool catalogs, reads
+//! optional server context resources, and exposes each remote tool as a
+//! [`super::Tool`]. Endpoint resolution is supplied by the caller through an
+//! [`EndpointResolver`]; agent binding and credential lookup live there.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -16,7 +17,8 @@ use rmcp::{
     ClientLifecycleMode, ClientServiceExt,
     model::{
         CallToolRequestParams, ClientCapabilities, ClientConfig, ContentBlock, Implementation,
-        JsonObject, RequestMetaObject, Tool as McpToolDef,
+        JsonObject, ProtocolVersion, ReadResourceRequestParams, RequestMetaObject,
+        ResourceContents, Tool as McpToolDef,
     },
     service::{RoleClient, RunningService},
     transport::{
@@ -39,6 +41,21 @@ pub struct McpEndpoint {
     /// on-behalf-of header for a server-to-server credential. Names and values
     /// are validated when the client connects; invalid ones fail the endpoint.
     pub headers: Vec<(String, String)>,
+    /// Optional server-provided context to fetch on connect and append to the
+    /// system prompt for the turns using this endpoint.
+    pub context: Option<McpContextSource>,
+}
+
+/// How to obtain optional server context (for example a skill index) from an
+/// MCP endpoint. The engine does not hardcode any server-specific tool name:
+/// hosts opt in through [`McpEndpoint::context`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum McpContextSource {
+    /// Read a text MCP resource such as `custos://skills/index`.
+    Resource { uri: String },
+    /// Call a no-argument MCP tool and use its text result (migration fallback
+    /// for servers without resource support).
+    Tool { name: String },
 }
 
 /// Resolves the MCP endpoints for an agent. Implementations do this by
@@ -110,11 +127,15 @@ impl McpClient {
             .auth_header(endpoint.token.clone())
             .custom_headers(custom_headers);
         let transport = StreamableHttpClientTransport::from_config(config);
+        let lifecycle = ClientLifecycleMode::Auto {
+            preferred_versions: vec![ProtocolVersion::V_2026_07_28],
+            legacy_version: Some(ProtocolVersion::LATEST_WITH_INITIALIZE),
+        };
         let service = ClientConfig::new(
             ClientCapabilities::default(),
             Implementation::new("harness-agent", env!("CARGO_PKG_VERSION")),
         )
-        .serve_with_lifecycle(transport, ClientLifecycleMode::Initialize)
+        .serve_with_lifecycle(transport, lifecycle)
         .await
         .map_err(|err| McpError::Initialize(err.to_string()))?;
         Ok(Self { service })
@@ -128,6 +149,57 @@ impl McpClient {
             .map_err(|err| McpError::ListTools(err.to_string()))?;
         Ok(tools.iter().map(ToolSpec::from).collect())
     }
+
+    async fn read_context(&self, source: &McpContextSource) -> Result<String, McpError> {
+        match source {
+            McpContextSource::Resource { uri } => {
+                let result = self
+                    .service
+                    .read_resource(ReadResourceRequestParams::new(uri.clone()))
+                    .await
+                    .map_err(|err| McpError::CallFailed(err.to_string()))?;
+                let parts: Vec<String> = result
+                    .contents
+                    .into_iter()
+                    .filter_map(|content| match content {
+                        ResourceContents::TextResourceContents { text, .. } => Some(text),
+                        _ => None,
+                    })
+                    .collect();
+                Ok(parts.join("\n\n"))
+            }
+            McpContextSource::Tool { name } => {
+                let result = self
+                    .service
+                    .call_tool(
+                        CallToolRequestParams::new(name.clone())
+                            .with_arguments(JsonObject::new()),
+                    )
+                    .await
+                    .map_err(|err| McpError::CallFailed(err.to_string()))?;
+                if result.is_error == Some(true) {
+                    return Err(McpError::CallFailed(
+                        ToolResult::from(result).text,
+                    ));
+                }
+                Ok(ToolResult::from(result).text)
+            }
+        }
+    }
+}
+
+const MAX_MCP_CONTEXT_CHARS: usize = 8_000;
+
+fn truncate_context(text: String) -> Option<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut out: String = trimmed.chars().take(MAX_MCP_CONTEXT_CHARS).collect();
+    if trimmed.chars().count() > MAX_MCP_CONTEXT_CHARS {
+        out.push('…');
+    }
+    Some(out)
 }
 
 /// One remote MCP tool, exposed through the local [`Tool`] trait.
@@ -235,9 +307,15 @@ struct CachedEndpoint {
     fetched: Instant,
     client: Arc<McpClient>,
     specs: Vec<ToolSpec>,
+    guidance: Option<String>,
 }
 
-type CacheKey = (String, String, Vec<(String, String)>);
+type CacheKey = (
+    String,
+    String,
+    Vec<(String, String)>,
+    Option<McpContextSource>,
+);
 type Cache = Arc<Mutex<HashMap<CacheKey, CachedEndpoint>>>;
 
 /// Registers an MCP server's tools as local tools for each agent.
@@ -267,6 +345,7 @@ impl McpToolFactory {
             endpoint.url.clone(),
             endpoint.token.clone(),
             endpoint.headers.clone(),
+            endpoint.context.clone(),
         );
         if let Some(entry) = self.cache.lock().unwrap().get(&key)
             && entry.fetched.elapsed() < self.ttl
@@ -275,10 +354,25 @@ impl McpToolFactory {
         }
         let client = Arc::new(McpClient::connect(endpoint).await?);
         let specs = client.list_tools().await?;
+        let guidance = match &endpoint.context {
+            Some(source) => match client.read_context(source).await {
+                Ok(text) => truncate_context(text),
+                Err(err) => {
+                    tracing::warn!(
+                        endpoint = %endpoint.url,
+                        error = %err,
+                        "failed to load MCP server context"
+                    );
+                    None
+                }
+            },
+            None => None,
+        };
         let entry = CachedEndpoint {
             fetched: Instant::now(),
             client,
             specs,
+            guidance,
         };
         self.cache.lock().unwrap().insert(key, entry.clone());
         Ok(entry)
@@ -292,6 +386,11 @@ impl ToolFactory for McpToolFactory {
         let mut registry = ToolRegistry::new();
         for endpoint in &endpoints {
             let cached = self.cached(endpoint).await?;
+            if let Some(guidance) = &cached.guidance {
+                registry.add_prompt_section(format!(
+                    "MCP server context:\n{guidance}"
+                ));
+            }
             for spec in &cached.specs {
                 registry.register(Arc::new(McpTool {
                     client: cached.client.clone(),
@@ -315,6 +414,7 @@ mod tests {
             url: "http://127.0.0.1:1/mcp".into(),
             token: "token".into(),
             headers: vec![("bad header".into(), "value".into())],
+            context: None,
         };
         let err = match McpClient::connect(&endpoint).await {
             Ok(_) => panic!("invalid header name should fail before connecting"),
@@ -327,7 +427,7 @@ mod tests {
     }
 
     use axum::extract::State;
-    use axum::http::HeaderMap;
+    use axum::http::{HeaderMap, StatusCode};
     use axum::response::{IntoResponse, Response};
     use axum::routing::post;
     use serde_json::json;
@@ -487,6 +587,7 @@ mod tests {
                     url: self.url.clone(),
                     token: "secret".into(),
                     headers: vec![],
+                    context: None,
                 }])
             } else {
                 Err(McpError::Resolver(format!(
@@ -495,6 +596,180 @@ mod tests {
                 )))
             }
         }
+    }
+
+    async fn modern_handler(
+        State(recorded): State<Arc<Mutex<Recorded>>>,
+        headers: HeaderMap,
+        Json(request): Json<Value>,
+    ) -> Response {
+        {
+            let mut recorded = recorded.lock().unwrap();
+            recorded.requests.push(request.clone());
+            recorded.auth.push(
+                headers
+                    .get("authorization")
+                    .and_then(|value| value.to_str().ok())
+                    .unwrap_or_default()
+                    .to_string(),
+            );
+        }
+        let method = request
+            .get("method")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let id = request.get("id").cloned().unwrap_or(Value::Null);
+        if method.starts_with("notifications/") {
+            return StatusCode::ACCEPTED.into_response();
+        }
+        let result = match method {
+            "server/discover" => json!({
+                "resultType": "complete",
+                "supportedVersions": ["2026-07-28"],
+                "capabilities": {"tools": {}, "resources": {}},
+                "_meta": {
+                    "io.modelcontextprotocol/serverInfo": {
+                        "name": "mock-modern",
+                        "version": "1.0.0"
+                    }
+                },
+                "ttlMs": 0,
+                "cacheScope": "private"
+            }),
+            "tools/list" => json!({
+                "resultType": "complete",
+                "tools": [tool("echo", "echo text"), tool("context_tool", "returns context")],
+                "ttlMs": 0,
+                "cacheScope": "private"
+            }),
+            "resources/read" => json!({
+                "resultType": "complete",
+                "contents": [{
+                    "uri": "custos://skills/index",
+                    "mimeType": "text/markdown",
+                    "text": "# Available Skills\n\n- `demo-skill` — Demo skill"
+                }],
+                "ttlMs": 0,
+                "cacheScope": "private"
+            }),
+            "tools/call" => {
+                let name = request["params"]["name"].as_str().unwrap_or_default();
+                let text = if name == "context_tool" {
+                    "context returned by tool"
+                } else {
+                    "echo:ok"
+                };
+                json!({
+                    "resultType": "complete",
+                    "content": [{"type": "text", "text": text}],
+                    "isError": false
+                })
+            }
+            _ => json!({"resultType": "complete"}),
+        };
+        (
+            StatusCode::OK,
+            Json(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": result,
+            })),
+        )
+            .into_response()
+    }
+
+    async fn spawn_modern_mock() -> (String, Arc<Mutex<Recorded>>) {
+        let recorded = Arc::new(Mutex::new(Recorded::default()));
+        let agent = axum::Router::new()
+            .route("/mcp", post(modern_handler))
+            .with_state(recorded.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, agent).await.unwrap() });
+        (format!("http://{addr}/mcp"), recorded)
+    }
+
+    #[tokio::test]
+    async fn modern_server_context_resource_is_injected_into_system_prompt() {
+        let (url, recorded) = spawn_modern_mock().await;
+        let factory = McpToolFactory::with_ttl(
+            Arc::new(move |_: &AgentBinding| {
+                Ok(vec![McpEndpoint {
+                    url: url.clone(),
+                    token: "secret".into(),
+                    headers: vec![],
+                    context: Some(McpContextSource::Resource {
+                        uri: "custos://skills/index".into(),
+                    }),
+                }])
+            }),
+            Duration::from_secs(60),
+        );
+        let registry = factory.build(&binding()).await.unwrap();
+        assert!(registry.get("echo").is_some());
+        assert_eq!(registry.prompt_sections().len(), 1);
+        let prompt = registry.compose_system_prompt("base prompt");
+        assert!(prompt.starts_with("base prompt\n\nMCP server context:\n"));
+        assert!(prompt.contains("demo-skill"));
+
+        let methods: Vec<String> = recorded
+            .lock()
+            .unwrap()
+            .requests
+            .iter()
+            .filter_map(|request| request["method"].as_str().map(str::to_string))
+            .collect();
+        assert_eq!(methods.first().map(String::as_str), Some("server/discover"));
+        assert!(!methods.iter().any(|method| method == "initialize"));
+        assert!(methods.iter().any(|method| method == "resources/read"));
+    }
+
+    #[tokio::test]
+    async fn modern_server_context_tool_is_supported_as_fallback() {
+        let (url, _recorded) = spawn_modern_mock().await;
+        let factory = McpToolFactory::with_ttl(
+            Arc::new(move |_: &AgentBinding| {
+                Ok(vec![McpEndpoint {
+                    url: url.clone(),
+                    token: "secret".into(),
+                    headers: vec![],
+                    context: Some(McpContextSource::Tool {
+                        name: "context_tool".into(),
+                    }),
+                }])
+            }),
+            Duration::from_secs(60),
+        );
+        let registry = factory.build(&binding()).await.unwrap();
+        let prompt = registry.compose_system_prompt("base");
+        assert!(prompt.contains("context returned by tool"));
+    }
+
+    #[tokio::test]
+    async fn auto_lifecycle_falls_back_to_legacy_initialize() {
+        let (url, recorded) = spawn_mock().await;
+        let factory = McpToolFactory::with_ttl(
+            Arc::new(move |_: &AgentBinding| {
+                Ok(vec![McpEndpoint {
+                    url: url.clone(),
+                    token: "secret".into(),
+                    headers: vec![],
+                    context: None,
+                }])
+            }),
+            Duration::from_secs(60),
+        );
+        let registry = factory.build(&binding()).await.unwrap();
+        assert_eq!(registry.openai_specs().len(), 3);
+        let methods: Vec<String> = recorded
+            .lock()
+            .unwrap()
+            .requests
+            .iter()
+            .filter_map(|request| request["method"].as_str().map(str::to_string))
+            .collect();
+        assert!(methods.iter().any(|method| method == "server/discover"));
+        assert!(methods.iter().any(|method| method == "initialize"));
     }
 
     #[tokio::test]
@@ -515,6 +790,7 @@ mod tests {
                     url: url.clone(),
                     token: "secret".into(),
                     headers: vec![],
+                    context: None,
                 }])
             }),
             Duration::from_secs(60),
@@ -557,6 +833,7 @@ mod tests {
                     url: url.clone(),
                     token: "secret".into(),
                     headers: vec![],
+                    context: None,
                 }])
             }),
             Duration::from_secs(60),
@@ -593,6 +870,7 @@ mod tests {
                     url: url.clone(),
                     token: "secret".into(),
                     headers: vec![],
+                    context: None,
                 }])
             }),
             Duration::from_secs(60),

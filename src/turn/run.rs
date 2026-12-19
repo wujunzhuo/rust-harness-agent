@@ -205,6 +205,9 @@ async fn run_turn_inner(
         turn_id,
     };
     let tool_specs = ctx.tools.openai_specs();
+    let system_prompt = bound
+        .tools
+        .compose_system_prompt(&bound.runtime.config.system_prompt);
     // Tool definitions count against the model window too.
     let tool_tokens = counter.count(&serde_json::to_string(&tool_specs).unwrap_or_default());
 
@@ -221,7 +224,7 @@ async fn run_turn_inner(
             turn_deadline,
             build_prompt(
                 context_cfg,
-                &bound.runtime.config.system_prompt,
+                &system_prompt,
                 tool_tokens,
                 bound.runtime.llm.as_ref(),
                 bound

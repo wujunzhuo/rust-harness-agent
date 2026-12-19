@@ -401,6 +401,7 @@ async fn set_mcp(
             url,
             token,
             headers: Vec::new(),
+            context: None,
         });
     }
     let count = endpoints.len();

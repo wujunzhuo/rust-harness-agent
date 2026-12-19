@@ -151,12 +151,16 @@ pub trait Tool: Send + Sync {
 #[derive(Default, Clone)]
 pub struct ToolRegistry {
     tools: HashMap<String, Arc<dyn Tool>>,
+    /// Optional server-provided context sections injected into the turn's
+    /// system prompt (for example an MCP server's skill index).
+    prompt_sections: Vec<String>,
 }
 
 impl std::fmt::Debug for ToolRegistry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ToolRegistry")
             .field("tools", &self.tools.keys().collect::<Vec<_>>())
+            .field("prompt_sections", &self.prompt_sections.len())
             .finish()
     }
 }
@@ -173,6 +177,30 @@ impl ToolRegistry {
 
     pub fn get(&self, name: &str) -> Option<Arc<dyn Tool>> {
         self.tools.get(name).cloned()
+    }
+
+    /// Add a server-provided context section to append to the system prompt.
+    pub fn add_prompt_section(&mut self, section: impl Into<String>) {
+        let section = section.into();
+        if !section.trim().is_empty() {
+            self.prompt_sections.push(section);
+        }
+    }
+
+    /// Read-only view of server-provided prompt sections.
+    pub fn prompt_sections(&self) -> &[String] {
+        &self.prompt_sections
+    }
+
+    /// Combine the agent's configured system prompt with server context.
+    pub fn compose_system_prompt(&self, base: &str) -> String {
+        if self.prompt_sections.is_empty() {
+            base.to_string()
+        } else if base.trim().is_empty() {
+            self.prompt_sections.join("\n\n")
+        } else {
+            format!("{}\n\n{}", base.trim_end(), self.prompt_sections.join("\n\n"))
+        }
     }
 
     /// OpenAI-format `tools[]` entries for the chat-completions request,

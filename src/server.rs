@@ -12,15 +12,15 @@ use crate::agent::ServerCtx;
 
 /// Build the base router (`/health`) so callers can merge other routes into
 /// the same listener. `serve` also merges the turn routes; custom wiring should
-/// merge [`crate::turn_http::router`] itself.
+/// merge [`crate::turn::http::router`] itself.
 pub fn build_router(_ctx: ServerCtx) -> Router {
     Router::new().route("/health", get(|| async { "ok" }))
 }
 
 /// Serve HTTP on `bind_addr` until Ctrl-C, then drain queued session writes.
 pub async fn serve(ctx: ServerCtx, bind_addr: &str) -> Result<(), Box<dyn Error>> {
-    let agent: Router = build_router(ctx.clone()).merge(crate::turn_http::router(
-        crate::turn_http::TurnHttpState { ctx: ctx.clone() },
+    let agent: Router = build_router(ctx.clone()).merge(crate::turn::http::router(
+        crate::turn::http::TurnHttpState { ctx: ctx.clone() },
     ));
 
     // Browsers connect directly to the SSE endpoint, so allow all origins.

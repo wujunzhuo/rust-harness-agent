@@ -29,7 +29,7 @@ Stored events have the shape `{seq, time, type, data}` with `type` values `user/
 1. Implement `AgentProfileResolver` and `TokenVerifier`.
 2. Pick a `SessionStore` (SQLite, Memory, HTTP or a custom implementation).
 3. Build a `ServerCtx` with `with_stores` and a `ServerPolicy` (replaceable via `with_policy`), then add `with_tool_factory`, `with_model_limits`, `with_tool_metadata` or `with_session_close_hook` as needed.
-4. Call `server::serve(ctx, bind_addr)`, or mount `server::build_router(ctx)` together with `turn_http::router(TurnHttpState { ctx })` in your own router (the web demo adds its routes this way).
+4. Call `server::serve(ctx, bind_addr)`, or mount `server::build_router(ctx)` together with `turn::http::router(TurnHttpState { ctx })` in your own router (the web demo adds its routes this way).
 
 ## Demo
 

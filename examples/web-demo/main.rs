@@ -36,7 +36,7 @@ use harness_agent::server::build_router;
 use harness_agent::store::{MemorySessionStore, Result as StoreResult, SessionStore};
 use harness_agent::tool::mcp::{EndpointResolver, McpEndpoint, McpToolFactory};
 use harness_agent::tool::{AgentBinding, ToolFactory};
-use harness_agent::turn_http::{TurnHttpState, router as turn_router};
+use harness_agent::turn::http::{TurnHttpState, router as turn_router};
 
 use crate::auth::{HmacVerifier, issue_access_token, verify_access_token};
 use crate::config::ServerConfig;

@@ -34,8 +34,9 @@ use crate::agent::config::load_by_id;
 use crate::auth::AuthContext;
 use crate::context::ImageRef;
 use crate::error::http::{agent_error, error, session_error, tools_error};
-use crate::turn::{TurnNotifier, run_turn};
-use crate::turn_event::TurnEvent;
+
+use super::event::TurnEvent;
+use super::run::{TurnNotifier, run_turn};
 
 pub const SESSION_HEADER: &str = "x-session-id";
 

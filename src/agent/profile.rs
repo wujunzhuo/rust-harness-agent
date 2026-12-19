@@ -31,7 +31,7 @@ pub struct AgentProfile {
 /// Profile lookup used by every authenticated request.
 #[async_trait]
 pub trait AgentProfileResolver: Send + Sync {
-    async fn profile_by_id(&self, auth: &AuthContext) -> Result<Option<AgentProfile>>;
+    async fn resolve(&self, auth: &AuthContext) -> Result<Option<AgentProfile>>;
 }
 
 /// A single fixed profile served to every authenticated turn.
@@ -53,7 +53,7 @@ impl ConfiguredProfile {
 
 #[async_trait]
 impl AgentProfileResolver for ConfiguredProfile {
-    async fn profile_by_id(&self, _auth: &AuthContext) -> Result<Option<AgentProfile>> {
+    async fn resolve(&self, _auth: &AuthContext) -> Result<Option<AgentProfile>> {
         if self.profile.agent_id.is_empty() {
             return Err(StoreError::Decode("agent profile has no id".into()));
         }

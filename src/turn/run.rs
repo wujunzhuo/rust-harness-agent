@@ -9,7 +9,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 use uuid::Uuid;
 
-use crate::agent::BoundApp;
+use crate::agent::BoundAgent;
 use crate::context::{ChatMessage, ImageRef, ToolCallRequest};
 use crate::error::AgentError;
 use crate::llm::{LlmDelta, LlmRequestContext, LlmTokenCounter, validate_completion};
@@ -133,7 +133,7 @@ pub async fn run_turn(
     session_id: &str,
     user_text: &str,
     images: Vec<ImageRef>,
-    bound: &BoundApp,
+    bound: &BoundAgent,
     turn_id: u64,
     token: CancellationToken,
 ) -> Result<TurnResult, AgentError> {
@@ -161,19 +161,19 @@ async fn run_turn_inner(
     session_id: &str,
     user_text: &str,
     images: Vec<ImageRef>,
-    bound: &BoundApp,
+    bound: &BoundAgent,
     turn_id: u64,
     token: CancellationToken,
 ) -> Result<TurnResult, AgentError> {
     let agent_id = bound.agent_id.as_str();
     // One absolute budget for the whole turn. Each phase (prompt assembly,
     // LLM calls, semaphore queue and tool execution) is capped by it.
-    let turn_deadline = Instant::now() + bound.state.config.turn_timeout;
-    let request_model = bound.state.llm.model().map(str::to_string);
+    let turn_deadline = Instant::now() + bound.runtime.config.turn_timeout;
+    let request_model = bound.runtime.llm.model().map(str::to_string);
     // Provider-reported usage is per LLM call; a tool loop makes several.
     let mut usage_totals: Option<(u64, u64, u64)> = None;
     let mut reported_model: Option<String> = None;
-    let context_cfg = &bound.state.config.context;
+    let context_cfg = &bound.runtime.config.context;
     let counter = LlmTokenCounter::new(context_cfg.tokenizer);
     // Count once at write time; the cache is stored with the message so later
     // prompt assembly never has to re-encode large tool outputs.
@@ -208,7 +208,7 @@ async fn run_turn_inner(
     // Tool definitions count against the model window too.
     let tool_tokens = counter.count(&serde_json::to_string(&tool_specs).unwrap_or_default());
 
-    for iteration in 0..bound.state.config.max_tool_iterations {
+    for iteration in 0..bound.runtime.config.max_tool_iterations {
         if token.is_cancelled() {
             return Ok(TurnOutcome::Cancelled.into());
         }
@@ -221,11 +221,11 @@ async fn run_turn_inner(
             turn_deadline,
             build_prompt(
                 context_cfg,
-                &bound.state.config.system_prompt,
+                &bound.runtime.config.system_prompt,
                 tool_tokens,
-                bound.state.llm.as_ref(),
+                bound.runtime.llm.as_ref(),
                 bound
-                    .state
+                    .runtime
                     .config
                     .llm_timeout
                     .min(turn_deadline.saturating_duration_since(Instant::now())),
@@ -273,11 +273,11 @@ async fn run_turn_inner(
         // One absolute deadline for this LLM call: it starts before `send()`
         // and is carried through headers and the whole stream, so a slow
         // provider cannot spend the budget before the first byte arrives.
-        let deadline = turn_deadline.min(Instant::now() + bound.state.config.llm_timeout);
+        let deadline = turn_deadline.min(Instant::now() + bound.runtime.config.llm_timeout);
         // Opening the HTTP stream (including waiting for headers) races
         // cancellation as well.
         let mut stream = tokio::select! {
-            opened = bound.state.llm.stream_chat(deadline, llm_messages, &tool_specs, &llm_context) => match opened {
+            opened = bound.runtime.llm.stream_chat(deadline, llm_messages, &tool_specs, &llm_context) => match opened {
                 Ok(stream) => stream,
                 Err(_) if token.is_cancelled() => return Ok(TurnOutcome::Cancelled.into()),
                 Err(err) => return Err(err),
@@ -466,7 +466,7 @@ async fn run_turn_inner(
             tools = ?calls.iter().map(|call| call.name.as_str()).collect::<Vec<_>>(),
             "executing tool calls"
         );
-        let tool_deadline = turn_deadline.min(Instant::now() + bound.state.config.tool_timeout);
+        let tool_deadline = turn_deadline.min(Instant::now() + bound.runtime.config.tool_timeout);
         let outcomes = run_tool_calls(
             notify,
             &ctx,

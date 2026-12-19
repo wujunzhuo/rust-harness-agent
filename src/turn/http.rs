@@ -30,7 +30,7 @@ use tokio::sync::mpsc;
 use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 
-use crate::agent::{BoundApp, ServerCtx};
+use crate::agent::{BoundAgent, ServerCtx};
 use crate::agent::config::load_by_id;
 use crate::auth::AuthContext;
 use crate::context::ImageRef;
@@ -325,7 +325,7 @@ async fn turn_inner(state: TurnHttpState, headers: HeaderMap, body: Bytes) -> Re
     };
     let turn_id = turn_handle.turn_id();
     let metadata = (state.ctx.tool_metadata)(&auth).await;
-    let bound = match BoundApp::from_loaded(
+    let bound = match BoundAgent::from_loaded(
         &loaded,
         &auth,
         state.ctx.tools.clone(),
@@ -426,7 +426,7 @@ async fn turn_inner(state: TurnHttpState, headers: HeaderMap, body: Bytes) -> Re
             .sessions
             .end_turn(&run_agent, &run_sub, &run_sid, &turn_handle)
             .await;
-        let fallback_model = bound.state.llm.model().map(str::to_string);
+        let fallback_model = bound.runtime.llm.model().map(str::to_string);
         let finished = match result {
             Ok(turn) => {
                 tracing::info!(

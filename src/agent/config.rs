@@ -82,7 +82,7 @@ pub async fn load_by_id(
     auth: &AuthContext,
 ) -> Result<Option<LoadedAgent>, ProfileError> {
     let Some(row) = store
-        .profile_by_id(auth)
+        .resolve(auth)
         .await
         .map_err(|err| ProfileError::Storage(err.to_string()))?
     else {

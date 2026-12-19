@@ -109,7 +109,7 @@ impl DemoProfiles {
 
 #[async_trait]
 impl AgentProfileResolver for DemoProfiles {
-    async fn profile_by_id(&self, auth: &AuthContext) -> StoreResult<Option<AgentProfile>> {
+    async fn resolve(&self, auth: &AuthContext) -> StoreResult<Option<AgentProfile>> {
         let mut entries = self.entries.write().await;
         match entries.get(&auth.agent_id) {
             Some((profile, _, expires)) if *expires > Instant::now() => Ok(Some(profile.clone())),

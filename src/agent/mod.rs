@@ -1,6 +1,6 @@
 //! Agent runtime wiring.
 //!
-//! [`BoundApp`] carries the verified identity and per-agent state for one turn.
+//! [`BoundAgent`] carries the verified identity and per-agent runtime for one turn.
 //! It is built from an authenticated [`AuthContext`] and a loaded [`LoadedAgent`].
 
 pub mod config;
@@ -162,7 +162,7 @@ impl ServerCtx {
 
 /// Per-agent runtime state for one turn.
 #[derive(Clone)]
-pub struct AgentState {
+pub struct AgentRuntime {
     /// LLM provider client for this agent.
     pub llm: Arc<dyn LlmClient>,
     /// This agent's runtime configuration.
@@ -171,7 +171,7 @@ pub struct AgentState {
 
 /// The agent and subject a turn is bound to, resolved from the verified token.
 #[derive(Clone)]
-pub struct BoundApp {
+pub struct BoundAgent {
     /// Extra MCP `_meta` for this turn.
     pub metadata: Map<String, Value>,
     /// Agent id; namespaces this turn's sessions.
@@ -181,14 +181,14 @@ pub struct BoundApp {
     /// Full verified context from the access token.
     pub auth: AuthContext,
     /// Per-agent LLM client + config.
-    pub state: AgentState,
+    pub runtime: AgentRuntime,
     /// This turn's tool registry.
     pub tools: Arc<ToolRegistry>,
     /// Process-local per-agent limit shared across turns.
     pub tool_semaphore: Arc<tokio::sync::Semaphore>,
 }
 
-impl BoundApp {
+impl BoundAgent {
     pub(crate) async fn from_loaded(
         loaded: &LoadedAgent,
         auth: &AuthContext,
@@ -210,7 +210,7 @@ impl BoundApp {
             agent_id: loaded.agent_id.clone(),
             subject_id: auth.subject_id.clone(),
             auth: auth.clone(),
-            state: AgentState {
+            runtime: AgentRuntime {
                 llm: Arc::new(ChatClient::new(&config)),
                 config,
             },

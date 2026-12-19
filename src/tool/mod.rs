@@ -69,12 +69,16 @@ pub struct ToolContext {
     /// Session this tool call belongs to. Remote backends use it to scope
     /// per-session state (e.g. MCP `_meta.session_id`).
     pub session_id: String,
+    /// 1-based turn number within the session. Forwarded as MCP
+    /// `_meta.turn_id` so remote tool execution can be correlated with local
+    /// logs and stored turn history. Zero when a tool runs outside a turn.
+    pub turn_id: u64,
     /// Verified end-user id from the access token, available to every tool.
     pub subject_id: String,
     /// Extra `_meta` merged into MCP `tools/call` requests, supplied by
     /// [`crate::agent::ServerCtx::with_tool_metadata`]. Caller keys must be
-    /// namespaced; reserved keys `subject_id` and `session_id` are written by
-    /// the engine and cannot be overridden.
+    /// namespaced; reserved keys `subject_id`, `session_id` and `turn_id` are
+    /// written by the engine and cannot be overridden.
     pub metadata: Map<String, Value>,
 }
 
@@ -84,6 +88,7 @@ impl ToolContext {
             tools,
             tool_semaphore,
             session_id: String::new(),
+            turn_id: 0,
             subject_id: String::new(),
             metadata: Map::new(),
         }

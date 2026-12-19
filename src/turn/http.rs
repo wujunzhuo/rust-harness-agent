@@ -173,6 +173,12 @@ async fn cancel(State(state): State<TurnHttpState>, headers: HeaderMap) -> Respo
         Some(id) => id.to_string(),
         None => return error(StatusCode::BAD_REQUEST, "missing_session_id"),
     };
+    tracing::info!(
+        agent_id = %auth.agent_id,
+        subject = %auth.subject_id,
+        session_id = %session_id,
+        "turn cancel requested"
+    );
     state
         .ctx
         .sessions
@@ -217,6 +223,12 @@ async fn close(State(state): State<TurnHttpState>, headers: HeaderMap) -> Respon
     {
         tracing::error!(err = %err, "session close hook failed");
     }
+    tracing::info!(
+        agent_id = %auth.agent_id,
+        subject = %auth.subject_id,
+        session_id = %session_id,
+        "session close requested"
+    );
     StatusCode::NO_CONTENT.into_response()
 }
 
@@ -311,6 +323,7 @@ async fn turn_inner(state: TurnHttpState, headers: HeaderMap, body: Bytes) -> Re
         Ok(handle) => handle,
         Err(err) => return session_error(&err),
     };
+    let turn_id = turn_handle.turn_id();
     let metadata = (state.ctx.tool_metadata)(&auth).await;
     let bound = match BoundApp::from_loaded(
         &loaded,
@@ -335,6 +348,7 @@ async fn turn_inner(state: TurnHttpState, headers: HeaderMap, body: Bytes) -> Re
         agent_id = %agent_id,
         subject = %subject,
         session_id = %session_id,
+        turn_id = turn_id,
         run_id = %run_id,
         prompt_chars = prompt.chars().count(),
         images = images.len(),
@@ -404,7 +418,7 @@ async fn turn_inner(state: TurnHttpState, headers: HeaderMap, body: Bytes) -> Re
             &prompt,
             images,
             &bound,
-            turn_handle.turn_id(),
+            turn_id,
             turn_handle.token().clone(),
         )
         .await;
@@ -417,6 +431,7 @@ async fn turn_inner(state: TurnHttpState, headers: HeaderMap, body: Bytes) -> Re
             Ok(turn) => {
                 tracing::info!(
                     session_id = %run_sid,
+                    turn_id = turn_id,
                     outcome = ?turn.outcome,
                     usage = ?turn.usage,
                     "turn finished"
@@ -443,7 +458,12 @@ async fn turn_inner(state: TurnHttpState, headers: HeaderMap, body: Bytes) -> Re
                 finished.into()
             }
             Err(err) => {
-                tracing::error!(err = %err, session_id = %run_sid, "turn failed");
+                tracing::error!(
+                    err = %err,
+                    session_id = %run_sid,
+                    turn_id = turn_id,
+                    "turn failed"
+                );
                 Event::run_error(err.to_string())
             }
         };

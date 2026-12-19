@@ -10,6 +10,7 @@ A server-side agent engine in Rust. HTTP + SSE carries AG-UI 1.0; session histor
 - `ServerPolicy` holds process-wide `RuntimeLimits` (timeouts, tool loop/concurrency caps) and `ContextDefaults` (compression/summary policy). Per-agent context overrides come from `AgentProfile.context_config_json` and resolve into `ContextPolicy`; model window/output defaults come from `ModelLimits` (default `128K / 4K`).
 - LLM protocols implement the `llm::LlmClient` trait, with protocol-neutral deltas. OpenAI-compatible chat completions lives in `llm::chat`; token counting lives in `llm::token`. New protocols (e.g. Anthropic Messages) can be added beside `chat`.
 - Tool sets are built per turn by `ToolFactory`; there are no built-in tools. The `tool::mcp` module exposes remote MCP servers (streamable HTTP) as local tools through `rmcp`, with an `EndpointResolver` selecting the servers for each agent.
+- Observability: each `run_turn` runs inside a `turn` tracing span carrying `agent_id`, `subject_id`, `session_id` and the 1-based `turn_id` stored on its messages; every tool call runs in a child `tool_call{tool, call_id}` span. MCP `tools/call` also forwards reserved `_meta.session_id`, `_meta.turn_id` and `_meta.subject_id` so downstream sandbox/tool services can record the same correlation ids.
 - All library error types live in the `error` module (`AgentError`, `AuthError`, `ProfileError`, `SessionError`, `SessionCloseError`, `StoreError`, `ToolError`, `McpError`, `EndpointValidationError`); HTTP error responses are in `error::http`.
 
 ## Endpoints

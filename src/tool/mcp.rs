@@ -175,7 +175,7 @@ impl Tool for McpTool {
 
         let mut meta = RequestMetaObject::new();
         // Supplied metadata first; reserved keys below win so a
-        // tool cannot spoof the session or subject identity.
+        // tool cannot spoof the session, turn or subject identity.
         for (key, value) in &ctx.metadata {
             meta.insert(key.clone(), value.clone());
         }
@@ -184,6 +184,9 @@ impl Tool for McpTool {
         }
         if !ctx.session_id.is_empty() {
             meta.insert("session_id".to_string(), json!(ctx.session_id));
+        }
+        if ctx.turn_id != 0 {
+            meta.insert("turn_id".to_string(), json!(ctx.turn_id));
         }
         let mut params =
             CallToolRequestParams::new(self.spec.name.clone()).with_arguments(arguments);
@@ -464,6 +467,7 @@ mod tests {
     fn context(tools: Arc<ToolRegistry>) -> ToolContext {
         let mut ctx = ToolContext::new(tools, Arc::new(Semaphore::new(2)));
         ctx.session_id = "session-1".into();
+        ctx.turn_id = 7;
         ctx.subject_id = "subject-1".into();
         ctx.metadata.insert("acme/context".into(), json!("ctx-1"));
         ctx
@@ -503,6 +507,7 @@ mod tests {
 
     #[tokio::test]
     async fn lists_and_calls_tools_with_bearer_and_session_meta() {
+        // Reserved `_meta` includes session_id, turn_id and subject_id.
         let (url, recorded) = spawn_mock().await;
         let factory = McpToolFactory::with_ttl(
             Arc::new(move |_: &AgentBinding| {
@@ -538,6 +543,7 @@ mod tests {
             .find(|request| request["method"] == "tools/call")
             .expect("tools/call was sent");
         assert_eq!(call["params"]["_meta"]["session_id"], json!("session-1"));
+        assert_eq!(call["params"]["_meta"]["turn_id"], json!(7));
         assert_eq!(call["params"]["_meta"]["subject_id"], json!("subject-1"));
         assert_eq!(call["params"]["_meta"]["acme/context"], json!("ctx-1"));
     }

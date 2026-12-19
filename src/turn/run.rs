@@ -6,6 +6,7 @@ use std::sync::Arc;
 use futures::StreamExt;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
+use tracing::Instrument;
 use uuid::Uuid;
 
 use crate::agent::BoundApp;
@@ -136,6 +137,34 @@ pub async fn run_turn(
     turn_id: u64,
     token: CancellationToken,
 ) -> Result<TurnResult, AgentError> {
+    // Every event emitted while this turn runs (prompt assembly, LLM client,
+    // tool execution, store I/O) inherits these correlation ids.
+    let turn_span = tracing::info_span!(
+        "turn",
+        agent_id = %bound.agent_id,
+        subject_id = %subject_id,
+        session_id = %session_id,
+        turn_id = turn_id,
+    );
+    run_turn_inner(
+        notify, sessions, subject_id, session_id, user_text, images, bound, turn_id, token,
+    )
+    .instrument(turn_span)
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_turn_inner(
+    notify: &TurnNotifier,
+    sessions: &SessionRegistry,
+    subject_id: &str,
+    session_id: &str,
+    user_text: &str,
+    images: Vec<ImageRef>,
+    bound: &BoundApp,
+    turn_id: u64,
+    token: CancellationToken,
+) -> Result<TurnResult, AgentError> {
     let agent_id = bound.agent_id.as_str();
     // One absolute budget for the whole turn. Each phase (prompt assembly,
     // LLM calls, semaphore queue and tool execution) is capped by it.
@@ -160,10 +189,10 @@ pub async fn run_turn(
         .await?;
     // Per-turn tool context: the agent's tool registry and concurrency limit.
     let mut ctx = ToolContext::new(bound.tools.clone(), bound.tool_semaphore.clone());
-    // Remote tools (e.g. MCP) scope per-session state with `_meta.session_id`.
-    // Without this, each backend invents its own session id and the harness
-    // cannot delete that state when the agent session ends.
+    // Remote tools (e.g. MCP) scope per-session state with `_meta.session_id`
+    // and correlate executions by `_meta.turn_id`.
     ctx.session_id = session_id.to_string();
+    ctx.turn_id = turn_id;
     // Extra `_meta` is computed from the verified auth context when the turn
     // is bound; the model cannot supply or alter these values.
     ctx.metadata = bound.metadata.clone();
@@ -229,6 +258,7 @@ pub async fn run_turn(
 
         tracing::debug!(
             session_id = %session_id,
+            turn_id = turn_id,
             iteration,
             messages = llm_messages.len(),
             tools = tool_specs.len(),
@@ -376,6 +406,7 @@ pub async fn run_turn(
         }
         tracing::debug!(
             session_id = %session_id,
+            turn_id = turn_id,
             iteration,
             finish_reason = ?finish_reason,
             tool_calls = tool_calls.len(),
@@ -425,13 +456,22 @@ pub async fn run_turn(
         // stops them cooperatively.
         tracing::info!(
             session_id = %session_id,
+            turn_id = turn_id,
             calls = calls.len(),
             tools = ?calls.iter().map(|call| call.name.as_str()).collect::<Vec<_>>(),
             "executing tool calls"
         );
         let tool_deadline = turn_deadline.min(Instant::now() + bound.state.config.tool_timeout);
-        let outcomes =
-            run_tool_calls(notify, &ctx, &session_id, &calls, &token, tool_deadline).await;
+        let outcomes = run_tool_calls(
+            notify,
+            &ctx,
+            &session_id,
+            turn_id,
+            &calls,
+            &token,
+            tool_deadline,
+        )
+        .await;
         let mut batch = Vec::with_capacity(calls.len() + 1);
         batch.push((
             counted(

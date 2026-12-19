@@ -3,6 +3,7 @@
 use futures::future::join_all;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
+use tracing::Instrument;
 
 use crate::context::ToolCallRequest;
 use crate::error::ToolError;
@@ -23,6 +24,7 @@ pub(super) async fn run_tool_calls(
     notify: &TurnNotifier,
     agent: &ToolContext,
     session_id: &str,
+    turn_id: u64,
     calls: &[ToolCallRequest],
     token: &CancellationToken,
     deadline: Instant,
@@ -31,6 +33,7 @@ pub(super) async fn run_tool_calls(
     for call in calls {
         tracing::info!(
             session_id = %session_label,
+            turn_id = turn_id,
             call_id = %call.id,
             tool = %call.name,
             "tool call started"
@@ -45,6 +48,7 @@ pub(super) async fn run_tool_calls(
         match result {
             Ok(result) => tracing::info!(
                 session_id = %session_label,
+                turn_id = turn_id,
                 call_id = %call.id,
                 tool = %call.name,
                 output_chars = result.text.chars().count(),
@@ -52,6 +56,7 @@ pub(super) async fn run_tool_calls(
             ),
             Err(err) => tracing::warn!(
                 session_id = %session_label,
+                turn_id = turn_id,
                 call_id = %call.id,
                 tool = %call.name,
                 err = %err,
@@ -84,8 +89,11 @@ where
         let call = call.clone();
         let token = token.clone();
         let on_result = on_result.clone();
+        let span = tracing::info_span!("tool_call", tool = %call.name, call_id = %call.id);
         async move {
-            let result = execute_one(&agent, &call, deadline, &token).await;
+            let result = execute_one(&agent, &call, deadline, &token)
+                .instrument(span)
+                .await;
             on_result(&call, &result);
             result
         }

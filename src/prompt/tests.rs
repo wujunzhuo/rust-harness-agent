@@ -59,6 +59,7 @@ async fn fast_path_returns_system_plus_history() {
         "agent",
         "subject",
         &id,
+        &crate::llm::LlmRequestContext::default(),
         &CancellationToken::new(),
     )
     .await
@@ -120,6 +121,7 @@ async fn checkpoint_summary_is_prepended_without_resending_covered_messages() {
         "agent",
         "subject",
         &id,
+        &crate::llm::LlmRequestContext::default(),
         &CancellationToken::new(),
     )
     .await
@@ -201,6 +203,7 @@ async fn checkpoint_summary_is_followed_by_messages_after_the_checkpoint() {
         "agent",
         "subject",
         &id,
+        &crate::llm::LlmRequestContext::default(),
         &CancellationToken::new(),
     )
     .await
@@ -235,6 +238,7 @@ async fn fixed_parts_that_do_not_fit_are_reported_as_overflow() {
         "agent",
         "subject",
         &id,
+        &crate::llm::LlmRequestContext::default(),
         &CancellationToken::new(),
     )
     .await
@@ -273,6 +277,7 @@ async fn oversized_newest_turn_is_reported_instead_of_truncated() {
         "agent",
         "subject",
         &id,
+        &crate::llm::LlmRequestContext::default(),
         &CancellationToken::new(),
     )
     .await
@@ -315,6 +320,7 @@ async fn small_explicit_budget_does_not_reject_a_newest_turn_that_fits_the_windo
         "agent",
         "subject",
         &id,
+        &crate::llm::LlmRequestContext::default(),
         &CancellationToken::new(),
     )
     .await

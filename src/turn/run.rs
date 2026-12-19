@@ -12,7 +12,7 @@ use uuid::Uuid;
 use crate::agent::BoundApp;
 use crate::context::{ChatMessage, ImageRef, ToolCallRequest};
 use crate::error::AgentError;
-use crate::llm::{LlmDelta, LlmTokenCounter, validate_completion};
+use crate::llm::{LlmDelta, LlmRequestContext, LlmTokenCounter, validate_completion};
 use crate::prompt::{Prepared, build_prompt};
 use crate::session::SessionRegistry;
 use crate::tool::ToolContext;
@@ -200,6 +200,10 @@ async fn run_turn_inner(
     // credentials for per-user data access).
     ctx.subject_id = bound.auth.subject_id.clone();
     let session_id = session_id.to_string();
+    let llm_context = LlmRequestContext {
+        session_id: session_id.clone(),
+        turn_id,
+    };
     let tool_specs = ctx.tools.openai_specs();
     // Tool definitions count against the model window too.
     let tool_tokens = counter.count(&serde_json::to_string(&tool_specs).unwrap_or_default());
@@ -229,6 +233,7 @@ async fn run_turn_inner(
                 agent_id,
                 subject_id,
                 &session_id,
+                &llm_context,
                 &token,
             ),
         )
@@ -272,7 +277,7 @@ async fn run_turn_inner(
         // Opening the HTTP stream (including waiting for headers) races
         // cancellation as well.
         let mut stream = tokio::select! {
-            opened = bound.state.llm.stream_chat(deadline, llm_messages, &tool_specs) => match opened {
+            opened = bound.state.llm.stream_chat(deadline, llm_messages, &tool_specs, &llm_context) => match opened {
                 Ok(stream) => stream,
                 Err(_) if token.is_cancelled() => return Ok(TurnOutcome::Cancelled.into()),
                 Err(err) => return Err(err),

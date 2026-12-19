@@ -29,7 +29,14 @@ use crate::agent::config::AgentConfig;
 use crate::context::{ChatMessage, Role};
 use crate::error::AgentError;
 
-use super::{Deadline, DeltaStream, FinishReason, LlmClient, LlmDelta, validate_completion};
+use super::{
+    Deadline, DeltaStream, FinishReason, LlmClient, LlmDelta, LlmRequestContext,
+    validate_completion,
+};
+
+/// Correlation headers attached to upstream chat-completion requests.
+const SESSION_ID_HEADER: &str = "X-Session-Id";
+const TURN_ID_HEADER: &str = "X-Turn-Id";
 
 /// Fallback backoff when a retryable failure has no usable `Retry-After`.
 const RETRY_BACKOFF: Duration = Duration::from_millis(500);
@@ -90,11 +97,12 @@ impl ChatClient {
         deadline: Deadline,
         messages: Vec<ChatMessage>,
         tools: &[Value],
+        context: &LlmRequestContext,
     ) -> Result<DeltaStream, AgentError> {
         let limit = i32::try_from(self.config.context.max_output_tokens).map_err(|_| {
             AgentError::Internal("max output tokens exceeds the supported integer range".into())
         })?;
-        self.stream_chat_with(deadline, messages, tools, Some(limit as u32))
+        self.stream_chat_with(deadline, messages, tools, Some(limit as u32), context)
             .await
     }
 
@@ -110,6 +118,7 @@ impl ChatClient {
         messages: Vec<ChatMessage>,
         tools: &[Value],
         max_completion_tokens: Option<u32>,
+        context: &LlmRequestContext,
     ) -> Result<DeltaStream, AgentError> {
         let messages = Arc::new(messages);
         // Only failures before the body starts streaming are safe to retry:
@@ -117,7 +126,7 @@ impl ChatClient {
         let mut retried = false;
         loop {
             match self
-                .send_chat(deadline, messages.clone(), tools, max_completion_tokens)
+                .send_chat(deadline, messages.clone(), tools, max_completion_tokens, context)
                 .await
             {
                 Ok(response) => {
@@ -153,11 +162,14 @@ impl ChatClient {
         messages: Arc<Vec<ChatMessage>>,
         tools: &[Value],
         max_completion_tokens: Option<u32>,
+        context: &LlmRequestContext,
     ) -> Result<reqwest::Response, (AgentError, Option<Duration>)> {
         let body = PromptBody::new(self.model(), messages, tools, max_completion_tokens);
         let url = self.chat_completions_url();
         tracing::debug!(
             model = self.model().unwrap_or("<provider-default>"),
+            session_id = %context.session_id,
+            turn_id = context.turn_id,
             messages = body.messages.len(),
             tools = tools.len(),
             url = %url,
@@ -171,6 +183,12 @@ impl ChatClient {
             .body(reqwest::Body::wrap_stream(body));
         if !self.config.llm_api_key.is_empty() {
             request = request.bearer_auth(&self.config.llm_api_key);
+        }
+        if !context.session_id.is_empty() {
+            request = request.header(SESSION_ID_HEADER, &context.session_id);
+        }
+        if context.turn_id != 0 {
+            request = request.header(TURN_ID_HEADER, context.turn_id.to_string());
         }
 
         // One deadline governs every await below. In particular, a provider
@@ -188,6 +206,8 @@ impl ChatClient {
         tracing::debug!(
             status = %status,
             model = ?self.model(),
+            session_id = %context.session_id,
+            turn_id = context.turn_id,
             "LLM response received"
         );
 
@@ -209,6 +229,8 @@ impl ChatClient {
             tracing::warn!(
                 status = %status,
                 model = ?self.model(),
+                session_id = %context.session_id,
+                turn_id = context.turn_id,
                 "LLM request failed"
             );
             // Error bodies are untrusted too: the status is already known, so
@@ -242,9 +264,10 @@ impl ChatClient {
         deadline: Deadline,
         messages: Vec<ChatMessage>,
         max_completion_tokens: u32,
+        context: &LlmRequestContext,
     ) -> Result<String, AgentError> {
         let mut stream = self
-            .stream_chat_with(deadline, messages, &[], Some(max_completion_tokens))
+            .stream_chat_with(deadline, messages, &[], Some(max_completion_tokens), context)
             .await?;
         let mut text = String::new();
         let mut finish_reason = None;
@@ -281,8 +304,9 @@ impl LlmClient for ChatClient {
         deadline: Deadline,
         messages: Vec<ChatMessage>,
         tools: &[Value],
+        context: &LlmRequestContext,
     ) -> Result<DeltaStream, AgentError> {
-        ChatClient::stream_chat(self, deadline, messages, tools).await
+        ChatClient::stream_chat(self, deadline, messages, tools, context).await
     }
 
     async fn complete(
@@ -290,8 +314,9 @@ impl LlmClient for ChatClient {
         deadline: Deadline,
         messages: Vec<ChatMessage>,
         max_completion_tokens: u32,
+        context: &LlmRequestContext,
     ) -> Result<String, AgentError> {
-        ChatClient::complete(self, deadline, messages, max_completion_tokens).await
+        ChatClient::complete(self, deadline, messages, max_completion_tokens, context).await
     }
 }
 
@@ -1091,7 +1116,14 @@ mod tests {
         let deadline = Instant::now() + Duration::from_millis(100);
 
         let start = Instant::now();
-        let err = match client.stream_chat(deadline, user_message(), &[]).await {
+        let err = match client
+            .stream_chat(
+                deadline,
+                user_message(),
+                &[],
+                &LlmRequestContext::default(),
+            )
+            .await {
             Ok(_) => panic!("expected the deadline to fire"),
             Err(err) => err,
         };
@@ -1119,7 +1151,14 @@ mod tests {
         let deadline = Instant::now() + Duration::from_millis(100);
 
         let start = Instant::now();
-        let err = match client.stream_chat(deadline, user_message(), &[]).await {
+        let err = match client
+            .stream_chat(
+                deadline,
+                user_message(),
+                &[],
+                &LlmRequestContext::default(),
+            )
+            .await {
             Ok(_) => panic!("expected the deadline to fire"),
             Err(err) => err,
         };
@@ -1158,7 +1197,12 @@ mod tests {
 
         let start = Instant::now();
         let mut stream = client
-            .stream_chat(deadline, user_message(), &[])
+            .stream_chat(
+                deadline,
+                user_message(),
+                &[],
+                &LlmRequestContext::default(),
+            )
             .await
             .expect("headers should arrive before the deadline");
         let item = stream
@@ -1178,11 +1222,66 @@ mod tests {
 
         let start = Instant::now();
         let err = client
-            .complete(deadline, user_message(), 32)
+            .complete(
+                deadline,
+                user_message(),
+                32,
+                &LlmRequestContext::default(),
+            )
             .await
             .unwrap_err();
         assert_eq!(err, AgentError::Timeout);
         assert!(start.elapsed() < Duration::from_secs(2), "{err}");
+    }
+
+    #[tokio::test]
+    async fn sends_session_and_turn_correlation_headers() {
+        use axum::http::HeaderMap;
+
+        let recorded = Arc::new(std::sync::Mutex::new(None::<(String, String)>));
+        let captured = recorded.clone();
+        let agent = Router::new().route(
+            "/chat/completions",
+            post(move |headers: HeaderMap| {
+                let captured = captured.clone();
+                async move {
+                    let session = headers
+                        .get("x-session-id")
+                        .and_then(|value| value.to_str().ok())
+                        .unwrap_or_default()
+                        .to_string();
+                    let turn = headers
+                        .get("x-turn-id")
+                        .and_then(|value| value.to_str().ok())
+                        .unwrap_or_default()
+                        .to_string();
+                    *captured.lock().unwrap() = Some((session, turn));
+                    Response::builder()
+                        .header(reqwest::header::CONTENT_TYPE, "text/event-stream")
+                        .body(Body::from("data: [DONE]\n\n"))
+                        .unwrap()
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, agent).await.unwrap();
+        });
+        let client = test_client(&format!("http://{addr}"));
+        let context = LlmRequestContext {
+            session_id: "session-42".into(),
+            turn_id: 7,
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let _ = client
+            .stream_chat(deadline, user_message(), &[], &context)
+            .await
+            .expect("headers path should open a stream");
+        assert_eq!(
+            recorded.lock().unwrap().clone(),
+            Some(("session-42".into(), "7".into()))
+        );
     }
 
     /// Helper for the delayed-header tests: return a response after `delay`.

@@ -8,7 +8,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
 use crate::context::{ChatMessage, ContextPolicy, Role};
-use crate::llm::{LlmClient, LlmTokenCounter};
+use crate::llm::{LlmClient, LlmRequestContext, LlmTokenCounter};
 
 const SUMMARY_INSTRUCTION: &str = "You compress the earlier part of an agent conversation into a compact summary. Preserve: the user's goals and constraints; important decisions; commands and their outcomes; and open TODOs. Do not invent facts. Output only the summary, with no preamble.";
 
@@ -18,11 +18,13 @@ pub(super) enum SummaryAttempt {
     Cancelled,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn summarize_prefix(
     counter: &LlmTokenCounter,
     cfg: &ContextPolicy,
     llm: &dyn LlmClient,
     llm_timeout: Duration,
+    llm_context: &LlmRequestContext,
     token: &CancellationToken,
     prior: &str,
     prefix: &[ChatMessage],
@@ -38,7 +40,18 @@ pub(super) async fn summarize_prefix(
     for msg in prefix {
         let tokens = counter.count_message_cached(msg);
         if !chunk.is_empty() && chunk_tokens + tokens > chunk_budget {
-            match summarize_chunk(counter, cfg, llm, llm_timeout, token, &summary, &chunk).await {
+            match summarize_chunk(
+                counter,
+                cfg,
+                llm,
+                llm_timeout,
+                llm_context,
+                token,
+                &summary,
+                &chunk,
+            )
+            .await
+            {
                 ChunkOutcome::Summary(text) => summary = text,
                 ChunkOutcome::Failed => return SummaryAttempt::Failed,
                 ChunkOutcome::Cancelled => return SummaryAttempt::Cancelled,
@@ -50,7 +63,18 @@ pub(super) async fn summarize_prefix(
         chunk_tokens += tokens;
     }
     if !chunk.is_empty() {
-        match summarize_chunk(counter, cfg, llm, llm_timeout, token, &summary, &chunk).await {
+        match summarize_chunk(
+            counter,
+            cfg,
+            llm,
+            llm_timeout,
+            llm_context,
+            token,
+            &summary,
+            &chunk,
+        )
+        .await
+        {
             ChunkOutcome::Summary(text) => summary = text,
             ChunkOutcome::Failed => return SummaryAttempt::Failed,
             ChunkOutcome::Cancelled => return SummaryAttempt::Cancelled,
@@ -65,11 +89,13 @@ enum ChunkOutcome {
     Cancelled,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn summarize_chunk(
     counter: &LlmTokenCounter,
     cfg: &ContextPolicy,
     llm: &dyn LlmClient,
     llm_timeout: Duration,
+    llm_context: &LlmRequestContext,
     token: &CancellationToken,
     prior: &str,
     chunk: &[&ChatMessage],
@@ -91,7 +117,7 @@ async fn summarize_chunk(
     // The client owns one absolute deadline covering send, headers and the
     // whole body; start it here, not after headers arrive.
     let deadline = Instant::now() + llm_timeout;
-    let request = llm.complete(deadline, messages, cfg.summary_max_tokens as u32);
+    let request = llm.complete(deadline, messages, cfg.summary_max_tokens as u32, llm_context);
     let result = tokio::select! {
         _ = token.cancelled() => return ChunkOutcome::Cancelled,
         result = request => result,

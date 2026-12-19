@@ -28,6 +28,19 @@ pub use token::{LlmTokenCounter, MESSAGE_OVERHEAD_TOKENS, REPLY_PRIMING_TOKENS, 
 /// Created once by the caller and shared by every I/O phase of a request.
 pub type Deadline = Instant;
 
+/// Correlation metadata attached to one upstream LLM request.
+///
+/// Protocol clients should forward these to the provider/gateway where
+/// supported. The OpenAI-compatible [`chat::ChatClient`] sends
+/// `X-Session-Id` and `X-Turn-Id` headers when non-empty/non-zero.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LlmRequestContext {
+    /// Harness session id (the conversation/thread).
+    pub session_id: String,
+    /// 1-based turn number within the session.
+    pub turn_id: u64,
+}
+
 /// Stream of incremental assistant deltas returned by [`LlmClient::stream_chat`].
 pub type DeltaStream = Pin<Box<dyn Stream<Item = Result<LlmDelta, AgentError>> + Send>>;
 
@@ -139,20 +152,24 @@ pub trait LlmClient: Send + Sync {
     /// `tools` are the serialized tool definitions from
     /// [`crate::tool::ToolRegistry::openai_specs`]; each protocol maps them to
     /// its own wire format, and an empty slice omits tools entirely.
+    /// `context` carries the harness `session_id`/`turn_id` for upstream
+    /// observability.
     async fn stream_chat(
         &self,
         deadline: Deadline,
         messages: Vec<ChatMessage>,
         tools: &[Value],
+        context: &LlmRequestContext,
     ) -> Result<DeltaStream, AgentError>;
 
     /// Non-streaming convenience: consume a streamed completion and return
     /// the accumulated assistant text under `deadline`. Used for context
-    /// summaries.
+    /// summaries. `context` carries the owning turn's correlation ids.
     async fn complete(
         &self,
         deadline: Deadline,
         messages: Vec<ChatMessage>,
         max_completion_tokens: u32,
+        context: &LlmRequestContext,
     ) -> Result<String, AgentError>;
 }

@@ -10,7 +10,7 @@ use crate::context::{
     elide_old_tool_results, retention_start, turn_count,
 };
 use crate::error::AgentError;
-use crate::llm::{LlmClient, LlmTokenCounter};
+use crate::llm::{LlmClient, LlmRequestContext, LlmTokenCounter};
 use crate::session::SessionRegistry;
 
 use super::summarize::{SummaryAttempt, summarize_prefix};
@@ -103,6 +103,7 @@ pub async fn build_prompt(
     agent_id: &str,
     subject_id: &str,
     session_id: &str,
+    llm_context: &LlmRequestContext,
     token: &CancellationToken,
 ) -> Result<Prepared, AgentError> {
     let counter = LlmTokenCounter::new(cfg.tokenizer);
@@ -225,7 +226,18 @@ pub async fn build_prompt(
     let mut fallback = false;
     let mut new_covered = covered_before;
 
-    match summarize_prefix(&counter, cfg, llm, llm_timeout, token, &summary, prefix).await {
+    match summarize_prefix(
+        &counter,
+        cfg,
+        llm,
+        llm_timeout,
+        llm_context,
+        token,
+        &summary,
+        prefix,
+    )
+    .await
+    {
         SummaryAttempt::Summary(text) => {
             summary = text;
             summary_tokens = counter.count(&summary);

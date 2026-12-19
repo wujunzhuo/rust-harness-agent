@@ -157,7 +157,7 @@ const TOOL_RESULT_MESSAGE_ID: &str = "assistant";
 /// the turn task observes the cancellation, so a later send can start cleanly.
 async fn cancel(State(state): State<TurnHttpState>, headers: HeaderMap) -> Response {
     let claims = match bearer(&headers) {
-        Some(token) => match state.ctx.verifier.verify(token) {
+        Some(token) => match state.ctx.verifier.verify(token).await {
             Ok(claims) => claims,
             Err(_) => return error(StatusCode::UNAUTHORIZED, "invalid_access_token"),
         },
@@ -183,7 +183,7 @@ async fn cancel(State(state): State<TurnHttpState>, headers: HeaderMap) -> Respo
 /// Explicitly close a session without deleting its stored history.
 async fn close(State(state): State<TurnHttpState>, headers: HeaderMap) -> Response {
     let claims = match bearer(&headers) {
-        Some(token) => match state.ctx.verifier.verify(token) {
+        Some(token) => match state.ctx.verifier.verify(token).await {
             Ok(claims) => claims,
             Err(_) => return error(StatusCode::UNAUTHORIZED, "invalid_access_token"),
         },
@@ -221,7 +221,7 @@ async fn close(State(state): State<TurnHttpState>, headers: HeaderMap) -> Respon
 
 async fn turn(State(state): State<TurnHttpState>, headers: HeaderMap, body: Bytes) -> Response {
     let claims = match bearer(&headers) {
-        Some(token) => match state.ctx.verifier.verify(token) {
+        Some(token) => match state.ctx.verifier.verify(token).await {
             Ok(claims) => claims,
             Err(_) => return error(StatusCode::UNAUTHORIZED, "invalid_access_token"),
         },
@@ -301,12 +301,13 @@ async fn turn(State(state): State<TurnHttpState>, headers: HeaderMap, body: Byte
         Ok(handle) => handle,
         Err(err) => return session_error(&err),
     };
+    let metadata = (state.ctx.tool_metadata)(&auth).await;
     let bound = match BoundApp::from_loaded(
         &loaded,
         &auth,
         state.ctx.tools.clone(),
         state.ctx.semaphore_for(&loaded),
-        (state.ctx.tool_metadata)(&auth),
+        metadata,
     )
     .await
     {

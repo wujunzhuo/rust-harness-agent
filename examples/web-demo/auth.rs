@@ -2,6 +2,7 @@
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use async_trait::async_trait;
 use jsonwebtoken::{
     Algorithm, DecodingKey, EncodingKey, Header, TokenData, Validation, decode, encode,
 };
@@ -104,8 +105,9 @@ impl HmacVerifier {
     }
 }
 
+#[async_trait]
 impl TokenVerifier for HmacVerifier {
-    fn verify(&self, access_token: &str) -> Result<AccessTokenClaims, AuthError> {
+    async fn verify(&self, access_token: &str) -> Result<AccessTokenClaims, AuthError> {
         verify_access_token(&self.secret, access_token)
     }
 }

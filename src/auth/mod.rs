@@ -8,6 +8,7 @@
 //! `web-demo` example implements HMAC issuance/verification on top of these
 //! primitives.
 
+use async_trait::async_trait;
 use jsonwebtoken::{Algorithm, DecodingKey, TokenData, Validation, decode};
 use serde::{Deserialize, Serialize};
 
@@ -91,9 +92,11 @@ fn map_decode_error(err: &jsonwebtoken::errors::Error) -> AuthError {
 /// The engine never decides who the users are: it only verifies the
 /// token and uses `agent_id` / `sub` as namespace keys. External issuers
 /// use [`AsymmetricVerifier`] with a configured public key; the `web-demo`
-/// example implements an HMAC verifier on top of these types.
+/// example implements an HMAC verifier on top of these types. The verification
+/// is async so callers can resolve per-agent keys from a remote store.
+#[async_trait]
 pub trait TokenVerifier: Send + Sync {
-    fn verify(&self, access_token: &str) -> Result<AccessTokenClaims, AuthError>;
+    async fn verify(&self, access_token: &str) -> Result<AccessTokenClaims, AuthError>;
 }
 
 /// Public-key verifier for tokens issued by a configured issuer.
@@ -145,8 +148,9 @@ impl AsymmetricVerifier {
     }
 }
 
+#[async_trait]
 impl TokenVerifier for AsymmetricVerifier {
-    fn verify(&self, access_token: &str) -> Result<AccessTokenClaims, AuthError> {
+    async fn verify(&self, access_token: &str) -> Result<AccessTokenClaims, AuthError> {
         let mut validation = Validation::new(self.algorithm);
         validation.leeway = 0;
         validation.validate_aud = self.audience.is_some();
@@ -238,8 +242,8 @@ sQIDAQAB
         .unwrap()
     }
 
-    #[test]
-    fn asymmetric_verifier_checks_signature_issuer_and_audience() {
+    #[tokio::test]
+    async fn asymmetric_verifier_checks_signature_issuer_and_audience() {
         let verifier = AsymmetricVerifier::rs256(TEST_PUBLIC_PEM)
             .unwrap()
             .with_issuer("internal-service")
@@ -257,7 +261,7 @@ sQIDAQAB
             aud: "harness-agent",
         };
         let token = signed_rs256(&claims);
-        let verified = verifier.verify(&token).unwrap();
+        let verified = verifier.verify(&token).await.unwrap();
         assert_eq!(verified.sub, "subject-1");
         assert_eq!(verified.agent_id, "agent-1");
 
@@ -269,18 +273,28 @@ sQIDAQAB
             &EncodingKey::from_secret(SECRET.as_bytes()).unwrap(),
         )
         .unwrap();
-        assert!(verifier.verify(&hs256).is_err());
+        assert!(verifier.verify(&hs256).await.is_err());
 
         let wrong_audience = ClaimsWithAudience {
             aud: "other-agent",
             ..claims.clone()
         };
-        assert!(verifier.verify(&signed_rs256(&wrong_audience)).is_err());
+        assert!(
+            verifier
+                .verify(&signed_rs256(&wrong_audience))
+                .await
+                .is_err()
+        );
         let wrong_issuer = ClaimsWithAudience {
             iss: "other-service",
             ..wrong_audience
         };
-        assert!(verifier.verify(&signed_rs256(&wrong_issuer)).is_err());
+        assert!(
+            verifier
+                .verify(&signed_rs256(&wrong_issuer))
+                .await
+                .is_err()
+        );
     }
 
     #[test]

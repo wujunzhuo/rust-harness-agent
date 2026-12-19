@@ -6,6 +6,8 @@
 pub mod config;
 pub mod profile;
 
+use std::future::Future;
+use std::pin::Pin;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -28,7 +30,11 @@ type AgentSemaphoreRegistry = Arc<Mutex<HashMap<String, (usize, Arc<tokio::sync:
 /// Builds extra MCP `_meta` for one turn.
 /// Keys must be namespaced (e.g. `acme/context`) because reserved keys such as
 /// `subject_id` and `session_id` are written by the engine itself.
-pub type ToolMetadataProvider = Arc<dyn Fn(&AuthContext) -> Map<String, Value> + Send + Sync>;
+pub type ToolMetadataProvider = Arc<
+    dyn Fn(&AuthContext) -> Pin<Box<dyn Future<Output = Map<String, Value>> + Send>>
+        + Send
+        + Sync,
+>;
 
 /// Process-level state shared by every turn.
 #[derive(Clone)]
@@ -91,7 +97,7 @@ impl ServerCtx {
             policy,
             store,
             tools: Arc::new(EmptyToolFactory),
-            tool_metadata: Arc::new(|_| Map::new()),
+            tool_metadata: Arc::new(|_| Box::pin(async { Map::new() })),
             tool_semaphores: Arc::new(Mutex::new(HashMap::new())),
             model_limits: Arc::new(DefaultModelLimits),
             verifier,

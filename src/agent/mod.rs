@@ -22,9 +22,6 @@ use crate::session::{SessionCloseHook, SessionRegistry};
 use crate::store::{MemorySessionStore, SessionStore};
 use crate::tool::{EmptyToolFactory, ToolFactory, ToolRegistry};
 
-/// Identifier for the access-token auth method.
-pub const AUTH_METHOD_ID: &str = "access-token";
-
 /// Per-agent shared tool concurrency limiter.
 type AgentSemaphoreRegistry = Arc<Mutex<HashMap<String, (usize, Arc<tokio::sync::Semaphore>)>>>;
 

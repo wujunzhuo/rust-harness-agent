@@ -100,6 +100,12 @@ pub enum MessageKind {
     /// Engine extension: serialized `SummaryCheckpoint` in `data.content`.
     #[serde(rename = "compaction/checkpoint")]
     Checkpoint,
+    /// Engine extension reserved for token-count corrections. Metadata only,
+    /// never part of the transcript. When emitted it must be appended as the
+    /// newest event with the next monotonically increasing `seq`; existing
+    /// events are never modified, reordered, or inserted before it.
+    #[serde(rename = "token/counts")]
+    TokenCounts,
 }
 
 impl MessageKind {
@@ -111,12 +117,13 @@ impl MessageKind {
             Self::ToolResult => "tool/result",
             Self::System => "system/message",
             Self::Checkpoint => "compaction/checkpoint",
+            Self::TokenCounts => "token/counts",
         }
     }
 
     /// Whether this event is shown to the model and replayed to clients.
     pub fn is_transcript(self) -> bool {
-        self != Self::Checkpoint
+        !matches!(self, Self::Checkpoint | Self::TokenCounts)
     }
 }
 
@@ -137,6 +144,7 @@ impl std::str::FromStr for MessageKind {
             "tool/result" => Ok(Self::ToolResult),
             "system/message" => Ok(Self::System),
             "compaction/checkpoint" => Ok(Self::Checkpoint),
+            "token/counts" => Ok(Self::TokenCounts),
             other => Err(format!("unknown message kind: {other}")),
         }
     }
@@ -362,6 +370,22 @@ mod tests {
     use super::*;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn token_counts_kind_is_reserved_metadata() {
+        assert_eq!(MessageKind::TokenCounts.as_str(), "token/counts");
+        assert_eq!(
+            "token/counts".parse::<MessageKind>().unwrap(),
+            MessageKind::TokenCounts
+        );
+        assert_eq!(
+            serde_json::to_string(&MessageKind::TokenCounts).unwrap(),
+            "\"token/counts\""
+        );
+        assert!(!MessageKind::TokenCounts.is_transcript());
+        assert!(!MessageKind::Checkpoint.is_transcript());
+        assert!(MessageKind::User.is_transcript());
+    }
 
     struct CountingWrapper {
         inner: MemorySessionStore,

@@ -383,6 +383,11 @@ impl SessionRegistry {
     ///
     /// Currently a no-op: counts are refreshed on read when the tokenizer
     /// changes, and the append-only log never rewrites existing events.
+    ///
+    /// Reserved contract for a future implementation: corrections must be
+    /// appended as a new [`MessageKind::TokenCounts`] event at the tail of the
+    /// log (getting the next monotonically increasing `seq`), never by
+    /// modifying, reordering, or inserting before existing events.
     pub async fn cache_token_counts(
         &self,
         _agent_id: &str,

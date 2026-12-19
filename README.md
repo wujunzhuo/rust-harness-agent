@@ -21,7 +21,7 @@ A server-side agent engine in Rust. HTTP + SSE carries AG-UI 1.0; session histor
 
 ## Storage
 
-Stored events have the shape `{seq, time, type, data}` with `type` values `user/message`, `assistant/message`, `tool/call`, `tool/result`, `system/message` and `compaction/checkpoint`. Appends use a version check; reads start after the latest checkpoint. AG-UI events are a projection of live turn events, not a second storage format.
+Stored events have the shape `{seq, time, type, data}` with `type` values `user/message`, `assistant/message`, `tool/call`, `tool/result`, `system/message` and `compaction/checkpoint`. `token/counts` is reserved for future metadata-only token-count corrections; it is not emitted yet, is never part of the transcript, and any future correction must be appended as the newest event with a new monotonic `seq`. Appends use a version check; reads start after the latest checkpoint. AG-UI events are a projection of live turn events, not a second storage format.
 
 ## Library use
 

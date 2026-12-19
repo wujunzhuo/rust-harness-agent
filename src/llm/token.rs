@@ -58,7 +58,7 @@ impl TokenizerKind {
         }
     }
 
-    /// Compact persisted representation (stored as one byte per message).
+    /// Compact persisted code (stored as an integer in `MessageData.tokenizer`).
     pub fn as_u8(self) -> u8 {
         match self {
             Self::Cl100kBase => 0,

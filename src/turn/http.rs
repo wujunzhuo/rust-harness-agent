@@ -3,8 +3,9 @@
 //! Request: `POST /v1/turn` with a Bearer JWT, optional `X-Session-Id`, and an
 //! AG-UI `RunAgentInput` body. Response: `text/event-stream` with AG-UI events
 //! (`RUN_STARTED`, `TEXT_MESSAGE_*`, `REASONING_*`, `TOOL_CALL_*`,
-//! `RUN_FINISHED` / `RUN_ERROR`). `threadId` carries the session; when absent a
-//! new one is created and echoed in `RUN_STARTED`.
+//! `RUN_FINISHED` / `RUN_ERROR`). `threadId` carries the session; when it is
+//! absent or empty, `X-Session-Id` is used, and only when both are absent or
+//! empty is a new session created and echoed in `RUN_STARTED`.
 //!
 //! Durable events stay in the append-only DSH store. The AG-UI stream is a
 //! projection of live [`TurnEvent`]s, not a second storage format.
@@ -126,31 +127,26 @@ fn last_user_prompt_values(messages: &[Value]) -> (String, Vec<ImageRef>) {
     (String::new(), Vec::new())
 }
 
-/// Turn one live event into an AG-UI event. `None` events need no transport
-/// counterpart (e.g. a tool call with an empty name).
-fn event_line(event: TurnEvent) -> Option<Event> {
+/// Turn one live event into an AG-UI event.
+fn event_line(event: TurnEvent) -> Event {
     match event {
-        TurnEvent::MessageStart { id } => Some(Event::text_message_start(id, TextMessageRole::Assistant)),
-        TurnEvent::Message { id, text } => Some(Event::text_message_content(id, text)),
-        TurnEvent::MessageEnd { id } => Some(Event::text_message_end(id)),
-        TurnEvent::ThoughtStart { id } => Some(Event::reasoning_message_start(id)),
-        TurnEvent::Thought { id, text } => Some(Event::reasoning_message_content(id, text)),
-        TurnEvent::ThoughtEnd { id } => Some(Event::reasoning_message_end(id)),
+        TurnEvent::MessageStart { id } => Event::text_message_start(id, TextMessageRole::Assistant),
+        TurnEvent::Message { id, text } => Event::text_message_content(id, text),
+        TurnEvent::MessageEnd { id } => Event::text_message_end(id),
+        TurnEvent::ThoughtStart { id } => Event::reasoning_message_start(id),
+        TurnEvent::Thought { id, text } => Event::reasoning_message_content(id, text),
+        TurnEvent::ThoughtEnd { id } => Event::reasoning_message_end(id),
         TurnEvent::ToolCall {
             id,
             name,
             arguments,
         } => {
             let args = serde_json::to_string(&arguments).unwrap_or_else(|_| "{}".into());
-            Some(Event::tool_call_chunk(
-                Some(id.into()),
-                Some(name),
-                Some(args),
-            ))
+            Event::tool_call_chunk(Some(id.into()), Some(name), Some(args))
         }
         TurnEvent::ToolResult { id, result, error } => {
             let content = result.or(error).unwrap_or_default();
-            Some(Event::tool_call_result(TOOL_RESULT_MESSAGE_ID, id, content))
+            Event::tool_call_result(TOOL_RESULT_MESSAGE_ID, id, content)
         }
     }
 }
@@ -184,7 +180,7 @@ async fn cancel(State(state): State<TurnHttpState>, headers: HeaderMap) -> Respo
     StatusCode::NO_CONTENT.into_response()
 }
 
-/// Explicitly close a turn session without deleting its stored history.
+/// Explicitly close a session without deleting its stored history.
 async fn close(State(state): State<TurnHttpState>, headers: HeaderMap) -> Response {
     let claims = match bearer(&headers) {
         Some(token) => match state.ctx.verifier.verify(token) {
@@ -358,9 +354,8 @@ async fn turn(State(state): State<TurnHttpState>, headers: HeaderMap, body: Byte
 
     let notify_formatter = formatter.clone();
     let notify: TurnNotifier = Arc::new(move |event| {
-        if let Some(line) = event_line(event)
-            && let Some(bytes) = encode_event(&notify_formatter, &line)
-        {
+        let line = event_line(event);
+        if let Some(bytes) = encode_event(&notify_formatter, &line) {
             let _ = tx.send(bytes);
         }
     });
@@ -445,7 +440,8 @@ async fn turn(State(state): State<TurnHttpState>, headers: HeaderMap, body: Byte
         }
         heartbeat_stop.cancel();
     });
-    // Stop the heartbeat when the stream body is dropped.
+    // The heartbeat stops when the turn finishes (cancelling its token) or
+    // when a send fails after the SSE stream receiver is dropped.
     let stream = unfold((rx, heartbeat), |(mut rx, heartbeat)| async move {
         let item = rx.recv().await;
         if item.is_none() {
@@ -472,28 +468,26 @@ mod tests {
 
     #[test]
     fn turn_events_map_to_ag_ui_events() {
-        let start = event_line(TurnEvent::MessageStart { id: "m1".into() }).unwrap();
+        let start = event_line(TurnEvent::MessageStart { id: "m1".into() });
         assert_eq!(start.event_type(), ag_ui::EventType::TextMessageStart);
 
-        let message =
-            event_line(TurnEvent::Message { id: "m1".into(), text: "hi".into() }).unwrap();
+        let message = event_line(TurnEvent::Message { id: "m1".into(), text: "hi".into() });
         assert!(matches!(message, Event::TextMessageContent(_)));
         assert_eq!(message.event_type(), ag_ui::EventType::TextMessageContent);
 
-        let thought_start = event_line(TurnEvent::ThoughtStart { id: "r1".into() }).unwrap();
+        let thought_start = event_line(TurnEvent::ThoughtStart { id: "r1".into() });
         assert_eq!(
             thought_start.event_type(),
             ag_ui::EventType::ReasoningMessageStart
         );
 
-        let thought =
-            event_line(TurnEvent::Thought { id: "r1".into(), text: "why".into() }).unwrap();
+        let thought = event_line(TurnEvent::Thought { id: "r1".into(), text: "why".into() });
         assert_eq!(
             thought.event_type(),
             ag_ui::EventType::ReasoningMessageContent
         );
 
-        let thought_end = event_line(TurnEvent::ThoughtEnd { id: "r1".into() }).unwrap();
+        let thought_end = event_line(TurnEvent::ThoughtEnd { id: "r1".into() });
         assert_eq!(
             thought_end.event_type(),
             ag_ui::EventType::ReasoningMessageEnd
@@ -503,16 +497,14 @@ mod tests {
             id: "c1".into(),
             name: "bash".into(),
             arguments: serde_json::json!({"command": "ls"}),
-        })
-        .unwrap();
+        });
         assert_eq!(call.event_type(), ag_ui::EventType::ToolCallChunk);
 
         let result = event_line(TurnEvent::ToolResult {
             id: "c1".into(),
             result: Some("ok".into()),
             error: None,
-        })
-        .unwrap();
+        });
         assert_eq!(result.event_type(), ag_ui::EventType::ToolCallResult);
     }
 

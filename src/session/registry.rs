@@ -95,7 +95,8 @@ impl std::fmt::Debug for SessionRegistry {
 }
 
 impl SessionRegistry {
-    /// In-memory storage: useful for tests and for running without a DB file.
+    /// In-memory SQLite storage: useful for tests and for running without a DB
+    /// file.
     pub fn new() -> Self {
         Self::with_store(SqliteStore::memory())
     }
@@ -261,7 +262,8 @@ impl SessionRegistry {
         Ok(())
     }
 
-    /// Clone of a session's full history, or `None` if it is unknown.
+    /// Clone of a session's active history (events after the newest
+    /// checkpoint), or `None` if it is unknown.
     pub async fn history(
         &self,
         agent_id: &str,
@@ -273,16 +275,16 @@ impl SessionRegistry {
             .load_message_history(agent_id, subject_id, session_id, None, usize::MAX)
             .await
             .ok()?;
-        decode_messages(history)
+        Some(decode_messages(history))
     }
 
-    /// Snapshot of a session's history plus its compression checkpoint.
+    /// Snapshot of a session's active history plus its compression checkpoint.
     ///
     /// The store clamps the history cursor to the newest checkpoint, so the
-    /// checkpoint summary always refers to a prefix of the returned history.
-    /// After a restart, a turn interrupted mid-flight is aligned in memory
-    /// with an assistant failure message; nothing is written back to the
-    /// database.
+    /// returned history starts after that checkpoint and the returned
+    /// checkpoint summary covers the omitted prefix of the full log. After a
+    /// restart, a turn interrupted mid-flight is aligned in memory with an
+    /// assistant failure message; nothing is written back to the database.
     pub async fn snapshot(
         &self,
         agent_id: &str,
@@ -316,7 +318,7 @@ impl SessionRegistry {
             .checkpoint_summary
             .as_deref()
             .and_then(|summary| serde_json::from_str::<SummaryCheckpoint>(summary).ok());
-        let mut messages = decode_messages(history)?;
+        let mut messages = decode_messages(history);
 
         let key = key(agent_id, subject_id, session_id);
         let mut inner = self.inner.lock().await;
@@ -477,7 +479,8 @@ impl SessionRegistry {
     }
 
     /// Release all sessions held by a terminated owner. For agents using the
-    /// memory engine, the session and its messages are dropped as well.
+    /// ephemeral memory engine, the session is soft-deleted and its log is
+    /// later swept together with it.
     pub async fn release_owner(&self, owner_id: &str) {
         let owned: Vec<Key> = {
             let mut inner = self.inner.lock().await;
@@ -538,9 +541,9 @@ impl SessionRegistry {
         Ok(turn)
     }
 
-    /// Release a session without deleting its stored history. Used by the
-    /// explicit HTTP close endpoint: process-local ownership is dropped and a
-    /// cleanup hook can free external resources.
+    /// Release a session without deleting its stored history. Process-local
+    /// ownership is dropped; `POST /v1/turn/close` invokes the optional
+    /// cleanup hook after this method succeeds.
     pub async fn release_session(
         &self,
         agent_id: &str,

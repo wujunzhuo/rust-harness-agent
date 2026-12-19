@@ -178,7 +178,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn profile_overrides_are_merged_into_context_config() {
+    async fn profile_overrides_are_merged_into_context_policy() {
         let mut row = profile();
         row.context_config_json =
             Some(r#"{"max_turns":8,"compress_at_ratio":0.5,"summary_target_ratio":0.4}"#.into());

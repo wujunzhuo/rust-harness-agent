@@ -28,14 +28,13 @@ pub enum Prepared {
     Cancelled,
 }
 
-/// The in-memory marker added by [`crate::session::SessionRegistry::snapshot`]
-/// when a session is loaded after an interrupted turn.
+/// Returns whether `history` contains the in-memory marker added by
+/// [`crate::session::SessionRegistry::snapshot`] after an interrupted turn.
 fn interrupted(history: &[ChatMessage]) -> bool {
     history
         .iter()
         .any(|msg| msg.content == crate::context::INTERRUPTED_TURN_NOTICE)
 }
-
 
 /// Fill cached token counts for messages that do not have one yet (legacy
 /// rows, elided stubs, synthetic notices). BPE is CPU-bound: run it on a
@@ -123,26 +122,16 @@ pub async fn build_prompt(
     };
     let budget = cfg.token_budget.unwrap_or(hard_budget).min(hard_budget);
 
+    // `snapshot()` returns only events after the newest checkpoint; the
+    // checkpoint summary covers the omitted prefix of the full log, so every
+    // returned message is active.
     let (mut history, checkpoint) = sessions
         .snapshot(agent_id, subject_id, session_id)
         .await
         .ok_or_else(|| AgentError::SessionNotFound(session_id.to_string()))?;
-    let covered = checkpoint
+    let covered_before = checkpoint
         .as_ref()
-        .map(|checkpoint| {
-            if checkpoint.turn_id == 0 {
-                // Checkpoint written before turn_id existed.
-                return checkpoint.covered_messages.min(history.len());
-            }
-            // Coverage is bounded by both the recorded count and the turns the
-            // checkpoint actually summarizes. If the record store lags behind
-            // the metadata store, the summary never eats unseen messages.
-            let covered_by_turn = history
-                .iter()
-                .take_while(|message| message.turn_id <= checkpoint.turn_id)
-                .count();
-            checkpoint.covered_messages.min(covered_by_turn)
-        })
+        .map(|checkpoint| checkpoint.covered_messages)
         .unwrap_or(0);
     // Counts are bound to the tokenizer that produced them. A switch makes
     // every cached count stale; keep the old tokenizer as a marker so the
@@ -156,14 +145,14 @@ pub async fn build_prompt(
     // worker, so all later budget checks reuse integers.
     fill_token_counts(
         counter,
-        &mut history[covered..],
+        &mut history,
         sessions,
         agent_id,
         subject_id,
         session_id,
     )
     .await;
-    let active = &history[covered..];
+    let active = &history;
     let was_interrupted = interrupted(&history);
     let mut summary = checkpoint
         .as_ref()
@@ -228,26 +217,26 @@ pub async fn build_prompt(
         ));
     }
 
-    // Summarize the elided prefix: full old tool outputs are already on disk
-    // behind their refs, so the summary only needs the stubs.
+    // Summarize the elided prefix: full old tool outputs remain in the
+    // session store, so the summary only sees the elided stubs.
     let prefix = &elided[..prefix_len];
     let mut tail = elided[prefix_len..].to_vec();
     let mut compressed = false;
     let mut fallback = false;
-    let mut new_covered = covered;
+    let mut new_covered = covered_before;
 
     match summarize_prefix(&counter, cfg, llm, llm_timeout, token, &summary, prefix).await {
         SummaryAttempt::Summary(text) => {
             summary = text;
             summary_tokens = counter.count(&summary);
-            new_covered = covered + prefix_len;
+            new_covered = covered_before + prefix_len;
             compressed = true;
         }
         SummaryAttempt::Cancelled => return Ok(Prepared::Cancelled),
         SummaryAttempt::Failed => {
             // Keep the previous checkpoint (it is still valid) and trim the
             // new prefix away, but leave a visible marker. The next turn will
-            // retry compression because `covered` did not advance.
+            // retry compression because coverage did not advance.
             fallback = true;
             let available = budget.saturating_sub(summary_tokens);
             let keep_from = retention_start(&elided, &counter, available, cfg.max_turns);
@@ -305,11 +294,13 @@ pub async fn build_prompt(
         return Err(overflow_error(&counter, cfg, &history_messages, reserved));
     }
 
-    if compressed && new_covered > covered && !summary.is_empty() {
+    if compressed && new_covered > covered_before && !summary.is_empty() {
         // Record the last covered turn so the checkpoint can be aligned to a
         // turn boundary when records and metadata are stored separately.
-        let covered_turn_id = history
-            .get(new_covered.saturating_sub(1))
+        let covered_turn_id = prefix
+            .iter()
+            .rev()
+            .find(|message| message.turn_id > 0)
             .map(|message| message.turn_id)
             .unwrap_or(0);
         let checkpoint = SummaryCheckpoint {

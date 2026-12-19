@@ -63,15 +63,18 @@ impl ToolFactory for EmptyToolFactory {
 pub struct ToolContext {
     /// This turn's isolated tool registry.
     pub tools: Arc<ToolRegistry>,
-    /// Process-wide limit for concurrent tool executions belonging to this agent.
+    /// Process-wide limit for concurrent tool executions of this agent,
+    /// shared across turns.
     pub tool_semaphore: Arc<Semaphore>,
     /// Session this tool call belongs to. Remote backends use it to scope
     /// per-session state (e.g. MCP `_meta.session_id`).
     pub session_id: String,
     /// Verified end-user id from the access token, available to every tool.
     pub subject_id: String,
-    /// Extra `_meta` merged into MCP `tools/call` requests. Supplied by
-    /// keys must be namespaced to avoid colliding with reserved MCP metadata.
+    /// Extra `_meta` merged into MCP `tools/call` requests, supplied by
+    /// [`crate::agent::ServerCtx::with_tool_metadata`]. Caller keys must be
+    /// namespaced; reserved keys `subject_id` and `session_id` are written by
+    /// the engine and cannot be overridden.
     pub metadata: Map<String, Value>,
 }
 

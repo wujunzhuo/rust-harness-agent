@@ -1,10 +1,9 @@
 //! Agent error taxonomy.
 //!
-//! A stable `reason` discriminator is carried by HTTP error responses and by
-//! AG-UI `RUN_ERROR` events. Providers may attach extra data (`retryAfterMs`,
-//! `status`) for logging; clients match on `reason` rather than prose.
-
-use serde_json::json;
+//! `reason()` returns a stable discriminator shared with HTTP error bodies
+//! (see [`crate::error::http`]); AG-UI `RUN_ERROR` events carry the error's
+//! display message. Variants keep structured provider details
+//! (`retry_after_ms`, `status`) for logging and matching.
 
 use super::session::SessionError;
 
@@ -29,24 +28,12 @@ pub enum AgentError {
     /// A session referenced an unknown conversation.
     #[error("session not found: {0}")]
     SessionNotFound(String),
-    /// A prompt carried no usable text content.
-    #[error("prompt contains no text content")]
-    EmptyPrompt,
     /// A prompt turn is already in flight for this session.
     #[error("a turn is already in progress for this session")]
     TurnInProgress,
     /// The session is currently claimed by another connection.
     #[error("session is already in use by another connection")]
     SessionInUse,
-    /// Authentication failed or was not supplied.
-    #[error("authentication required ({detail})")]
-    Unauthenticated { detail: &'static str },
-    /// An agent profile could not be loaded or validated.
-    #[error("agent profile error: {0}")]
-    AgentProfileError(String),
-    /// The tool set could not be assembled.
-    #[error("tool configuration error: {0}")]
-    Tools(String),
     /// Unexpected internal failure.
     #[error("internal error: {0}")]
     Internal(String),
@@ -67,32 +54,11 @@ impl AgentError {
             Self::LlmAuth => "llm_auth",
             Self::LlmProvider { .. } => "llm_error",
             Self::SessionNotFound(_) => "session_not_found",
-            Self::EmptyPrompt => "empty_prompt",
             Self::TurnInProgress => "turn_in_progress",
             Self::SessionInUse => "session_in_use",
-            Self::Unauthenticated { detail } => detail,
-            Self::AgentProfileError(_) => "agent_profile_error",
-            Self::Tools(_) => "tools_error",
             Self::Internal(_) => "internal_error",
             Self::Storage(_) => "storage_error",
             Self::ContextOverflow { .. } => "context_overflow",
-        }
-    }
-
-    /// Extra structured data for logs and error bodies.
-    pub fn data(&self) -> serde_json::Value {
-        match self {
-            Self::RateLimited {
-                retry_after_ms: Some(ms),
-            } => json!({ "retryAfterMs": ms }),
-            Self::LlmProvider {
-                status: Some(status),
-                ..
-            } => json!({ "status": status }),
-            Self::ContextOverflow { needed, available } => {
-                json!({ "needed": needed, "available": available })
-            }
-            _ => json!({}),
         }
     }
 }

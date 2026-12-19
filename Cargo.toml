@@ -47,7 +47,6 @@ rmcp = { version = "3.13", default-features = false, features = [
 ] }
 
 [dev-dependencies]
-serial_test = "4"
 serde_yaml_ng = "0.10"
 tempfile = "3"
 tower-http = { version = "0.7", features = ["cors"] }

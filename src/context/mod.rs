@@ -58,7 +58,7 @@ pub enum Role {
 }
 
 impl Role {
-    /// Lowercase name used in the `message.role` column.
+    /// Lowercase name matching the serde representation of this role.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::System => "system",
@@ -96,9 +96,11 @@ pub struct ToolCallRequest {
     pub arguments: String,
 }
 
-/// A reference to an image the model should see. The URL is authoritative;
-/// callers send AG-UI `ImageContent.data` as a placeholder and put the real
-/// address in `uri`, so no image bytes are stored or forwarded by the engine.
+/// A reference to an image the model should see. The URL is authoritative; it
+/// comes from AG-UI `{type:"image", source:{value}}` parts (plus legacy
+/// `image_url.url` and bare `url` fallbacks), with `source.mimeType`
+/// defaulting to `image/png`. No image bytes are stored or forwarded by the
+/// engine.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImageRef {
     pub url: String,
@@ -200,8 +202,10 @@ impl ChatMessage {
 ///
 /// `covered_messages` counts from the start of the session history; messages
 /// before it are represented by `summary` and are no longer sent verbatim.
-/// `turn_id` records the last fully covered turn so coverage can be aligned to
-/// a turn boundary when messages and metadata are stored separately. Older
+/// Stores clamp history reads to events after the newest checkpoint, so a
+/// snapshot returns those later messages as the active suffix. `turn_id`
+/// records the last fully covered turn so coverage can be aligned to a turn
+/// boundary when messages and metadata are stored separately. Older
 /// checkpoints written before this field existed use `turn_id == 0`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SummaryCheckpoint {
@@ -212,8 +216,8 @@ pub struct SummaryCheckpoint {
 }
 
 /// Message-list turn boundaries: a turn starts at a `User` message and runs
-/// until the next `User`. Leading non-user messages are grouped with the first
-/// user turn.
+/// until the next `User`. Leading non-user messages form a leading range of
+/// their own.
 fn turn_ranges(messages: &[ChatMessage]) -> Vec<(usize, usize)> {
     let mut ranges = Vec::new();
     let mut start = 0;

@@ -13,13 +13,12 @@ use super::run::TurnNotifier;
 
 /// Run every tool call requested by one assistant message.
 ///
-/// Calls within a message are independent, so they run in parallel (see
-/// [`execute_tool_calls`]). Each call is announced up front with a `tool_call`
-/// update (status `in_progress`) and reported as it finishes with a
-/// `tool_call_update` (completed/failed, text or diff content).
+/// Calls within a message are independent and run in parallel (see
+/// [`execute_tool_calls`]). Each call emits a [`TurnEvent::ToolCall`] up front
+/// and a [`TurnEvent::ToolResult`] when it finishes.
 ///
-/// After cancellation, `stopReason` is the client signal; results are still
-/// returned for persistence, with an error for each interrupted call.
+/// After cancellation, results are still returned for persistence, with an
+/// error for each interrupted call.
 pub(super) async fn run_tool_calls(
     notify: &TurnNotifier,
     agent: &ToolContext,
@@ -154,7 +153,7 @@ fn parse_arguments(raw: &str) -> Result<serde_json::Value, ToolError> {
     serde_json::from_str(trimmed).map_err(|e| ToolError::InvalidArguments(e.to_string()))
 }
 
-/// Send one `session/update` announcing a tool call (status `in_progress`).
+/// Emit a [`TurnEvent::ToolCall`] announcing a tool call.
 fn send_tool_call_started(notify: &TurnNotifier, call: &ToolCallRequest) {
     let arguments = parse_arguments(&call.arguments).unwrap_or_default();
     notify(TurnEvent::ToolCall {
@@ -164,8 +163,7 @@ fn send_tool_call_started(notify: &TurnNotifier, call: &ToolCallRequest) {
     });
 }
 
-/// Send one `session/update` reporting a tool call's outcome: `completed`
-/// with text/diff content, or `failed` with the error message.
+/// Emit a [`TurnEvent::ToolResult`] with the output text or an error message.
 fn send_tool_call_finished(
     notify: &TurnNotifier,
     call: &ToolCallRequest,

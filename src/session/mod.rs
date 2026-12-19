@@ -10,13 +10,13 @@
 //! [`SessionRegistry::release_owner`].
 //!
 //! History and the compression checkpoint live in the store and are read on
-//! every access — there is no in-memory history cache. A turn's snapshot seeks
-//! to the newest checkpoint with a bounded backward scan and only loads the
-//! events after it, so long sessions never replay the whole event log. The only
-//! process-local state is live turn handles (a cancellation token cannot be
-//! persisted). Tools get their own temporary directories per call; sessions own
-//! no filesystem. A session therefore survives both disconnects and process
-//! restarts.
+//! every access — there is no in-memory history cache. A turn's snapshot reads
+//! the store version metadata (newest checkpoint seq and summary) and loads
+//! only events after that checkpoint, so long sessions never replay the whole
+//! event log. Process-local state is limited to registry bookkeeping
+//! (ownership, repair markers, turn counters, persistent-agent flags) and live
+//! turn handles, since cancellation tokens cannot be persisted. A session
+//! therefore survives both disconnects and process restarts.
 //!
 //! This registry has no expiry or garbage-collection policy. Session lifetime
 //! is determined by the store implementation.

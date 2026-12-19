@@ -80,9 +80,7 @@ impl DemoProfiles {
             None => false,
         }
     }
-}
 
-impl DemoProfiles {
     async fn update(
         &self,
         agent_id: &str,
@@ -90,14 +88,22 @@ impl DemoProfiles {
         system_prompt: Option<String>,
     ) -> Option<AgentProfile> {
         let mut entries = self.entries.write().await;
-        let (profile, _, _expires) = entries.get_mut(agent_id)?;
-        if let Some(model) = model {
-            profile.llm_model = Some(model);
+        match entries.get_mut(agent_id) {
+            Some((profile, _, expires)) if *expires > Instant::now() => {
+                if let Some(model) = model {
+                    profile.llm_model = Some(model);
+                }
+                if let Some(system_prompt) = system_prompt {
+                    profile.system_prompt = Some(system_prompt);
+                }
+                Some(profile.clone())
+            }
+            Some(_) => {
+                entries.remove(agent_id);
+                None
+            }
+            None => None,
         }
-        if let Some(system_prompt) = system_prompt {
-            profile.system_prompt = Some(system_prompt);
-        }
-        Some(profile.clone())
     }
 }
 
@@ -518,5 +524,19 @@ mod tests {
             )
             .await;
         assert!(profiles.mcp_for("agent-1").await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn expired_profile_cannot_be_updated() {
+        let profiles = DemoProfiles::default();
+        profiles
+            .insert("agent-1".into(), AgentProfile::default(), Duration::ZERO)
+            .await;
+        assert!(
+            profiles
+                .update("agent-1", Some("model".into()), None)
+                .await
+                .is_none()
+        );
     }
 }

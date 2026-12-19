@@ -11,7 +11,8 @@ use crate::error::StoreError;
 use crate::store::Result;
 
 /// One configured agent: its LLM endpoint, credential and runtime settings.
-/// Budgets and limits are enforced separately and are not part of a profile.
+/// Runtime and model limits are resolved server-side; profiles may override
+/// context policy through `context_config_json`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct AgentProfile {
     pub agent_id: String,
@@ -44,6 +45,7 @@ impl ConfiguredProfile {
         Self { profile }
     }
 
+    /// Borrow the fixed profile.
     pub fn profile(&self) -> &AgentProfile {
         &self.profile
     }

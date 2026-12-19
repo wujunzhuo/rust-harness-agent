@@ -242,9 +242,8 @@ async fn snapshot_reads_only_events_after_the_latest_checkpoint() {
     assert_eq!(texts, vec!["after-1", "after-2"]);
 
     let reads = store.reads.lock().unwrap();
-    // One bounded window finds the checkpoint; the final read seeks past it.
-    // version() reports the checkpoint, so exactly one history read is
-    // needed, starting at the checkpoint event itself.
+    // version() reports the checkpoint, so exactly one history read is needed,
+    // starting at the checkpoint event itself.
     assert_eq!(reads.len(), 1, "unexpected history reads: {reads:?}");
     assert_eq!(reads[0], Some(301));
 }

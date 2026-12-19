@@ -1,10 +1,10 @@
 //! MCP-backed tools.
 //!
 //! This module is a thin adapter over the official `rmcp` client: it resolves
-//! an endpoint + credential for each agent, lists the remote tools once per
-//! cache window, and exposes each of them as a [`super::Tool`]. No
-//! space, key and skill handling lives here — the caller
-//! supplies an [`EndpointResolver`] closure for that.
+//! endpoints for each agent, caches connections and remote tool catalogs,
+//! and exposes each remote tool as a [`super::Tool`]. Endpoint resolution is
+//! supplied by the caller through an [`EndpointResolver`]; agent binding and
+//! credential lookup live there.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -41,7 +41,7 @@ pub struct McpEndpoint {
     pub headers: Vec<(String, String)>,
 }
 
-/// Resolves the MCP endpoint for an agent. Implementations do this by
+/// Resolves the MCP endpoints for an agent. Implementations do this by
 /// looking up their own binding/credential store (typically over HTTP); the
 /// agent never sees how that mapping works.
 #[async_trait]

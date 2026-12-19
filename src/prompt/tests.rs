@@ -134,6 +134,88 @@ async fn checkpoint_summary_is_prepended_without_resending_covered_messages() {
 }
 
 #[tokio::test]
+async fn checkpoint_summary_is_followed_by_messages_after_the_checkpoint() {
+    let sessions = SessionRegistry::new();
+    let id = sessions.create("agent", "subject").await.unwrap();
+    sessions
+        .append(
+            "agent",
+            "subject",
+            &id,
+            1,
+            ChatMessage::user("old question"),
+        )
+        .await
+        .unwrap();
+    sessions
+        .append(
+            "agent",
+            "subject",
+            &id,
+            1,
+            ChatMessage::assistant("old answer"),
+        )
+        .await
+        .unwrap();
+    sessions
+        .set_checkpoint(
+            "agent",
+            "subject",
+            &id,
+            SummaryCheckpoint {
+                covered_messages: 2,
+                summary: "the earlier plan".into(),
+                turn_id: 1,
+            },
+        )
+        .await
+        .unwrap();
+    sessions
+        .append(
+            "agent",
+            "subject",
+            &id,
+            2,
+            ChatMessage::user("new question"),
+        )
+        .await
+        .unwrap();
+    sessions
+        .append(
+            "agent",
+            "subject",
+            &id,
+            2,
+            ChatMessage::assistant("new answer"),
+        )
+        .await
+        .unwrap();
+
+    let prepared = build_prompt(
+        &test_cfg(),
+        "sys",
+        10,
+        &test_llm(),
+        Duration::from_secs(5),
+        &sessions,
+        "agent",
+        "subject",
+        &id,
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    let Prepared::Prompt { messages, .. } = prepared else {
+        panic!("expected a prompt");
+    };
+    assert_eq!(messages.len(), 4);
+    assert_eq!(messages[0].content, "sys");
+    assert!(messages[1].content.contains("the earlier plan"));
+    assert_eq!(messages[2].content, "new question");
+    assert_eq!(messages[3].content, "new answer");
+}
+
+#[tokio::test]
 async fn fixed_parts_that_do_not_fit_are_reported_as_overflow() {
     let sessions = SessionRegistry::new();
     let id = sessions.create("agent", "subject").await.unwrap();

@@ -237,7 +237,7 @@ impl SessionStore for MemorySessionStore {
         agent: &str,
         subject: &str,
         session: &str,
-        after_id: Option<u64>,
+        after_seq: Option<u64>,
         limit: usize,
     ) -> Result<Vec<StoredMessage>> {
         let state = self.lock();
@@ -248,7 +248,7 @@ impl SessionStore for MemorySessionStore {
             .get(&key)
             .map(|record| record.checkpoint)
             .unwrap_or(0);
-        let after = after_id.unwrap_or(0).max(checkpoint);
+        let after = after_seq.unwrap_or(0).max(checkpoint);
         Ok(state
             .messages
             .get(&key)
@@ -316,7 +316,7 @@ mod tests {
             StoreVersion {
                 version: 3,
                 checkpoint: 2,
-            checkpoint_summary: None,
+                checkpoint_summary: None,
             }
         );
     }
@@ -333,7 +333,7 @@ mod tests {
             StoreVersion {
                 version: 0,
                 checkpoint: 0,
-            checkpoint_summary: None,
+                checkpoint_summary: None,
             }
         );
         assert_eq!(

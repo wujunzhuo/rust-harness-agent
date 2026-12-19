@@ -30,29 +30,27 @@ pub(super) fn stored_message(turn_id: u64, msg: ChatMessage, model: Option<Strin
     }
 }
 
-pub(super) fn decode_messages(messages: Vec<StoredMessage>) -> Option<Vec<ChatMessage>> {
-    Some(
-        messages
-            .into_iter()
-            .filter(|event| event.kind.is_transcript())
-            .map(|event| ChatMessage {
-                turn_id: event.data.turn_id,
-                seq: event.seq as i64,
-                tokens: event.data.tokens.map(|count| count as u64),
-                tokenizer: event
-                    .data
-                    .tokenizer
-                    .and_then(|value| u8::try_from(value).ok())
-                    .and_then(TokenizerKind::from_u8),
-                role: event.data.role,
-                content: event.data.content,
-                images: event.data.images,
-                tool_calls: event.data.tool_calls,
-                tool_call_id: event.data.tool_call_id,
-                tool_name: event.data.tool_name,
-            })
-            .collect(),
-    )
+pub(super) fn decode_messages(messages: Vec<StoredMessage>) -> Vec<ChatMessage> {
+    messages
+        .into_iter()
+        .filter(|event| event.kind.is_transcript())
+        .map(|event| ChatMessage {
+            turn_id: event.data.turn_id,
+            seq: event.seq as i64,
+            tokens: event.data.tokens.map(|count| count as u64),
+            tokenizer: event
+                .data
+                .tokenizer
+                .and_then(|value| u8::try_from(value).ok())
+                .and_then(TokenizerKind::from_u8),
+            role: event.data.role,
+            content: event.data.content,
+            images: event.data.images,
+            tool_calls: event.data.tool_calls,
+            tool_call_id: event.data.tool_call_id,
+            tool_name: event.data.tool_name,
+        })
+        .collect()
 }
 
 /// A turn that ended without a final answer leaves the history unbalanced.

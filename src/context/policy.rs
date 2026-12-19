@@ -154,7 +154,7 @@ impl ContextPolicy {
 
     /// Target history budget used for trimming/compression.
     ///
-    /// This is the explicit `tokenBudget` when set (capped by
+    /// This is the explicit `token_budget` when set (capped by
     /// [`Self::window_budget`]), otherwise the full hard cap. The hard cap is
     /// still enforced separately so the newest turn may exceed this target
     /// rather than being rejected while the model window has room.

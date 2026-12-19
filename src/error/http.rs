@@ -1,8 +1,9 @@
 //! Error responses shared by the engine's HTTP endpoints.
 //!
-//! Reasons reuse the stable discriminators from [`super::AgentError`], so the
-//! same failure means the same thing over AG-UI and HTTP. Internal error text
-//! is logged server-side and never exposed in the response body.
+//! Reasons are stable snake_case discriminators sharing their vocabulary with
+//! [`super::AgentError`] where a failure crosses both layers; auth and request
+//! validation reasons are HTTP-only. Internal error text is logged server-side
+//! and never exposed in the response body.
 
 use axum::Json;
 use axum::http::StatusCode;

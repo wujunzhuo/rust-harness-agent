@@ -16,7 +16,7 @@ pub const DEFAULT_JWT_TTL_SECS: u64 = 604_800;
 /// What went wrong loading the config file.
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
-    /// `config.yaml` is mandatory now: it holds the persistent JWT secret.
+    /// `config.yaml` is mandatory: it holds the persistent JWT secret.
     #[error("missing config file {}: copy examples/web-demo/config.example.yaml and set jwt_secret", path.display())]
     Missing { path: PathBuf },
     #[error("invalid JWT signing secret: {0}")]

@@ -459,7 +459,7 @@ fn session_version(
 mod tests {
     use super::*;
     use crate::context::Role;
-    use crate::store::{MessageData, MessageKind, utc_now};
+    use crate::store::{MessageData, MessageKind};
 
     fn message(kind: MessageKind, content: &str) -> StoredMessage {
         StoredMessage {
@@ -479,14 +479,6 @@ mod tests {
                 model: None,
             },
         }
-    }
-
-    #[test]
-    fn utc_now_is_iso8601_utc() {
-        let stamp = utc_now();
-        assert_eq!(stamp.len(), 24);
-        assert!(stamp.ends_with('Z'));
-        assert_eq!(crate::store::civil_from_days(0), (1970, 1, 1));
     }
 
     #[tokio::test]
@@ -531,7 +523,7 @@ mod tests {
             StoreVersion {
                 version: 3,
                 checkpoint: 2,
-            checkpoint_summary: None,
+                checkpoint_summary: None,
             }
         );
     }
@@ -548,7 +540,7 @@ mod tests {
             StoreVersion {
                 version: 0,
                 checkpoint: 0,
-            checkpoint_summary: None,
+                checkpoint_summary: None,
             }
         );
         assert_eq!(

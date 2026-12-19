@@ -2,7 +2,7 @@
 //!
 //! Each domain error lives in its own submodule and is re-exported here, so
 //! callers can import every error type from `crate::error`. Cross-domain
-//! conversions also live here.
+//! conversions live in the relevant domain submodules.
 
 pub mod agent;
 pub mod auth;

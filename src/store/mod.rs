@@ -2,12 +2,12 @@
 //!
 //! The message log is append-only and wire-compatible with DSH's session
 //! events: each record is `{ "seq": n, "time": ms, "type": "...", "data": {} }`.
-//! We implement a subset of DSH event types, so other clients (e.g. iOS) can
-//! consume exported logs without a new protocol. `seq` is store-assigned,
+//! We implement a subset of DSH event types so DSH-compatible clients can
+//! consume stored logs without a new protocol. `seq` is store-assigned,
 //! monotonic within a session, and doubles as the session version and the
 //! history cursor. `compaction/checkpoint` and reserved `token/counts` are
-//! engine extensions, filtered out of prompts and replay but retained for
-//! export.
+//! engine extensions, filtered out of prompts and replay but retained in the
+//! log.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -23,37 +23,6 @@ pub fn now_millis() -> i64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as i64
-}
-
-pub fn utc_now() -> String {
-    utc_from_millis(now_millis())
-}
-
-pub fn utc_from_millis(ms: i64) -> String {
-    let secs = ms.div_euclid(1_000);
-    let millis = ms.rem_euclid(1_000) as u32;
-    let days = secs.div_euclid(86_400);
-    let seconds_of_day = secs.rem_euclid(86_400);
-    let (year, month, day) = civil_from_days(days);
-    format!(
-        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{millis:03}Z",
-        seconds_of_day / 3_600,
-        (seconds_of_day % 3_600) / 60,
-        seconds_of_day % 60,
-    )
-}
-
-pub fn civil_from_days(days: i64) -> (i64, i64, i64) {
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_097) / 365;
-    let year = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = mp + if mp < 10 { 3 } else { -9 };
-    (year + i64::from(month <= 2), month, day)
 }
 
 mod http;
@@ -84,14 +53,18 @@ pub struct SessionMeta {
     pub session_id: String,
 }
 
-/// DSH-compatible event types. The engine uses a subset; unknown types are
-/// preserved on export but ignored for prompts and replay.
+/// DSH-compatible event types. The engine uses a subset; non-transcript kinds
+/// are ignored for prompts and replay. `ToolCall` is accepted for reading DSH
+/// logs: the engine persists tool calls inside assistant messages and tool
+/// results as `ToolResult`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MessageKind {
     #[serde(rename = "user/message")]
     User,
     #[serde(rename = "assistant/message")]
     Assistant,
+    /// Accepted for reading DSH logs; this engine persists tool calls inside
+    /// assistant messages instead.
     #[serde(rename = "tool/call")]
     ToolCall,
     #[serde(rename = "tool/result")]
@@ -215,9 +188,9 @@ pub trait SessionStore: Send + Sync {
     }
 
     /// Maximum event seq and the seq of the newest checkpoint (both zero when
-    /// absent). Backends must update the checkpoint seq when a
+    /// absent). Backends must update the checkpoint seq and summary when a
     /// `compaction/checkpoint` event is appended; a turn then reads history
-    /// from that seq instead of scanning the whole log.
+    /// after that seq instead of scanning the whole log.
     async fn version(&self, agent: &str, subject: &str, session: &str) -> Result<StoreVersion>;
 
     /// Append one event. `expected_version = Some(v)` is a compare-and-swap.
@@ -231,8 +204,9 @@ pub trait SessionStore: Send + Sync {
         message: &StoredMessage,
     ) -> Result<u64>;
 
-    /// Events from the newest checkpoint onward. `after_seq` is clamped to
-    /// that checkpoint, so callers can never read the log from the beginning.
+    /// Events after the newest checkpoint. `after_seq` is clamped to that
+    /// checkpoint (exclusive), so callers can never read the log from the
+    /// beginning.
     async fn load_message_history(
         &self,
         agent: &str,
@@ -424,7 +398,7 @@ mod tests {
             StoreVersion {
                 version: 0,
                 checkpoint: 0,
-            checkpoint_summary: None,
+                checkpoint_summary: None,
             }
         );
         assert!(

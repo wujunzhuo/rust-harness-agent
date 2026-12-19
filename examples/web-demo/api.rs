@@ -1,4 +1,5 @@
-//! Demo REST API mounted under `/api/`.
+//! Demo REST handler for `GET /api/agent`. The other `/api/*` routes live in
+//! `main.rs`.
 
 use std::sync::Arc;
 

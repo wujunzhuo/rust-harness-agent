@@ -118,7 +118,7 @@ mod tests {
     const SECRET: &str = "0123456789abcdef0123456789abcdef";
 
     #[test]
-    fn issued_token_round_trips_and_expires() {
+    fn issued_token_round_trips_and_rejects_tampering() {
         let issued =
             issue_access_token(SECRET, Duration::from_secs(604_800), "agent-1", "subject-1")
                 .unwrap();

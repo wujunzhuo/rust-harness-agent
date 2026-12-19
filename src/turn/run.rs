@@ -112,11 +112,10 @@ enum StreamEnd {
 
 /// Run one user turn to completion.
 ///
-/// Cancellation is cooperative: `token` is fired by `session/cancel` and
-/// every await point races against it. A cancelled turn returns
-/// [`TurnOutcome::Cancelled`] rather than an error, so callers can treat it as a normal stop
-/// (cancellation-induced exceptions are swallowed and reported as
-/// `stopReason: "cancelled"`).
+/// Cancellation is cooperative: `token` is fired by `POST /v1/turn/cancel`
+/// (via [`crate::session::SessionRegistry::cancel`]) and every await point
+/// races against it. A cancelled turn returns [`TurnOutcome::Cancelled`]
+/// rather than an error, so callers can treat it as a normal stop.
 ///
 /// Partial model streams are not appended. A tool batch is persisted only
 /// with a matching result for every call, including interrupted calls.

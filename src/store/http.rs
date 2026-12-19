@@ -1,11 +1,11 @@
-//! HTTP [`SessionStore`] for services that keep history in their own
+//! HTTP [`SessionStore`] for services that keep session history in their own
 //! service. Each trait method maps to one REST call; the wire format uses
 //! plain JSON, so the backend needs no engine internals.
 //!
 //! - `POST   /sessions?agent=&subject=&session=`
 //! - `GET    /sessions?agent=&subject=&after=&limit=` → `[SessionMeta]`
 //! - `DELETE /sessions?agent=&subject=&session=` → `{ "deleted": bool }`
-//! - `GET    /version?agent=&subject=&session=` → `{ "version": u64, "checkpoint": u64 }`
+//! - `GET    /version?agent=&subject=&session=` → `{ "version": u64, "checkpoint": u64, "checkpoint_summary": Option<String> }`
 //! - `POST   /messages?agent=&subject=&session=&expected_version=` → `{ "version": u64 }`
 //! - `GET    /messages?agent=&subject=&session=&after_seq=&limit=` → `[StoredMessage]`
 
@@ -372,7 +372,7 @@ mod tests {
             StoreVersion {
                 version: 0,
                 checkpoint: 0,
-            checkpoint_summary: None,
+                checkpoint_summary: None,
             }
         );
 

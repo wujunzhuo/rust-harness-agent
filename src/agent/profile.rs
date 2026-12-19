@@ -12,7 +12,7 @@ use crate::store::Result;
 
 /// One configured agent: its LLM endpoint, credential and runtime settings.
 /// Budgets and limits are enforced separately and are not part of a profile.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct AgentProfile {
     pub agent_id: String,
     pub llm_base_url: String,
@@ -25,20 +25,6 @@ pub struct AgentProfile {
     /// JSON object of per-agent [`crate::context::ContextOverrides`]
     /// (model_window, max_turns, ratios, etc.).
     pub context_config_json: Option<String>,
-}
-
-impl Default for AgentProfile {
-    fn default() -> Self {
-        Self {
-            agent_id: String::new(),
-            llm_base_url: String::new(),
-            llm_model: None,
-            llm_api_key: String::new(),
-            system_prompt: None,
-            persistent_session: false,
-            context_config_json: None,
-        }
-    }
 }
 
 /// Profile lookup used by every authenticated request.

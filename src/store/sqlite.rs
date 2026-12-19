@@ -55,7 +55,7 @@ enum Command {
         subject: String,
         session: String,
         expected: Option<u64>,
-        message: StoredMessage,
+        message: Box<StoredMessage>,
         reply: oneshot::Sender<Result<u64>>,
     },
     History {
@@ -172,7 +172,7 @@ impl SessionStore for SqliteStore {
             subject: subject.into(),
             session: session.into(),
             expected: expected_version,
-            message: message.clone(),
+            message: Box::new(message.clone()),
             reply,
         })
         .await
@@ -340,8 +340,8 @@ fn run(mut conn: Connection, mut rx: mpsc::Receiver<Command>) {
                         });
                     }
                     let seq = current.version + 1;
-                    let is_checkpoint = message.kind == MessageKind::Checkpoint;
-                    let mut stored = message;
+                    let mut stored = *message;
+                    let is_checkpoint = stored.kind == MessageKind::Checkpoint;
                     stored.seq = seq;
                     tx.execute(
                         "INSERT INTO message(seq, agent_id, subject_id, session_id, payload)

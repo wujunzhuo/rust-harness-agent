@@ -81,10 +81,10 @@ impl HttpSessionStore {
             }
         }
         let mut request = self.http.request(method, url);
-        if let Some(provider) = &self.token_provider {
-            if let Some(token) = provider() {
-                request = request.bearer_auth(token);
-            }
+        if let Some(provider) = &self.token_provider
+            && let Some(token) = provider()
+        {
+            request = request.bearer_auth(token);
         }
         request
     }

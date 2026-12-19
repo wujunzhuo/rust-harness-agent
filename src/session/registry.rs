@@ -1,3 +1,5 @@
+//! Session registry state, ownership claims and live turn handles.
+
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;

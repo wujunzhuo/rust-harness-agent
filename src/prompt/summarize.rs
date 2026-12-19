@@ -1,3 +1,5 @@
+//! Summarization requests and message rendering for context compression.
+
 use std::fmt::Write as _;
 use std::time::Duration;
 

@@ -1,3 +1,5 @@
+//! One-turn execution loop and streaming response accumulation.
+
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
@@ -463,8 +465,6 @@ pub async fn run_turn(
         reported_model.or_else(|| request_model.clone()),
     ))
 }
-
-/// Longest tool-call title before truncation.
 
 #[cfg(test)]
 mod tests {

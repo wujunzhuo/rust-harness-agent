@@ -145,15 +145,14 @@ impl SessionStore for MemorySessionStore {
             .filter(|((a, s, _), record)| a == agent && s == subject && !record.deleted)
             .map(|((_, _, id), record)| (record.created_order, id.clone()))
             .collect();
-        entries.sort_unstable_by(|a, b| b.0.cmp(&a.0));
-        if let Some(after) = after {
-            if let Some(order) = entries
+        entries.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
+        if let Some(after) = after
+            && let Some(order) = entries
                 .iter()
                 .find(|(_, id)| id == after)
                 .map(|(order, _)| *order)
-            {
-                entries.retain(|(created, _)| *created < order);
-            }
+        {
+            entries.retain(|(created, _)| *created < order);
         }
         Ok(entries
             .into_iter()

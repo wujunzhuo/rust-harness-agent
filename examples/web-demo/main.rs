@@ -40,11 +40,14 @@ use harness_agent::turn::http::{TurnHttpState, router as turn_router};
 use crate::auth::{HmacVerifier, issue_access_token, verify_access_token};
 use crate::config::ServerConfig;
 
+type ProfileEntry = (AgentProfile, Vec<McpEndpoint>, Instant);
+type ProfileEntries = Arc<RwLock<HashMap<String, ProfileEntry>>>;
+
 /// Profiles created at login, kept only until their TTL expires.
 /// Each agent also owns the MCP servers it configured in the browser.
 #[derive(Clone, Default)]
 struct DemoProfiles {
-    entries: Arc<RwLock<HashMap<String, (AgentProfile, Vec<McpEndpoint>, Instant)>>>,
+    entries: ProfileEntries,
 }
 
 impl DemoProfiles {
@@ -381,13 +384,12 @@ async fn set_mcp(
         // A blank token means "keep the token already stored for this URL",
         // so opening the dialog never leaks or clobbers the saved credential.
         let mut token = server.token.unwrap_or_default().trim().to_string();
-        if token.is_empty() {
-            if let Some(previous) = existing
+        if token.is_empty()
+            && let Some(previous) = existing
                 .as_ref()
                 .and_then(|list| list.iter().find(|endpoint| endpoint.url == url))
-            {
-                token = previous.token.clone();
-            }
+        {
+            token = previous.token.clone();
         }
         endpoints.push(McpEndpoint {
             url,

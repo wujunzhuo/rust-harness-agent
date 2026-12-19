@@ -33,8 +33,8 @@ pub type ToolMetadataProvider = Arc<dyn Fn(&AuthContext) -> Map<String, Value> +
 /// Process-level state shared by every turn.
 #[derive(Clone)]
 pub struct ServerCtx {
-    /// App resolver used on the authenticated path. The agent is read on every
-    /// turn, so profile edits apply to the next request.
+    /// Agent profile resolver used on the authenticated path. Profiles are
+    /// read on every turn, so edits apply to the next request.
     pub store: Arc<dyn AgentProfileResolver>,
     /// Process-level session registry keyed by `(agent, subject, session)`.
     pub sessions: SessionRegistry,
@@ -58,9 +58,9 @@ pub struct ServerCtx {
 
 impl ServerCtx {
     /// Use an external agent resolver, a session store and an explicit token
-    /// verifier. There is no default verifier: callers must
-    /// decide whose tokens it trusts. Per-agent session engines are selected at
-    /// authentication time. No local agent administration is wired.
+    /// verifier. There is no default verifier: callers must decide whose tokens
+    /// they trust. Per-agent session stores are selected from each loaded
+    /// profile on every request. No local agent administration is wired.
     pub fn with_stores(
         store: Arc<dyn AgentProfileResolver>,
         sessions: Arc<dyn SessionStore>,

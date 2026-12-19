@@ -1,12 +1,13 @@
-//! Session storage interfaces. App configuration lives in [`crate::agent::profile`].
+//! Session storage interfaces. Agent profiles live in [`crate::agent::profile`].
 //!
 //! The message log is append-only and wire-compatible with DSH's session
 //! events: each record is `{ "seq": n, "time": ms, "type": "...", "data": {} }`.
 //! We implement a subset of DSH event types, so other clients (e.g. iOS) can
 //! consume exported logs without a new protocol. `seq` is store-assigned,
 //! monotonic within a session, and doubles as the session version and the
-//! history cursor. `compaction/checkpoint` is our one extension, filtered out
-//! of prompts and replay but retained for export.
+//! history cursor. `compaction/checkpoint` and reserved `token/counts` are
+//! engine extensions, filtered out of prompts and replay but retained for
+//! export.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 

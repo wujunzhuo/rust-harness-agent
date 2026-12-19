@@ -1,3 +1,5 @@
+//! Prompt assembly, budget enforcement and checkpoint creation.
+
 use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;

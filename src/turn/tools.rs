@@ -1,3 +1,5 @@
+//! Tool-call execution and live event emission for one turn.
+
 use futures::future::join_all;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;

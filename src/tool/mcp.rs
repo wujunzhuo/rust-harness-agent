@@ -234,10 +234,13 @@ struct CachedEndpoint {
     specs: Vec<ToolSpec>,
 }
 
+type CacheKey = (String, String, Vec<(String, String)>);
+type Cache = Arc<Mutex<HashMap<CacheKey, CachedEndpoint>>>;
+
 /// Registers an MCP server's tools as local tools for each agent.
 pub struct McpToolFactory {
     resolver: Arc<dyn EndpointResolver>,
-    cache: Arc<Mutex<HashMap<(String, String, Vec<(String, String)>), CachedEndpoint>>>,
+    cache: Cache,
     ttl: Duration,
 }
 

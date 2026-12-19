@@ -38,6 +38,7 @@ use crate::error::http::{agent_error, error, session_error, tools_error};
 
 use super::event::TurnEvent;
 use super::run::{TurnNotifier, run_turn};
+use super::scope::{TurnScope, current_scope};
 
 pub const SESSION_HEADER: &str = "x-session-id";
 
@@ -219,7 +220,16 @@ async fn close(State(state): State<TurnHttpState>, headers: HeaderMap) -> Respon
     StatusCode::NO_CONTENT.into_response()
 }
 
-async fn turn(State(state): State<TurnHttpState>, headers: HeaderMap, body: Bytes) -> Response {
+async fn turn(
+    State(state): State<TurnHttpState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let scope = TurnScope::new();
+    scope.enter(turn_inner(state, headers, body)).await
+}
+
+async fn turn_inner(state: TurnHttpState, headers: HeaderMap, body: Bytes) -> Response {
     let claims = match bearer(&headers) {
         Some(token) => match state.ctx.verifier.verify(token).await {
             Ok(claims) => claims,
@@ -384,7 +394,8 @@ async fn turn(State(state): State<TurnHttpState>, headers: HeaderMap, body: Byte
     let run_sub = subject.clone();
     let run_sid = session_id.clone();
     let run_rid = run_id.clone();
-    tokio::spawn(async move {
+    let turn_scope = current_scope().unwrap_or_default();
+    tokio::spawn(turn_scope.enter(async move {
         let result = run_turn(
             &notify,
             &run_ctx.sessions,
@@ -440,7 +451,7 @@ async fn turn(State(state): State<TurnHttpState>, headers: HeaderMap, body: Byte
             let _ = final_tx.send(line);
         }
         heartbeat_stop.cancel();
-    });
+    }));
     // The heartbeat stops when the turn finishes (cancelling its token) or
     // when a send fails after the SSE stream receiver is dropped.
     let stream = unfold((rx, heartbeat), |(mut rx, heartbeat)| async move {

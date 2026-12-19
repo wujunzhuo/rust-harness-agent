@@ -14,7 +14,9 @@
 pub mod event;
 pub mod http;
 mod run;
+pub(crate) mod scope;
 mod tools;
 
 pub use event::TurnEvent;
 pub use run::{TurnNotifier, TurnOutcome, TurnResult, TurnUsage, run_turn};
+pub use scope::{TurnScope, current_scope};

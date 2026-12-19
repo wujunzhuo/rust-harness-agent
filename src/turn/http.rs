@@ -270,6 +270,10 @@ async fn turn(State(state): State<TurnHttpState>, headers: HeaderMap, body: Byte
         Ok(None) => return error(StatusCode::UNAUTHORIZED, "unknown_agent"),
         Err(err) => return agent_error(&err, "turn"),
     };
+    state
+        .ctx
+        .sessions
+        .set_persistent_session(&loaded.agent_id, loaded.persistent_session);
 
     let session_id = match requested_thread.or_else(|| {
         headers
@@ -311,7 +315,14 @@ async fn turn(State(state): State<TurnHttpState>, headers: HeaderMap, body: Byte
     .await
     {
         Ok(bound) => bound,
-        Err(err) => return tools_error(&err),
+        Err(err) => {
+            state
+                .ctx
+                .sessions
+                .end_turn(&agent_id, &subject, &session_id, &turn_handle)
+                .await;
+            return tools_error(&err);
+        }
     };
     tracing::info!(
         agent_id = %agent_id,

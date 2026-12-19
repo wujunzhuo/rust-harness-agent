@@ -32,7 +32,6 @@ use harness_agent::agent::profile::{AgentProfile, AgentProfileResolver};
 use harness_agent::auth::AuthContext;
 use harness_agent::policy::ServerPolicy;
 use harness_agent::error::{EndpointValidationError, McpError};
-use harness_agent::server::build_router;
 use harness_agent::store::{MemorySessionStore, Result as StoreResult, SessionStore};
 use harness_agent::tool::mcp::{EndpointResolver, McpEndpoint, McpToolFactory};
 use harness_agent::tool::{AgentBinding, ToolFactory};
@@ -484,7 +483,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         http: reqwest::Client::new(),
     };
     let app = Router::new()
-        .merge(build_router(ctx.clone()))
+        .route("/health", get(|| async { "ok" }))
         .merge(turn_router(TurnHttpState { ctx }))
         .merge(api::router(api_state))
         .merge(demo_router(state))

@@ -11,7 +11,6 @@ pub mod error;
 pub mod llm;
 pub mod policy;
 pub mod prompt;
-pub mod server;
 pub mod session;
 pub mod store;
 pub mod tool;

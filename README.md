@@ -17,8 +17,7 @@ A server-side agent engine in Rust. HTTP + SSE carries AG-UI 1.0; session histor
 - `POST /v1/turn`: Bearer JWT plus an AG-UI `RunAgentInput`; returns a `text/event-stream` of AG-UI events (`RUN_STARTED`, `TEXT_MESSAGE_*`, `REASONING_*`, `TOOL_CALL_*`, `RUN_FINISHED` / `RUN_ERROR`). `threadId` is the session id; an empty one creates a session and is echoed in `RUN_STARTED` (the `X-Session-Id` header is accepted when `threadId` is absent).
 - `POST /v1/turn/cancel`: cancels the in-flight turn for the session in `X-Session-Id`.
 - `POST /v1/turn/close`: releases process-local session state. Stored history is kept.
-- `GET /health`: health check.
-- The `web-demo` example adds the page plus `GET /api/agent`, `POST /api/login`, `POST /api/profile` and `GET`/`POST /api/mcp`.
+- The `web-demo` example adds `GET /health`, the page plus `GET /api/agent`, `POST /api/login`, `POST /api/profile` and `GET`/`POST /api/mcp`.
 
 ## Storage
 
@@ -29,7 +28,7 @@ Stored events have the shape `{seq, time, type, data}` with `type` values `user/
 1. Implement `AgentProfileResolver` and `TokenVerifier`.
 2. Pick a `SessionStore` (SQLite, Memory, HTTP or a custom implementation).
 3. Build a `ServerCtx` with `with_stores` and a `ServerPolicy` (replaceable via `with_policy`), then add `with_tool_factory`, `with_model_limits`, `with_tool_metadata` or `with_session_close_hook` as needed.
-4. Call `server::serve(ctx, bind_addr)`, or mount `server::build_router(ctx)` together with `turn::http::router(TurnHttpState { ctx })` in your own router (the web demo adds its routes this way).
+4. Mount `turn::http::router(TurnHttpState { ctx })` in your own axum router, together with any additional routes (the web demo adds `/health` and its own routes this way).
 
 ## Demo
 

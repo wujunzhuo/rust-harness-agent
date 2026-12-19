@@ -13,7 +13,7 @@ use crate::context::{ChatMessage, INTERRUPTED_TURN_NOTICE, Role, SummaryCheckpoi
 use crate::error::{SessionCloseError, SessionError};
 use crate::store::{
     MemorySessionStore, MessageData, MessageKind, SessionMeta, SessionStore, SqliteStore,
-    StoredMessage, now_millis,
+    StoreVersion, StoredMessage, now_millis,
 };
 
 use super::codec::{decode_messages, interrupted_turn, stored_message};
@@ -50,8 +50,9 @@ struct RegistryInner {
     /// Loaded sessions whose first snapshot has been checked already, so an
     /// interrupted-turn marker is never injected twice.
     repair_checked: HashSet<Key>,
-    /// Process-local sequential turn numbers. AG-UI sessions have one owner, so
-    /// no history read is needed to allocate the next turn.
+    /// Process-local allocation cache for turn numbers. Hydrated from the
+    /// session store when absent (after a process restart or explicit release)
+    /// so persistent sessions continue numbering instead of starting at 1.
     turn_counters: HashMap<Key, u64>,
 }
 
@@ -428,6 +429,7 @@ impl SessionRegistry {
             inner.owners.remove(&key);
             inner.created.remove(&key);
             inner.repair_checked.remove(&key);
+            inner.turn_counters.remove(&key);
         }
         Ok(deleted)
     }
@@ -505,6 +507,7 @@ impl SessionRegistry {
             let key = key(&agent_id, &subject_id, &session_id);
             inner.created.remove(&key);
             inner.repair_checked.remove(&key);
+            inner.turn_counters.remove(&key);
         }
     }
 
@@ -515,23 +518,33 @@ impl SessionRegistry {
         subject_id: &str,
         session_id: &str,
     ) -> Result<TurnHandle, SessionError> {
-        let mut inner = self.inner.lock().await;
-        let exists = self
-            .store_for(agent_id)
+        let store = self.store_for(agent_id);
+        let version = store
             .version(agent_id, subject_id, session_id)
             .await
-            .is_ok();
-        if !exists {
-            return Err(SessionError::NotFound(session_id.to_string()));
-        }
+            .map_err(SessionError::from)?;
         let key = key(agent_id, subject_id, session_id);
+        let mut inner = self.inner.lock().await;
         if inner.turns.contains_key(&key) {
             return Err(SessionError::TurnInProgress);
         }
-        let turn_id = {
-            let counter = inner.turn_counters.entry(key.clone()).or_insert(0);
-            *counter += 1;
-            *counter
+        let turn_id = match inner.turn_counters.get(&key) {
+            Some(counter) => {
+                let next = counter.saturating_add(1);
+                inner.turn_counters.insert(key.clone(), next);
+                next
+            }
+            None => {
+                // Numbering is per session, not per process. On the first turn
+                // handled after a restart (or after release_session) recover
+                // the last stored turn from the checkpoint summary and the
+                // active events after that checkpoint.
+                let last = latest_turn_id(&*store, agent_id, subject_id, session_id, &version)
+                    .await?;
+                let next = last.saturating_add(1);
+                inner.turn_counters.insert(key.clone(), next);
+                next
+            }
         };
         let turn = TurnHandle {
             turn_id,
@@ -609,4 +622,44 @@ fn key(agent_id: &str, subject_id: &str, session_id: &str) -> Key {
         subject_id.to_string(),
         session_id.to_string(),
     )
+}
+
+/// Last turn number already present in the store for one session. `version`
+/// identifies the newest checkpoint and supplies its summary (`turn_id` is
+/// the last fully covered turn); active events after it may have newer ids.
+async fn latest_turn_id(
+    store: &dyn SessionStore,
+    agent_id: &str,
+    subject_id: &str,
+    session_id: &str,
+    version: &StoreVersion,
+) -> Result<u64, SessionError> {
+    let checkpoint_turn = version
+        .checkpoint_summary
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<SummaryCheckpoint>(raw).ok())
+        .map_or(0, |checkpoint| checkpoint.turn_id);
+    if version.version == 0 {
+        return Ok(0);
+    }
+    if version.checkpoint > 0 && version.checkpoint == version.version {
+        // The newest event is the checkpoint itself; there is no active
+        // history after it to scan.
+        return Ok(checkpoint_turn);
+    }
+    let mut last = checkpoint_turn;
+    let history = store
+        .load_message_history(
+            agent_id,
+            subject_id,
+            session_id,
+            Some(version.checkpoint),
+            usize::MAX,
+        )
+        .await
+        .map_err(SessionError::from)?;
+    for message in history {
+        last = last.max(message.turn_id);
+    }
+    Ok(last)
 }

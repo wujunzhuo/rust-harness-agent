@@ -271,6 +271,11 @@ async fn release_session_keeps_history_and_drops_ownership() {
         .claim_session(AGENT, SUBJECT, &id, SUBJECT)
         .await
         .unwrap();
+    // Releasing removed the process-local counter; the next turn resumes
+    // from the stored history instead of restarting at turn 1.
+    let next = registry.begin_turn(AGENT, SUBJECT, &id).await.unwrap();
+    assert_eq!(next.turn_id(), 2);
+    registry.end_turn(AGENT, SUBJECT, &id, &next).await;
     assert!(matches!(
         registry.release_session(AGENT, SUBJECT, "unknown").await,
         Err(SessionError::NotFound(_))
@@ -486,6 +491,97 @@ async fn history_survives_a_restart() {
     let history = registry.history(AGENT, SUBJECT, &id).await.unwrap();
     assert_eq!(history.len(), 1);
     assert_eq!(history[0].content, "after checkpoint");
+}
+
+#[tokio::test]
+async fn persistent_session_continues_turn_ids_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sessions.db");
+    let (id, checkpoint_only_id) = {
+        let registry = SessionRegistry::open(&path).unwrap();
+        registry.set_persistent_session(AGENT, true);
+        let id = registry.create(AGENT, SUBJECT).await.unwrap();
+        let first = registry.begin_turn(AGENT, SUBJECT, &id).await.unwrap();
+        assert_eq!(first.turn_id(), 1);
+        registry
+            .append(
+                AGENT,
+                SUBJECT,
+                &id,
+                first.turn_id(),
+                ChatMessage::user("q1"),
+            )
+            .await
+            .unwrap();
+        registry.end_turn(AGENT, SUBJECT, &id, &first).await;
+        registry
+            .set_checkpoint(
+                AGENT,
+                SUBJECT,
+                &id,
+                SummaryCheckpoint {
+                    covered_messages: 1,
+                    summary: "checkpoint".into(),
+                    turn_id: 1,
+                },
+            )
+            .await
+            .unwrap();
+        let second = registry.begin_turn(AGENT, SUBJECT, &id).await.unwrap();
+        assert_eq!(second.turn_id(), 2);
+        registry
+            .append(
+                AGENT,
+                SUBJECT,
+                &id,
+                second.turn_id(),
+                ChatMessage::user("q2"),
+            )
+            .await
+            .unwrap();
+        registry.end_turn(AGENT, SUBJECT, &id, &second).await;
+
+        // A session whose only turn id is in the checkpoint summary (no active
+        // messages after it) must also resume from that summary.
+        let checkpoint_only_id = registry.create(AGENT, SUBJECT).await.unwrap();
+        registry
+            .append(
+                AGENT,
+                SUBJECT,
+                &checkpoint_only_id,
+                5,
+                ChatMessage::user("old"),
+            )
+            .await
+            .unwrap();
+        registry
+            .set_checkpoint(
+                AGENT,
+                SUBJECT,
+                &checkpoint_only_id,
+                SummaryCheckpoint {
+                    covered_messages: 1,
+                    summary: "old".into(),
+                    turn_id: 5,
+                },
+            )
+            .await
+            .unwrap();
+        registry.close().await.unwrap();
+        (id, checkpoint_only_id)
+    };
+
+    let registry = SessionRegistry::open(&path).unwrap();
+    registry.set_persistent_session(AGENT, true);
+    let third = registry.begin_turn(AGENT, SUBJECT, &id).await.unwrap();
+    assert_eq!(third.turn_id(), 3);
+    registry.end_turn(AGENT, SUBJECT, &id, &third).await;
+
+    let resumed = registry
+        .begin_turn(AGENT, SUBJECT, &checkpoint_only_id)
+        .await
+        .unwrap();
+    assert_eq!(resumed.turn_id(), 6);
 }
 
 #[tokio::test]

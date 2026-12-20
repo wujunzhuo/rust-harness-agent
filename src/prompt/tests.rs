@@ -8,7 +8,7 @@ use crate::context::{ChatMessage, ContextPolicy, Role, SummaryCheckpoint};
 use crate::error::AgentError;
 use crate::llm::TokenizerKind;
 use crate::session::SessionRegistry;
-use crate::store::TokenCounts;
+use crate::store::Usage;
 
 fn test_llm() -> crate::llm::ChatClient {
     let cfg = AgentConfig {
@@ -59,11 +59,11 @@ async fn real_prompt_baseline_avoids_unnecessary_compression() {
         .unwrap()[0]
         .seq;
     sessions
-        .record_token_counts(
+        .record_usage(
             "agent",
             "subject",
             &id,
-            &TokenCounts {
+            &Usage {
                 covered_seq: seq,
                 prompt_tokens: 50,
                 completion_tokens: 10,

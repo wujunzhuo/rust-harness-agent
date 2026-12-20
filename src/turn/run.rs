@@ -15,7 +15,7 @@ use crate::error::AgentError;
 use crate::llm::{LlmDelta, LlmRequestContext, LlmTokenCounter, validate_completion};
 use crate::prompt::{Prepared, build_prompt};
 use crate::session::SessionRegistry;
-use crate::store::{TokenCounts, now_millis};
+use crate::store::{Usage, now_millis};
 use crate::tool::ToolContext;
 
 use super::event::TurnEvent;
@@ -75,8 +75,8 @@ fn turn_result(
     }
 }
 
-/// Accumulators for the per-turn `token/counts` record. Input is deliberately
-/// kept as the last call's prompt size, never a sum (see [`TokenCounts`]).
+/// Accumulators for the per-turn `usage` record. Input is deliberately
+/// kept as the last call's prompt size, never a sum (see [`Usage`]).
 #[derive(Debug, Default)]
 struct TurnTokenMetrics {
     covered_seq: i64,
@@ -104,7 +104,7 @@ fn estimate_reasoning_tokens(
     ((completion_tokens as u128 * reasoning_chars as u128) / total_chars as u128) as u64
 }
 
-/// Finish a turn, appending one token-count record when it made LLM calls.
+/// Finish a turn, appending one usage record when it made LLM calls.
 #[allow(clippy::too_many_arguments)]
 async fn finish_turn(
     sessions: &SessionRegistry,
@@ -118,7 +118,7 @@ async fn finish_turn(
     metrics: &TurnTokenMetrics,
 ) -> TurnResult {
     if metrics.llm_calls > 0 {
-        let counts = TokenCounts {
+        let counts = Usage {
             covered_seq: metrics.covered_seq,
             prompt_tokens: metrics.last_prompt_tokens,
             completion_tokens: metrics.completion_tokens,
@@ -130,7 +130,7 @@ async fn finish_turn(
             time: now_millis(),
         };
         if let Err(err) = sessions
-            .record_token_counts(agent_id, subject_id, session_id, &counts)
+            .record_usage(agent_id, subject_id, session_id, &counts)
             .await
         {
             warn!(%session_id, turn_id, err = %err, "failed to record token counts");
@@ -257,7 +257,7 @@ async fn run_turn_inner(
     ctx.subject_id = bound.auth.subject_id.clone();
     let session_id = session_id.to_string();
     // Every exit of the turn funnels through `finish_turn` so exactly one
-    // `token/counts` record is appended when the turn made LLM calls.
+    // `usage` record is appended when the turn made LLM calls.
     macro_rules! finish {
         ($outcome:expr, $totals:expr, $model:expr) => {
             finish_turn(

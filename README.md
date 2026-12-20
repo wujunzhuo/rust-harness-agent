@@ -1,6 +1,6 @@
 # harness-agent
 
-A server-side agent engine in Rust. HTTP + SSE carries AG-UI 1.0; session history is kept in an append-only DSH event log. The crate is a pure library; the standalone web demo lives in `examples/web-demo`.
+A server-side agent engine in Rust. HTTP + SSE carries AG-UI 1.0; session history is kept in an append-only DSH-style event log (envelope-compatible subset; the payload is an engine projection, not full DSH `ContentBlock`/`TokenUsage`). The crate is a pure library; the standalone web demo lives in `examples/web-demo`.
 
 ## Design
 
@@ -22,7 +22,7 @@ A server-side agent engine in Rust. HTTP + SSE carries AG-UI 1.0; session histor
 
 ## Storage
 
-Stored events have the shape `{seq, time, type, data}` with `type` values `user/message`, `assistant/message`, `tool/result`, `system/message` and `compaction/checkpoint`; `tool/call` is accepted for DSH log compatibility, while the engine stores tool calls on assistant messages. `token/counts` is emitted once per turn with the last call's prompt size and the turn's summed output tokens (marked as estimated when usage was missing); it is metadata only, never part of the transcript, and is for context maintenance/display rather than billing reconciliation. New events are always appended with a new monotonic `seq`; existing events are never rewritten. Appends use a version check; reads start after the latest checkpoint. AG-UI events are a projection of live turn events, not a second storage format.
+Stored events have the shape `{seq, time, type, data, surfaceOp?, ignorable?}` with `type` values `user/message`, `assistant/message`, `tool/result`, `system/message`, `compaction/checkpoint` and `usage`; `tool/call` is accepted for DSH log compatibility, while the engine stores tool calls on assistant messages. Transcript events carry `surfaceOp: "append"`; the two engine extensions (`compaction/checkpoint`, `usage`) are `ignorable: true` and never enter model history. `usage` is emitted once per turn with camelCase token fields (last call's prompt size, the turn's summed output, reasoning split and estimate markers) and is for context maintenance/display rather than billing reconciliation. New events are always appended with a new monotonic `seq`; existing events are never rewritten. Appends use a version check; reads start after the latest checkpoint. AG-UI events are a projection of live turn events, not a second storage format.
 
 ## Context compression
 
@@ -34,7 +34,7 @@ Before every LLM call the engine assembles the prompt from the active history (t
 
 The system prompt and the newest turn are never dropped. If the fixed parts alone exceed the window the turn fails with `context_overflow`.
 
-Pre-flight counting uses one global tiktoken encoding plus `estimation_margin_tokens` (default 8192) to absorb tokenizer differences and provider-injected system prompts/tools. After each turn a `token/counts` event stores the provider's real usage, or a marked estimate when the provider reported none. The next pre-flight decision takes the last real `prompt_tokens` as its baseline — minus the system prompt, tool specs and summary, plus the locally estimated tokens of messages appended since that call — falling back to a full local estimate when no real count exists. Reasoning tokens are excluded from the baseline: they are billed as output but are not re-sent as history. They come from the provider when it breaks them out, otherwise from the reasoning/reply character ratio.
+Pre-flight counting uses one global tiktoken encoding plus `estimation_margin_tokens` (default 8192) to absorb tokenizer differences and provider-injected system prompts/tools. After each turn a `usage` event stores the provider's real usage, or a marked estimate when the provider reported none. The next pre-flight decision takes the last real `prompt_tokens` as its baseline — minus the system prompt, tool specs and summary, plus the locally estimated tokens of messages appended since that call — falling back to a full local estimate when no real count exists. Reasoning tokens are excluded from the baseline: they are billed as output but are not re-sent as history. They come from the provider when it breaks them out, otherwise from the reasoning/reply character ratio.
 
 After compaction the engine deliberately does **not** re-check the assembled size locally: the provider's answer is the authority. A context-length `400` triggers up to `max_compression_retries` retries (default 2) with `compress_at_ratio` and `summary_target_ratio` halved per retry, reusing the existing checkpoint instead of re-summarizing the same prefix. Retries share the turn deadline; other provider errors are not retried. The `usage` on `RUN_FINISHED` is a display-only sum of tokens spent in the turn — it drives no context decision and is not for billing reconciliation.
 

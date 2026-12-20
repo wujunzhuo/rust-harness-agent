@@ -1,11 +1,13 @@
 //! Session storage interfaces. Agent profiles live in [`crate::agent::profile`].
 //!
-//! The message log is append-only and wire-compatible with DSH's session
-//! events: each record is `{ "seq": n, "time": ms, "type": "...", "data": {} }`.
-//! We implement a subset of DSH event types so DSH-compatible clients can
-//! consume stored logs without a new protocol. `seq` is store-assigned,
+//! The message log is append-only and uses a DSH-style envelope subset:
+//! `{ "seq": n, "time": ms, "type": "...", "data": {}, "surfaceOp"?, "ignorable"? }`.
+//! Payloads are an engine projection, not full DSH `ContentBlock`/`TokenUsage`.
+//! We reuse DSH's envelope and message event names; clients that understand
+//! only the envelope can still skip engine extensions via `ignorable`.
+//! `seq` is store-assigned,
 //! monotonic within a session, and doubles as the session version and the
-//! history cursor. `compaction/checkpoint` and reserved `token/counts` are
+//! history cursor. `compaction/checkpoint` and `usage` are
 //! engine extensions, filtered out of prompts and replay but retained in the
 //! log.
 
@@ -74,12 +76,14 @@ pub enum MessageKind {
     /// Engine extension: serialized `SummaryCheckpoint` in `data.content`.
     #[serde(rename = "compaction/checkpoint")]
     Checkpoint,
-    /// Engine extension: a serialized [`TokenCounts`] record after each LLM
-    /// call. Metadata only, never part of the transcript. Always appended as
-    /// the newest event with the next monotonically increasing `seq`; existing
-    /// events are never modified, reordered, or inserted before it.
-    #[serde(rename = "token/counts")]
-    TokenCounts,
+    /// Engine extension: a serialized [`Usage`] record after each turn.
+    /// Named `usage` after the DSH community's proposed record name; marked
+    /// `ignorable: true` so a strict DSH reader may skip it. Metadata only,
+    /// never part of the transcript. Always appended as the newest event with
+    /// the next monotonically increasing `seq`; existing events are never
+    /// modified, reordered, or inserted before it.
+    #[serde(rename = "usage")]
+    Usage,
 }
 
 impl MessageKind {
@@ -91,13 +95,13 @@ impl MessageKind {
             Self::ToolResult => "tool/result",
             Self::System => "system/message",
             Self::Checkpoint => "compaction/checkpoint",
-            Self::TokenCounts => "token/counts",
+            Self::Usage => "usage",
         }
     }
 
     /// Whether this event is shown to the model and replayed to clients.
     pub fn is_transcript(self) -> bool {
-        !matches!(self, Self::Checkpoint | Self::TokenCounts)
+        !matches!(self, Self::Checkpoint | Self::Usage)
     }
 }
 
@@ -118,7 +122,7 @@ impl std::str::FromStr for MessageKind {
             "tool/result" => Ok(Self::ToolResult),
             "system/message" => Ok(Self::System),
             "compaction/checkpoint" => Ok(Self::Checkpoint),
-            "token/counts" => Ok(Self::TokenCounts),
+            "usage" => Ok(Self::Usage),
             other => Err(format!("unknown message kind: {other}")),
         }
     }
@@ -143,7 +147,7 @@ pub struct MessageData {
     pub model: Option<String>,
 }
 
-/// Token accounting for one user turn, appended as a `token/counts` event.
+/// Token accounting for one user turn, appended as a `usage` event.
 ///
 /// Used for context maintenance and auxiliary usage display, not for billing
 /// reconciliation. Provider usage is authoritative; when a call omits it the
@@ -154,8 +158,8 @@ pub struct MessageData {
 /// larger than the actual context. Only the last call's prompt size describes
 /// the prompt the model finally saw.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(default)]
-pub struct TokenCounts {
+#[serde(default, rename_all = "camelCase")]
+pub struct Usage {
     /// Input tokens of the **last** LLM call in the turn (billed, or estimated
     /// when `estimated` is true). The provider's view of the final prompt.
     pub prompt_tokens: u64,
@@ -183,7 +187,7 @@ pub struct TokenCounts {
     pub time: i64,
 }
 
-/// One append-only event in a session log, wire-compatible with DSH.
+/// One append-only event in a session log, with a DSH-style envelope.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StoredMessage {
     /// Store-assigned monotonic id; zero before append.
@@ -194,6 +198,13 @@ pub struct StoredMessage {
     #[serde(rename = "type")]
     pub kind: MessageKind,
     pub data: MessageData,
+    /// DSH surface intent for transcript events (`"append"`). Absent on
+    /// metadata-only events, which never enter model history.
+    #[serde(default, rename = "surfaceOp", skip_serializing_if = "Option::is_none")]
+    pub surface_op: Option<String>,
+    /// DSH reader hint: unknown metadata events may be safely skipped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ignorable: Option<bool>,
 }
 
 impl std::ops::Deref for StoredMessage {
@@ -383,17 +394,17 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
-    fn token_counts_kind_is_reserved_metadata() {
-        assert_eq!(MessageKind::TokenCounts.as_str(), "token/counts");
+    fn usage_kind_is_metadata() {
+        assert_eq!(MessageKind::Usage.as_str(), "usage");
         assert_eq!(
-            "token/counts".parse::<MessageKind>().unwrap(),
-            MessageKind::TokenCounts
+            "usage".parse::<MessageKind>().unwrap(),
+            MessageKind::Usage
         );
         assert_eq!(
-            serde_json::to_string(&MessageKind::TokenCounts).unwrap(),
-            "\"token/counts\""
+            serde_json::to_string(&MessageKind::Usage).unwrap(),
+            "\"usage\""
         );
-        assert!(!MessageKind::TokenCounts.is_transcript());
+        assert!(!MessageKind::Usage.is_transcript());
         assert!(!MessageKind::Checkpoint.is_transcript());
         assert!(MessageKind::User.is_transcript());
     }

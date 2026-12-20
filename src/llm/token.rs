@@ -3,7 +3,7 @@
 //! tiktoken-rs exposes several BPE encodings; one is selected globally through
 //! [`crate::context::ContextPolicy`]. Providers do not all share a tokenizer,
 //! so these counts are only an estimate. The authoritative numbers are the
-//! provider's billed `usage`, persisted as `crate::store::TokenCounts` records
+//! provider's billed `usage`, persisted as `crate::store::Usage` records
 //! after each call.
 //! The tokenizer data is embedded in the crate and the singleton accessors
 //! initialise lazily, so constructing an [`LlmTokenCounter`] is cheap.

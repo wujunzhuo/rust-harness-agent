@@ -13,11 +13,11 @@ use crate::context::{ChatMessage, INTERRUPTED_TURN_NOTICE, Role, SummaryCheckpoi
 use crate::error::{SessionCloseError, SessionError};
 use crate::store::{
     MemorySessionStore, MessageData, MessageKind, SessionMeta, SessionStore, SqliteStore,
-    StoreVersion, StoredMessage, TokenCounts, now_millis,
+    StoreVersion, StoredMessage, Usage, now_millis,
 };
 
 use super::codec::{
-    decode_messages, decode_token_counts, interrupted_turn, stored_message, token_counts_event,
+    decode_messages, decode_usage, interrupted_turn, stored_message, usage_event,
 };
 
 /// Identity of a live prompt turn: the persisted per-session turn number plus
@@ -369,6 +369,8 @@ impl SessionRegistry {
                 tool_name: None,
                 model: None,
             },
+            surface_op: None,
+            ignorable: Some(true),
         };
         store
             .append_message(
@@ -386,19 +388,19 @@ impl SessionRegistry {
     /// Append the token accounting for one LLM call. `estimated` marks values
     /// produced by the local estimator because the provider reported no usage.
     /// Always appended as a new event; existing events are never rewritten.
-    pub async fn record_token_counts(
+    pub async fn record_usage(
         &self,
         agent_id: &str,
         subject_id: &str,
         session_id: &str,
-        counts: &TokenCounts,
+        counts: &Usage,
     ) -> Result<(), SessionError> {
         let store = self.store_for(agent_id);
         let version = store
             .version(agent_id, subject_id, session_id)
             .await
             .map_err(SessionError::from)?;
-        let event = token_counts_event(counts.turn_id, counts)
+        let event = usage_event(counts.turn_id, counts)
             .map_err(|err| SessionError::Storage(err.to_string()))?;
         store
             .append_message(
@@ -413,21 +415,21 @@ impl SessionRegistry {
         Ok(())
     }
 
-    /// Most recent token-count record for a session, when one was written.
+    /// Most recent usage record for a session, when one was written.
     /// Reads are clamped to the newest checkpoint, so records before it are
     /// not visible.
-    pub async fn last_token_counts(
+    pub async fn last_usage(
         &self,
         agent_id: &str,
         subject_id: &str,
         session_id: &str,
-    ) -> Option<TokenCounts> {
+    ) -> Option<Usage> {
         let events = self
             .store_for(agent_id)
             .load_message_history(agent_id, subject_id, session_id, None, usize::MAX)
             .await
             .ok()?;
-        events.iter().rev().find_map(decode_token_counts)
+        events.iter().rev().find_map(decode_usage)
     }
 
     /// Soft-delete an idle session and release its claim. A running or
@@ -694,15 +696,15 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn token_counts_are_appended_and_read_back() {
+    async fn usage_is_appended_and_read_back() {
         let sessions = SessionRegistry::new();
         let id = sessions.create("agent", "subject").await.unwrap();
         assert!(sessions
-            .last_token_counts("agent", "subject", &id)
+            .last_usage("agent", "subject", &id)
             .await
             .is_none());
 
-        let real = TokenCounts {
+        let real = Usage {
             covered_seq: 2,
             prompt_tokens: 10,
             completion_tokens: 2,
@@ -714,15 +716,15 @@ mod tests {
             time: 1_000,
         };
         sessions
-            .record_token_counts("agent", "subject", &id, &real)
+            .record_usage("agent", "subject", &id, &real)
             .await
             .unwrap();
         assert_eq!(
-            sessions.last_token_counts("agent", "subject", &id).await,
+            sessions.last_usage("agent", "subject", &id).await,
             Some(real)
         );
 
-        let estimate = TokenCounts {
+        let estimate = Usage {
             covered_seq: 4,
             prompt_tokens: 20,
             completion_tokens: 3,
@@ -734,11 +736,11 @@ mod tests {
             time: 2_000,
         };
         sessions
-            .record_token_counts("agent", "subject", &id, &estimate)
+            .record_usage("agent", "subject", &id, &estimate)
             .await
             .unwrap();
         assert_eq!(
-            sessions.last_token_counts("agent", "subject", &id).await,
+            sessions.last_usage("agent", "subject", &id).await,
             Some(estimate)
         );
 

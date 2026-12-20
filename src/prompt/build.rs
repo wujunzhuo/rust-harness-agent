@@ -129,7 +129,7 @@ pub async fn build_prompt(
     // subtract them so it is comparable with the local history budget, then
     // add the locally estimated tokens of messages appended since that call.
     let last_counts = sessions
-        .last_token_counts(agent_id, subject_id, session_id)
+        .last_usage(agent_id, subject_id, session_id)
         .await;
     let local_tokens = || counter.count_messages(active).saturating_add(summary_tokens);
     let active_tokens = match &last_counts {

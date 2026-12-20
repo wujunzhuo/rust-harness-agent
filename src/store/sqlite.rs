@@ -476,6 +476,8 @@ mod tests {
                 tool_name: None,
                 model: None,
             },
+            surface_op: Some("append".into()),
+            ignorable: None,
         }
     }
 

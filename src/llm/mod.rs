@@ -69,6 +69,9 @@ pub enum LlmDelta {
         prompt_tokens: u64,
         completion_tokens: u64,
         total_tokens: u64,
+        /// Reasoning tokens when the provider breaks them out; `None` when it
+        /// only reports a combined completion count.
+        reasoning_tokens: Option<u64>,
     },
 }
 

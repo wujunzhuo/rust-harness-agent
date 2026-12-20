@@ -23,6 +23,10 @@ pub enum Prepared {
         /// A turn interrupted by a restart was aligned in memory; the caller
         /// should tell the client before streaming the new answer.
         interrupted: bool,
+        /// Pre-flight estimate of this request's input tokens, including the
+        /// system prompt, tool specs and the configured estimation margin.
+        /// Recorded when the provider reports no usage.
+        estimated_tokens: usize,
     },
     /// The turn's cancellation token fired during summary generation.
     Cancelled,
@@ -36,58 +40,22 @@ fn interrupted(history: &[ChatMessage]) -> bool {
         .any(|msg| msg.content == crate::context::INTERRUPTED_TURN_NOTICE)
 }
 
-/// Fill cached token counts for messages that do not have one yet (legacy
-/// rows, elided stubs, synthetic notices). BPE is CPU-bound: run it on a
-/// blocking thread so prompt assembly never stalls a tokio worker.
-async fn fill_token_counts(
-    counter: LlmTokenCounter,
-    messages: &mut [ChatMessage],
-    sessions: &SessionRegistry,
-    agent_id: &str,
-    subject_id: &str,
-    session_id: &str,
-) {
-    let pending: Vec<ChatMessage> = messages
-        .iter()
-        .filter(|msg| msg.tokens.is_none())
-        .cloned()
-        .collect();
-    if pending.is_empty() {
-        return;
-    }
-    let counted = tokio::task::spawn_blocking(move || {
-        pending
-            .iter()
-            .map(|msg| counter.count_message(msg) as u64)
-            .collect::<Vec<_>>()
-    })
-    .await;
-    let counts = counted.unwrap_or_else(|_| {
-        messages
-            .iter()
-            .filter(|msg| msg.tokens.is_none())
-            .map(|msg| counter.count_message(msg) as u64)
-            .collect()
-    });
-    let mut writeback = Vec::new();
-    let mut iter = counts.into_iter();
-    for msg in messages.iter_mut() {
-        if msg.tokens.is_none() {
-            let count = iter.next().unwrap_or(0);
-            // A stored row with a stale tokenizer gets its count corrected.
-            // Synthetic messages (seq == 0) and locally elided stubs
-            // (tokenizer == None) must never overwrite the stored row.
-            if msg.seq > 0 && msg.tokenizer.is_some() {
-                writeback.push((msg.seq, count, counter.kind().as_u8()));
-            }
-            msg.tokens = Some(count);
-            msg.tokenizer = Some(counter.kind());
-        }
-    }
-    if !writeback.is_empty() {
-        let _ = sessions
-            .cache_token_counts(agent_id, subject_id, session_id, writeback)
-            .await;
+/// Build the prompt result together with its pre-flight token estimate.
+fn prepared(
+    counter: &LlmTokenCounter,
+    cfg: &ContextPolicy,
+    messages: Vec<ChatMessage>,
+    interrupted: bool,
+    tool_tokens: usize,
+) -> Prepared {
+    let estimated_tokens = counter
+        .count_messages(&messages)
+        .saturating_add(tool_tokens)
+        .saturating_add(cfg.estimation_margin_tokens);
+    Prepared::Prompt {
+        messages,
+        interrupted,
+        estimated_tokens,
     }
 }
 
@@ -109,7 +77,9 @@ pub async fn build_prompt(
     let counter = LlmTokenCounter::new(cfg.tokenizer);
     let system = ChatMessage::system(system_prompt);
     let system_tokens = counter.count_message(&system);
-    let reserved = system_tokens.saturating_add(tool_tokens);
+    let reserved = system_tokens
+        .saturating_add(tool_tokens)
+        .saturating_add(cfg.estimation_margin_tokens);
     let hard_budget = match cfg.window_budget(reserved) {
         Some(budget) => budget,
         None => {
@@ -126,7 +96,7 @@ pub async fn build_prompt(
     // `snapshot()` returns only events after the newest checkpoint; the
     // checkpoint summary covers the omitted prefix of the full log, so every
     // returned message is active.
-    let (mut history, checkpoint) = sessions
+    let (history, checkpoint) = sessions
         .snapshot(agent_id, subject_id, session_id)
         .await
         .ok_or_else(|| AgentError::SessionNotFound(session_id.to_string()))?;
@@ -134,25 +104,6 @@ pub async fn build_prompt(
         .as_ref()
         .map(|checkpoint| checkpoint.covered_messages)
         .unwrap_or(0);
-    // Counts are bound to the tokenizer that produced them. A switch makes
-    // every cached count stale; keep the old tokenizer as a marker so the
-    // corrected count can be written back.
-    for msg in &mut history {
-        if msg.tokenizer.is_some() && msg.tokenizer != Some(cfg.tokenizer) {
-            msg.tokens = None;
-        }
-    }
-    // Old rows may not have a stored count. Fill them once, off the runtime
-    // worker, so all later budget checks reuse integers.
-    fill_token_counts(
-        counter,
-        &mut history,
-        sessions,
-        agent_id,
-        subject_id,
-        session_id,
-    )
-    .await;
     let active = &history;
     let was_interrupted = interrupted(&history);
     let mut summary = checkpoint
@@ -168,32 +119,29 @@ pub async fn build_prompt(
 
     // Fast path: no policy threshold reached.
     if active_tokens < threshold && active_tokens <= budget && turn_count(active) <= cfg.max_turns {
-        return Ok(Prepared::Prompt {
-            messages: assemble(&system, &summary, active),
-            interrupted: was_interrupted,
-        });
+        return Ok(prepared(
+            &counter,
+            cfg,
+            assemble(&system, &summary, active),
+            was_interrupted,
+            tool_tokens,
+        ));
     }
 
     // Step 1: elide old tool results. If that alone is enough, stop here.
-    let mut elided = elide_old_tool_results(active, KEEP_RECENT_TOOL_RESULTS);
-    fill_token_counts(
-        counter,
-        &mut elided,
-        sessions,
-        agent_id,
-        subject_id,
-        session_id,
-    )
-    .await;
+    let elided = elide_old_tool_results(active, KEEP_RECENT_TOOL_RESULTS);
     let elided_tokens = counter
         .count_messages(&elided)
         .saturating_add(summary_tokens);
     if elided_tokens < threshold && elided_tokens <= budget && turn_count(&elided) <= cfg.max_turns
     {
-        return Ok(Prepared::Prompt {
-            messages: assemble(&system, &summary, &elided),
-            interrupted: was_interrupted,
-        });
+        return Ok(prepared(
+            &counter,
+            cfg,
+            assemble(&system, &summary, &elided),
+            was_interrupted,
+            tool_tokens,
+        ));
     }
 
     // Step 2: split off an old prefix to summarize and a recent tail to keep.
@@ -205,10 +153,13 @@ pub async fn build_prompt(
         // budget is smaller than the newest turn) and is unnecessary;
         // otherwise the newest turn alone is oversized.
         if elided_tokens <= hard_budget && turn_count(&elided) <= cfg.max_turns {
-            return Ok(Prepared::Prompt {
-                messages: assemble(&system, &summary, &elided),
-                interrupted: was_interrupted,
-            });
+            return Ok(prepared(
+                &counter,
+                cfg,
+                assemble(&system, &summary, &elided),
+                was_interrupted,
+                tool_tokens,
+            ));
         }
         return Err(overflow_error(
             &counter,
@@ -257,15 +208,6 @@ pub async fn build_prompt(
     }
 
     let mut history_messages = compose_history(&summary, fallback, &tail);
-    fill_token_counts(
-        counter,
-        &mut history_messages,
-        sessions,
-        agent_id,
-        subject_id,
-        session_id,
-    )
-    .await;
     if counter.count_messages(&history_messages) > budget {
         // Final hard trim: keep as much of the recent tail as the budget
         // allows, but never drop the summary/marker or the newest turn.
@@ -280,15 +222,6 @@ pub async fn build_prompt(
             );
             tail = tail[keep_from..].to_vec();
             history_messages = compose_history(&summary, fallback, &tail);
-            fill_token_counts(
-                counter,
-                &mut history_messages,
-                sessions,
-                agent_id,
-                subject_id,
-                session_id,
-            )
-            .await;
             // Make the loss explicit rather than silent.
             let notice =
                 ChatMessage::system("[Some recent turns were omitted to fit the context window.]");
@@ -338,10 +271,13 @@ pub async fn build_prompt(
     let mut out = Vec::with_capacity(history_messages.len() + 1);
     out.push(system);
     out.extend(history_messages);
-    Ok(Prepared::Prompt {
-        messages: out,
-        interrupted: was_interrupted,
-    })
+    Ok(prepared(
+        &counter,
+        cfg,
+        out,
+        was_interrupted,
+        tool_tokens,
+    ))
 }
 
 fn assemble(system: &ChatMessage, summary: &str, tail: &[ChatMessage]) -> Vec<ChatMessage> {

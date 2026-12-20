@@ -5,8 +5,9 @@ use serde::Deserialize;
 use crate::llm::TokenizerKind;
 
 use super::{
-    DEFAULT_COMPRESS_AT_RATIO, DEFAULT_MAX_OUTPUT_TOKENS, DEFAULT_MAX_TURNS, DEFAULT_MODEL_WINDOW,
-    DEFAULT_SAFETY_MARGIN_TOKENS, DEFAULT_SUMMARY_MAX_TOKENS, DEFAULT_SUMMARY_TARGET_RATIO,
+    DEFAULT_COMPRESS_AT_RATIO, DEFAULT_ESTIMATION_MARGIN_TOKENS, DEFAULT_MAX_OUTPUT_TOKENS,
+    DEFAULT_MAX_TURNS, DEFAULT_MODEL_WINDOW, DEFAULT_SAFETY_MARGIN_TOKENS,
+    DEFAULT_SUMMARY_MAX_TOKENS, DEFAULT_SUMMARY_TARGET_RATIO,
 };
 
 /// Default context policy applied to every agent before per-agent overrides
@@ -14,6 +15,8 @@ use super::{
 #[derive(Debug, Clone)]
 pub struct ContextDefaults {
     pub safety_margin_tokens: usize,
+    /// Conservative headroom added to pre-flight token estimates.
+    pub estimation_margin_tokens: usize,
     pub token_budget: Option<usize>,
     pub max_turns: usize,
     pub compress_at_ratio: f64,
@@ -27,6 +30,7 @@ impl Default for ContextDefaults {
     fn default() -> Self {
         Self {
             safety_margin_tokens: DEFAULT_SAFETY_MARGIN_TOKENS,
+            estimation_margin_tokens: DEFAULT_ESTIMATION_MARGIN_TOKENS,
             token_budget: None,
             max_turns: DEFAULT_MAX_TURNS,
             compress_at_ratio: DEFAULT_COMPRESS_AT_RATIO,
@@ -45,6 +49,7 @@ pub struct ContextOverrides {
     pub model_window: Option<usize>,
     pub max_output_tokens: Option<usize>,
     pub safety_margin_tokens: Option<usize>,
+    pub estimation_margin_tokens: Option<usize>,
     pub token_budget: Option<usize>,
     pub max_turns: Option<usize>,
     pub compress_at_ratio: Option<f64>,
@@ -62,6 +67,9 @@ pub struct ContextPolicy {
     pub max_output_tokens: usize,
     /// Headroom kept below the theoretical window.
     pub safety_margin_tokens: usize,
+    /// Conservative headroom added to pre-flight estimates to absorb tokenizer
+    /// differences and server-injected system prompts/tools.
+    pub estimation_margin_tokens: usize,
     /// Explicit history budget. When `None`, derived from the model window
     /// minus output reservation, safety margin, system prompt and tool specs.
     pub token_budget: Option<usize>,
@@ -85,6 +93,7 @@ impl Default for ContextPolicy {
             model_window: DEFAULT_MODEL_WINDOW,
             max_output_tokens: DEFAULT_MAX_OUTPUT_TOKENS,
             safety_margin_tokens: DEFAULT_SAFETY_MARGIN_TOKENS,
+            estimation_margin_tokens: DEFAULT_ESTIMATION_MARGIN_TOKENS,
             token_budget: None,
             max_turns: DEFAULT_MAX_TURNS,
             compress_at_ratio: DEFAULT_COMPRESS_AT_RATIO,
@@ -112,6 +121,9 @@ impl ContextPolicy {
         let safety_margin_tokens = overrides
             .safety_margin_tokens
             .unwrap_or(defaults.safety_margin_tokens);
+        let estimation_margin_tokens = overrides
+            .estimation_margin_tokens
+            .unwrap_or(defaults.estimation_margin_tokens);
         let max_turns = overrides
             .max_turns
             .unwrap_or(defaults.max_turns)
@@ -128,6 +140,7 @@ impl ContextPolicy {
             model_window,
             max_output_tokens,
             safety_margin_tokens,
+            estimation_margin_tokens,
             token_budget: overrides.token_budget.or(defaults.token_budget),
             max_turns,
             compress_at_ratio,

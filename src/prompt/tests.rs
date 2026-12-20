@@ -30,6 +30,7 @@ fn test_cfg() -> ContextPolicy {
         model_window: 8_192,
         max_output_tokens: 512,
         safety_margin_tokens: 64,
+        estimation_margin_tokens: 0,
         token_budget: Some(4_000),
         tokenizer: TokenizerKind::Cl100kBase,
         ..ContextPolicy::default()

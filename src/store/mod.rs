@@ -74,9 +74,9 @@ pub enum MessageKind {
     /// Engine extension: serialized `SummaryCheckpoint` in `data.content`.
     #[serde(rename = "compaction/checkpoint")]
     Checkpoint,
-    /// Engine extension reserved for token-count corrections. Metadata only,
-    /// never part of the transcript. When emitted it must be appended as the
-    /// newest event with the next monotonically increasing `seq`; existing
+    /// Engine extension: a serialized [`TokenCounts`] record after each LLM
+    /// call. Metadata only, never part of the transcript. Always appended as
+    /// the newest event with the next monotonically increasing `seq`; existing
     /// events are never modified, reordered, or inserted before it.
     #[serde(rename = "token/counts")]
     TokenCounts,
@@ -140,11 +140,43 @@ pub struct MessageData {
     #[serde(default)]
     pub tool_name: Option<String>,
     #[serde(default)]
-    pub tokens: Option<i64>,
-    #[serde(default)]
-    pub tokenizer: Option<i64>,
-    #[serde(default)]
     pub model: Option<String>,
+}
+
+/// Token accounting for one user turn, appended as a `token/counts` event.
+///
+/// Used for context maintenance and auxiliary usage display, not for billing
+/// reconciliation. Provider usage is authoritative; when a call omits it the
+/// pre-flight estimate is used instead and `estimated` is set.
+///
+/// Input tokens are deliberately **not** summed across calls: every call
+/// re-sends the system prompt and the accumulated history, so a sum grows far
+/// larger than the actual context. Only the last call's prompt size describes
+/// the prompt the model finally saw.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct TokenCounts {
+    /// Input tokens of the **last** LLM call in the turn (billed, or estimated
+    /// when `estimated` is true). The provider's view of the final prompt.
+    pub prompt_tokens: u64,
+    /// Output/completion tokens summed across the turn's calls, reasoning
+    /// included (billed, or estimated when `estimated` is true). Display only.
+    pub completion_tokens: u64,
+    /// Output tokens of the **last** call, and the reasoning portion of them.
+    /// Together with `prompt_tokens` these form the next prompt baseline:
+    /// the assistant reply is re-sent as history, reasoning is not.
+    pub last_completion_tokens: u64,
+    /// Reasoning tokens within `last_completion_tokens`, from the provider when
+    /// reported, otherwise estimated from the reasoning/reply character ratio.
+    pub reasoning_tokens: u64,
+    /// Number of LLM calls made in this turn.
+    pub llm_calls: u32,
+    /// True when at least one call had no provider usage and estimates were used.
+    pub estimated: bool,
+    /// 1-based turn these counts belong to.
+    pub turn_id: u64,
+    /// Unix milliseconds when the record was written.
+    pub time: i64,
 }
 
 /// One append-only event in a session log, wire-compatible with DSH.

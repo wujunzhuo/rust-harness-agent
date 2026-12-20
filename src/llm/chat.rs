@@ -552,10 +552,21 @@ fn deltas_from_chunk(chunk: &Value) -> Vec<LlmDelta> {
                 .and_then(Value::as_u64)
                 .unwrap_or(0)
         };
+        let reasoning_tokens = usage
+            .get("completion_tokens_details")
+            .or_else(|| usage.get("output_tokens_details"))
+            .and_then(Value::as_object)
+            .and_then(|details| {
+                details
+                    .get("reasoning_tokens")
+                    .or_else(|| details.get("reasoningTokens"))
+                    .and_then(Value::as_u64)
+            });
         deltas.push(LlmDelta::Usage {
             prompt_tokens: number("prompt_tokens", "input_tokens"),
             completion_tokens: number("completion_tokens", "output_tokens"),
             total_tokens: number("total_tokens", "total_tokens"),
+            reasoning_tokens,
         });
     }
     let Some(choices) = chunk.get("choices").and_then(Value::as_array) else {

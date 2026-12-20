@@ -16,7 +16,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::llm::{LlmTokenCounter, TokenizerKind};
+use crate::llm::LlmTokenCounter;
 
 pub mod policy;
 
@@ -28,6 +28,10 @@ pub const DEFAULT_MODEL_WINDOW: usize = 131_072;
 pub const DEFAULT_MAX_OUTPUT_TOKENS: usize = 4_096;
 /// Default safety headroom below the theoretical window.
 pub const DEFAULT_SAFETY_MARGIN_TOKENS: usize = 512;
+/// Headroom for pre-flight estimates: provider tokenizers differ from the one
+/// used locally, and providers may inject system prompts/tools server-side.
+/// Real usage is recorded after each call; this absorbs the gap before then.
+pub const DEFAULT_ESTIMATION_MARGIN_TOKENS: usize = 8_192;
 /// Default maximum retained user turns.
 pub const DEFAULT_MAX_TURNS: usize = 64;
 /// Default fraction of the budget that triggers compression.
@@ -116,13 +120,6 @@ pub struct ChatMessage {
     /// Per-session message sequence number; 0 for synthetic messages.
     #[serde(default)]
     pub seq: i64,
-    /// Cached exact token count for this message (framing included). `None`
-    /// means it must be counted; content changes must clear it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tokens: Option<u64>,
-    /// Tokenizer that produced `tokens`. A mismatch makes the cache invalid.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tokenizer: Option<TokenizerKind>,
     pub role: Role,
     pub content: String,
     /// Images referenced by this message, carried as URLs.
@@ -144,8 +141,6 @@ impl ChatMessage {
         Self {
             turn_id: 0,
             seq: 0,
-            tokens: None,
-            tokenizer: None,
             role,
             content,
             images: Vec::new(),
@@ -257,7 +252,7 @@ pub fn retention_start(
         }
         let tokens: usize = messages[*turn_start..*turn_end]
             .iter()
-            .map(|msg| counter.count_message_cached(msg))
+            .map(|msg| counter.count_message(msg))
             .sum();
         if index > 0 && used + tokens > target_tokens {
             break;
@@ -288,11 +283,6 @@ pub fn elide_old_tool_results(messages: &[ChatMessage], keep_recent: usize) -> V
             if i < cutoff && msg.role == Role::Tool && !msg.content.is_empty() {
                 let mut elided = msg.clone();
                 elided.content = "[tool result elided to save context]".to_string();
-                // The old count no longer describes the stub. Clearing the
-                // tokenizer too marks this as a local change that must never
-                // be written back over the stored row.
-                elided.tokens = None;
-                elided.tokenizer = None;
                 elided
             } else {
                 msg.clone()
@@ -341,6 +331,7 @@ mod tests {
             model_window: 10_000,
             max_output_tokens: 1_000,
             safety_margin_tokens: 500,
+            estimation_margin_tokens: 0,
             token_budget: None,
             ..ContextPolicy::default()
         };
@@ -361,6 +352,7 @@ mod tests {
             model_window: 131_072,
             max_output_tokens: 8_192,
             safety_margin_tokens: 1_024,
+            estimation_margin_tokens: 0,
             token_budget: None,
             ..ContextPolicy::default()
         };
@@ -440,14 +432,4 @@ mod tests {
         assert_eq!(messages[0].content, "result 0");
     }
 
-    #[test]
-    fn elision_invalidates_cached_token_counts() {
-        let mut first = ChatMessage::tool("c0", "bash", "a very long tool result");
-        first.tokens = Some(999);
-        let mut second = ChatMessage::tool("c1", "bash", "new result");
-        second.tokens = Some(888);
-        let elided = elide_old_tool_results(&[first, second], 1);
-        assert_eq!(elided[0].tokens, None); // content changed: cache invalid
-        assert_eq!(elided[1].tokens, Some(888)); // newest kept intact
-    }
 }

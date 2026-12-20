@@ -38,7 +38,7 @@ pub(super) async fn summarize_prefix(
     let mut chunk_tokens = 0usize;
 
     for msg in prefix {
-        let tokens = counter.count_message_cached(msg);
+        let tokens = counter.count_message(msg);
         if !chunk.is_empty() && chunk_tokens + tokens > chunk_budget {
             match summarize_chunk(
                 counter,

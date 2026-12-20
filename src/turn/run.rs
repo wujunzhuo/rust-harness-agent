@@ -6,7 +6,7 @@ use std::sync::Arc;
 use futures::StreamExt;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
-use tracing::Instrument;
+use tracing::{Instrument, warn};
 use uuid::Uuid;
 
 use crate::agent::BoundAgent;
@@ -15,6 +15,7 @@ use crate::error::AgentError;
 use crate::llm::{LlmDelta, LlmRequestContext, LlmTokenCounter, validate_completion};
 use crate::prompt::{Prepared, build_prompt};
 use crate::session::SessionRegistry;
+use crate::store::{TokenCounts, now_millis};
 use crate::tool::ToolContext;
 
 use super::event::TurnEvent;
@@ -74,16 +75,70 @@ fn turn_result(
     }
 }
 
+/// Accumulators for the per-turn `token/counts` record. Input is deliberately
+/// kept as the last call's prompt size, never a sum (see [`TokenCounts`]).
+#[derive(Debug, Default)]
+struct TurnTokenMetrics {
+    last_prompt_tokens: u64,
+    completion_tokens: u64,
+    last_completion_tokens: u64,
+    reasoning_tokens: u64,
+    llm_calls: u32,
+    estimated: bool,
+}
+
+/// Split a provider's completion total into reasoning vs re-sent output when
+/// the provider did not break it out. The character ratio is used as a proxy
+/// for the token ratio, anchored on the provider's real total so tokenizer
+/// differences mostly cancel out.
+fn estimate_reasoning_tokens(
+    completion_tokens: u64,
+    reasoning_chars: usize,
+    output_chars: usize,
+) -> u64 {
+    let total_chars = reasoning_chars.saturating_add(output_chars);
+    if total_chars == 0 || completion_tokens == 0 {
+        return 0;
+    }
+    ((completion_tokens as u128 * reasoning_chars as u128) / total_chars as u128) as u64
+}
+
+/// Finish a turn, appending one token-count record when it made LLM calls.
+#[allow(clippy::too_many_arguments)]
+async fn finish_turn(
+    sessions: &SessionRegistry,
+    agent_id: &str,
+    subject_id: &str,
+    session_id: &str,
+    turn_id: u64,
+    outcome: TurnOutcome,
+    totals: Option<(u64, u64, u64)>,
+    model: Option<String>,
+    metrics: &TurnTokenMetrics,
+) -> TurnResult {
+    if metrics.llm_calls > 0 {
+        let counts = TokenCounts {
+            prompt_tokens: metrics.last_prompt_tokens,
+            completion_tokens: metrics.completion_tokens,
+            last_completion_tokens: metrics.last_completion_tokens,
+            reasoning_tokens: metrics.reasoning_tokens,
+            llm_calls: metrics.llm_calls,
+            estimated: metrics.estimated,
+            turn_id,
+            time: now_millis(),
+        };
+        if let Err(err) = sessions
+            .record_token_counts(agent_id, subject_id, session_id, &counts)
+            .await
+        {
+            warn!(%session_id, turn_id, err = %err, "failed to record token counts");
+        }
+    }
+    turn_result(outcome, totals, model)
+}
+
 /// Maximum tool calls accepted from one assistant response.
 const MAX_TOOL_CALLS_PER_RESPONSE: usize = 64;
-
-/// Attach an exact token count so the store can persist it and later prompt
-/// assembly can reuse it instead of re-encoding the message.
-fn counted(mut msg: ChatMessage, counter: &LlmTokenCounter) -> ChatMessage {
-    msg.tokens = Some(counter.count_message(&msg) as u64);
-    msg.tokenizer = Some(counter.kind());
-    msg
-}
 
 /// A tool call being accumulated across stream deltas.
 #[derive(Debug, Default)]
@@ -172,18 +227,17 @@ async fn run_turn_inner(
     let request_model = bound.runtime.llm.model().map(str::to_string);
     // Provider-reported usage is per LLM call; a tool loop makes several.
     let mut usage_totals: Option<(u64, u64, u64)> = None;
+    let mut token_metrics = TurnTokenMetrics::default();
     let mut reported_model: Option<String> = None;
     let context_cfg = &bound.runtime.config.context;
     let counter = LlmTokenCounter::new(context_cfg.tokenizer);
-    // Count once at write time; the cache is stored with the message so later
-    // prompt assembly never has to re-encode large tool outputs.
     sessions
         .append_with_model(
             agent_id,
             subject_id,
             session_id,
             turn_id,
-            counted(ChatMessage::user(user_text).with_images(images), &counter),
+            ChatMessage::user(user_text).with_images(images),
             request_model.clone(),
         )
         .await?;
@@ -200,6 +254,24 @@ async fn run_turn_inner(
     // credentials for per-user data access).
     ctx.subject_id = bound.auth.subject_id.clone();
     let session_id = session_id.to_string();
+    // Every exit of the turn funnels through `finish_turn` so exactly one
+    // `token/counts` record is appended when the turn made LLM calls.
+    macro_rules! finish {
+        ($outcome:expr, $totals:expr, $model:expr) => {
+            finish_turn(
+                sessions,
+                agent_id,
+                subject_id,
+                &session_id,
+                turn_id,
+                $outcome,
+                $totals,
+                $model,
+                &token_metrics,
+            )
+            .await
+        };
+    }
     let llm_context = LlmRequestContext {
         session_id: session_id.clone(),
         turn_id,
@@ -213,7 +285,7 @@ async fn run_turn_inner(
 
     for iteration in 0..bound.runtime.config.max_tool_iterations {
         if token.is_cancelled() {
-            return Ok(TurnOutcome::Cancelled.into());
+            return Ok(finish!(TurnOutcome::Cancelled, None, None));
         }
         if Instant::now() >= turn_deadline {
             return Err(AgentError::Timeout);
@@ -242,11 +314,14 @@ async fn run_turn_inner(
         )
         .await
         .map_err(|_| AgentError::Timeout)??;
+        let estimated_tokens;
         let llm_messages = match prepared {
             Prepared::Prompt {
                 messages,
                 interrupted,
+                estimated_tokens: estimate,
             } => {
+                estimated_tokens = estimate;
                 if interrupted {
                     // The stored history was unbalanced by a crash. Tell the
                     // client in-band; the in-memory marker only aligns the
@@ -261,7 +336,7 @@ async fn run_turn_inner(
                 }
                 messages
             }
-            Prepared::Cancelled => return Ok(TurnOutcome::Cancelled.into()),
+            Prepared::Cancelled => return Ok(finish!(TurnOutcome::Cancelled, None, None)),
         };
 
         tracing::debug!(
@@ -282,14 +357,21 @@ async fn run_turn_inner(
         let mut stream = tokio::select! {
             opened = bound.runtime.llm.stream_chat(deadline, llm_messages, &tool_specs, &llm_context) => match opened {
                 Ok(stream) => stream,
-                Err(_) if token.is_cancelled() => return Ok(TurnOutcome::Cancelled.into()),
+                Err(_) if token.is_cancelled() => return Ok(finish!(TurnOutcome::Cancelled, None, None)),
                 Err(err) => return Err(err),
             },
-            _ = token.cancelled() => return Ok(TurnOutcome::Cancelled.into()),
+            _ = token.cancelled() => return Ok(finish!(TurnOutcome::Cancelled, None, None)),
         };
 
         let mut content = String::new();
         let mut response_model: Option<String> = None;
+        // Usage for this call only; `usage_totals` accumulates across the tool loop.
+        let mut call_usage: Option<(u64, u64, u64)> = None;
+        let mut call_reasoning_tokens: Option<u64> = None;
+        // Character counts for the reasoning/reply split when the provider
+        // reports only a combined completion total.
+        let mut reasoning_chars: usize = 0;
+        let mut output_chars: usize = 0;
         let mut tool_calls: BTreeMap<usize, PartialToolCall> = BTreeMap::new();
         // Why the provider ended this completion, if it reported one.
         let mut finish_reason = None;
@@ -315,13 +397,22 @@ async fn run_turn_inner(
                             prompt_tokens,
                             completion_tokens,
                             total_tokens,
+                            reasoning_tokens,
                         } => {
+                            if reasoning_tokens.is_some() {
+                                call_reasoning_tokens = reasoning_tokens;
+                            }
+                            let reported = call_usage.get_or_insert((0, 0, 0));
+                            reported.0 = reported.0.saturating_add(prompt_tokens);
+                            reported.1 = reported.1.saturating_add(completion_tokens);
+                            reported.2 = reported.2.saturating_add(total_tokens);
                             let totals = usage_totals.get_or_insert((0, 0, 0));
                             totals.0 = totals.0.saturating_add(prompt_tokens);
                             totals.1 = totals.1.saturating_add(completion_tokens);
                             totals.2 = totals.2.saturating_add(total_tokens);
                         }
                         LlmDelta::Reasoning(text) => {
+                            reasoning_chars = reasoning_chars.saturating_add(text.chars().count());
                             if let Some(id) = message_id.take() {
                                 notify(TurnEvent::MessageEnd { id });
                             }
@@ -338,6 +429,7 @@ async fn run_turn_inner(
                             });
                         }
                         LlmDelta::Text(text) => {
+                            output_chars = output_chars.saturating_add(text.chars().count());
                             if let Some(id) = thought_id.take() {
                                 notify(TurnEvent::ThoughtEnd { id });
                             }
@@ -352,6 +444,7 @@ async fn run_turn_inner(
                             notify(TurnEvent::Message { id, text });
                         }
                         LlmDelta::ToolCallStart { index, id, name } => {
+                            output_chars = output_chars.saturating_add(name.chars().count());
                             if let Some(thought) = thought_id.take() {
                                 notify(TurnEvent::ThoughtEnd { id: thought });
                             }
@@ -368,6 +461,7 @@ async fn run_turn_inner(
                             merge_tool_call_start(call, id, name);
                         }
                         LlmDelta::ToolCallArguments { index, fragment } => {
+                            output_chars = output_chars.saturating_add(fragment.chars().count());
                             if let Some(thought) = thought_id.take() {
                                 notify(TurnEvent::ThoughtEnd { id: thought });
                             }
@@ -398,19 +492,50 @@ async fn run_turn_inner(
         }
 
         match stream_end {
-            StreamEnd::Cancelled => return Ok(TurnOutcome::Cancelled.into()),
+            StreamEnd::Cancelled => return Ok(finish!(TurnOutcome::Cancelled, None, None)),
             StreamEnd::Failed(err) => {
                 // A cancellation racing the error wins: report `cancelled`.
                 if token.is_cancelled() {
-                    return Ok(TurnOutcome::Cancelled.into());
+                    return Ok(finish!(TurnOutcome::Cancelled, None, None));
                 }
                 return Err(err);
             }
             StreamEnd::Eof => {}
         }
 
+        // One record per turn. Store the last call's prompt size, never a sum:
+        // every call re-sends the system prompt and the accumulated history.
+        // Only output tokens are summed (for display), reasoning included.
+        token_metrics.llm_calls = token_metrics.llm_calls.saturating_add(1);
+        match call_usage {
+            Some((input, output, _)) => {
+                token_metrics.last_prompt_tokens = input;
+                token_metrics.completion_tokens =
+                    token_metrics.completion_tokens.saturating_add(output);
+                token_metrics.last_completion_tokens = output;
+                token_metrics.reasoning_tokens = call_reasoning_tokens.unwrap_or_else(|| {
+                    estimate_reasoning_tokens(output, reasoning_chars, output_chars)
+                });
+            }
+            None => {
+                let mut output_tokens = counter.count(&content);
+                for call in tool_calls.values() {
+                    output_tokens = output_tokens.saturating_add(counter.count(&call.name));
+                    output_tokens = output_tokens.saturating_add(counter.count(&call.arguments));
+                }
+                let output = output_tokens as u64;
+                token_metrics.last_prompt_tokens = estimated_tokens as u64;
+                token_metrics.completion_tokens =
+                    token_metrics.completion_tokens.saturating_add(output);
+                token_metrics.last_completion_tokens = output;
+                token_metrics.reasoning_tokens =
+                    estimate_reasoning_tokens(output, reasoning_chars, output_chars);
+                token_metrics.estimated = true;
+            }
+        }
+
         if token.is_cancelled() {
-            return Ok(TurnOutcome::Cancelled.into());
+            return Ok(finish!(TurnOutcome::Cancelled, None, None));
         }
         tracing::debug!(
             session_id = %session_id,
@@ -429,17 +554,17 @@ async fn run_turn_inner(
                     subject_id,
                     &session_id,
                     turn_id,
-                    counted(ChatMessage::assistant(content), &counter),
+                    ChatMessage::assistant(content),
                     response_model,
                 )
                 .await?;
             if token.is_cancelled() {
-                return Ok(TurnOutcome::Cancelled.into());
+                return Ok(finish!(TurnOutcome::Cancelled, None, None));
             }
-            return Ok(turn_result(
+            return Ok(finish!(
                 TurnOutcome::EndTurn,
                 usage_totals,
-                reported_model.or_else(|| request_model.clone()),
+                reported_model.or_else(|| request_model.clone())
             ));
         }
 
@@ -482,10 +607,7 @@ async fn run_turn_inner(
         .await;
         let mut batch = Vec::with_capacity(calls.len() + 1);
         batch.push((
-            counted(
-                ChatMessage::assistant_with_tool_calls(content, calls.clone()),
-                &counter,
-            ),
+            ChatMessage::assistant_with_tool_calls(content, calls.clone()),
             response_model,
         ));
         for (call, outcome) in calls.iter().zip(outcomes) {
@@ -495,27 +617,35 @@ async fn run_turn_inner(
                     ChatMessage::tool(&call.id, &call.name, format!("error: {message}"))
                 }
             };
-            batch.push((counted(message, &counter), request_model.clone()));
+            batch.push((message, request_model.clone()));
         }
         sessions
             .append_tool_batch(agent_id, subject_id, &session_id, turn_id, batch)
             .await?;
         if token.is_cancelled() {
-            return Ok(TurnOutcome::Cancelled.into());
+            return Ok(finish!(TurnOutcome::Cancelled, None, None));
         }
     }
 
     // Iteration budget exhausted while the model still wanted tools.
-    Ok(turn_result(
+    Ok(finish!(
         TurnOutcome::MaxTurnRequests,
         usage_totals,
-        reported_model.or_else(|| request_model.clone()),
+        reported_model.or_else(|| request_model.clone())
     ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reasoning_split_uses_character_ratio() {
+        // 300 reasoning chars vs 100 reply chars -> 3/4 of 80 tokens = 60.
+        assert_eq!(estimate_reasoning_tokens(80, 300, 100), 60);
+        assert_eq!(estimate_reasoning_tokens(80, 0, 100), 0);
+        assert_eq!(estimate_reasoning_tokens(0, 300, 100), 0);
+    }
 
     #[test]
     fn empty_tool_name_fragment_does_not_clear_known_name() {

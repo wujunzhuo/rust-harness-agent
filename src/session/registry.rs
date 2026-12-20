@@ -13,10 +13,12 @@ use crate::context::{ChatMessage, INTERRUPTED_TURN_NOTICE, Role, SummaryCheckpoi
 use crate::error::{SessionCloseError, SessionError};
 use crate::store::{
     MemorySessionStore, MessageData, MessageKind, SessionMeta, SessionStore, SqliteStore,
-    StoreVersion, StoredMessage, now_millis,
+    StoreVersion, StoredMessage, TokenCounts, now_millis,
 };
 
-use super::codec::{decode_messages, interrupted_turn, stored_message};
+use super::codec::{
+    decode_messages, decode_token_counts, interrupted_turn, stored_message, token_counts_event,
+};
 
 /// Identity of a live prompt turn: the persisted per-session turn number plus
 /// its cancellation token. The token is process-local; `turn_id` is shared by
@@ -365,8 +367,6 @@ impl SessionRegistry {
                 tool_calls: Vec::new(),
                 tool_call_id: None,
                 tool_name: None,
-                tokens: None,
-                tokenizer: None,
                 model: None,
             },
         };
@@ -383,26 +383,51 @@ impl SessionRegistry {
         Ok(())
     }
 
-    /// Request a write-back of recomputed token counts, each entry
-    /// `(seq, tokens, tokenizer)`.
-    ///
-    /// Currently a no-op: counts are refreshed on read when the tokenizer
-    /// changes, and the append-only log never rewrites existing events.
-    ///
-    /// Reserved contract for a future implementation: corrections must be
-    /// appended as a new [`MessageKind::TokenCounts`] event at the tail of the
-    /// log (getting the next monotonically increasing `seq`), never by
-    /// modifying, reordering, or inserting before existing events.
-    pub async fn cache_token_counts(
+    /// Append the token accounting for one LLM call. `estimated` marks values
+    /// produced by the local estimator because the provider reported no usage.
+    /// Always appended as a new event; existing events are never rewritten.
+    pub async fn record_token_counts(
         &self,
-        _agent_id: &str,
-        _subject_id: &str,
-        _session_id: &str,
-        _entries: Vec<(i64, u64, u8)>,
+        agent_id: &str,
+        subject_id: &str,
+        session_id: &str,
+        counts: &TokenCounts,
     ) -> Result<(), SessionError> {
-        // Token counts are refreshed on read when the tokenizer changes; the
-        // append-only log never rewrites an existing event.
+        let store = self.store_for(agent_id);
+        let version = store
+            .version(agent_id, subject_id, session_id)
+            .await
+            .map_err(SessionError::from)?;
+        let event = token_counts_event(counts.turn_id, counts)
+            .map_err(|err| SessionError::Storage(err.to_string()))?;
+        store
+            .append_message(
+                agent_id,
+                subject_id,
+                session_id,
+                Some(version.version),
+                &event,
+            )
+            .await
+            .map_err(SessionError::from)?;
         Ok(())
+    }
+
+    /// Most recent token-count record for a session, when one was written.
+    /// Reads are clamped to the newest checkpoint, so records before it are
+    /// not visible.
+    pub async fn last_token_counts(
+        &self,
+        agent_id: &str,
+        subject_id: &str,
+        session_id: &str,
+    ) -> Option<TokenCounts> {
+        let events = self
+            .store_for(agent_id)
+            .load_message_history(agent_id, subject_id, session_id, None, usize::MAX)
+            .await
+            .ok()?;
+        events.iter().rev().find_map(decode_token_counts)
     }
 
     /// Soft-delete an idle session and release its claim. A running or
@@ -662,4 +687,64 @@ async fn latest_turn_id(
         last = last.max(message.turn_id);
     }
     Ok(last)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn token_counts_are_appended_and_read_back() {
+        let sessions = SessionRegistry::new();
+        let id = sessions.create("agent", "subject").await.unwrap();
+        assert!(sessions
+            .last_token_counts("agent", "subject", &id)
+            .await
+            .is_none());
+
+        let real = TokenCounts {
+            prompt_tokens: 10,
+            completion_tokens: 2,
+            last_completion_tokens: 2,
+            reasoning_tokens: 0,
+            llm_calls: 1,
+            estimated: false,
+            turn_id: 1,
+            time: 1_000,
+        };
+        sessions
+            .record_token_counts("agent", "subject", &id, &real)
+            .await
+            .unwrap();
+        assert_eq!(
+            sessions.last_token_counts("agent", "subject", &id).await,
+            Some(real)
+        );
+
+        let estimate = TokenCounts {
+            prompt_tokens: 20,
+            completion_tokens: 3,
+            last_completion_tokens: 3,
+            reasoning_tokens: 1,
+            llm_calls: 2,
+            estimated: true,
+            turn_id: 1,
+            time: 2_000,
+        };
+        sessions
+            .record_token_counts("agent", "subject", &id, &estimate)
+            .await
+            .unwrap();
+        assert_eq!(
+            sessions.last_token_counts("agent", "subject", &id).await,
+            Some(estimate)
+        );
+
+        // Metadata events must not leak into the model transcript.
+        assert!(sessions
+            .history("agent", "subject", &id)
+            .await
+            .unwrap()
+            .is_empty());
+    }
 }

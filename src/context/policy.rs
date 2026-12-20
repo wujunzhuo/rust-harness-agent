@@ -5,9 +5,9 @@ use serde::Deserialize;
 use crate::llm::TokenizerKind;
 
 use super::{
-    DEFAULT_COMPRESS_AT_RATIO, DEFAULT_ESTIMATION_MARGIN_TOKENS, DEFAULT_MAX_OUTPUT_TOKENS,
-    DEFAULT_MAX_TURNS, DEFAULT_MODEL_WINDOW, DEFAULT_SAFETY_MARGIN_TOKENS,
-    DEFAULT_SUMMARY_MAX_TOKENS, DEFAULT_SUMMARY_TARGET_RATIO,
+    DEFAULT_COMPRESS_AT_RATIO, DEFAULT_ESTIMATION_MARGIN_TOKENS, DEFAULT_MAX_COMPRESSION_RETRIES,
+    DEFAULT_MAX_OUTPUT_TOKENS, DEFAULT_MAX_TURNS, DEFAULT_MODEL_WINDOW,
+    DEFAULT_SAFETY_MARGIN_TOKENS, DEFAULT_SUMMARY_MAX_TOKENS, DEFAULT_SUMMARY_TARGET_RATIO,
 };
 
 /// Default context policy applied to every agent before per-agent overrides
@@ -17,6 +17,9 @@ pub struct ContextDefaults {
     pub safety_margin_tokens: usize,
     /// Conservative headroom added to pre-flight token estimates.
     pub estimation_margin_tokens: usize,
+    /// Max stricter-compression retries when the provider reports a
+    /// context-length overflow.
+    pub max_compression_retries: usize,
     pub token_budget: Option<usize>,
     pub max_turns: usize,
     pub compress_at_ratio: f64,
@@ -31,6 +34,7 @@ impl Default for ContextDefaults {
         Self {
             safety_margin_tokens: DEFAULT_SAFETY_MARGIN_TOKENS,
             estimation_margin_tokens: DEFAULT_ESTIMATION_MARGIN_TOKENS,
+            max_compression_retries: DEFAULT_MAX_COMPRESSION_RETRIES,
             token_budget: None,
             max_turns: DEFAULT_MAX_TURNS,
             compress_at_ratio: DEFAULT_COMPRESS_AT_RATIO,
@@ -50,6 +54,7 @@ pub struct ContextOverrides {
     pub max_output_tokens: Option<usize>,
     pub safety_margin_tokens: Option<usize>,
     pub estimation_margin_tokens: Option<usize>,
+    pub max_compression_retries: Option<usize>,
     pub token_budget: Option<usize>,
     pub max_turns: Option<usize>,
     pub compress_at_ratio: Option<f64>,
@@ -70,6 +75,8 @@ pub struct ContextPolicy {
     /// Conservative headroom added to pre-flight estimates to absorb tokenizer
     /// differences and server-injected system prompts/tools.
     pub estimation_margin_tokens: usize,
+    /// Max retries with a stricter compression target after a context-length 400.
+    pub max_compression_retries: usize,
     /// Explicit history budget. When `None`, derived from the model window
     /// minus output reservation, safety margin, system prompt and tool specs.
     pub token_budget: Option<usize>,
@@ -94,6 +101,7 @@ impl Default for ContextPolicy {
             max_output_tokens: DEFAULT_MAX_OUTPUT_TOKENS,
             safety_margin_tokens: DEFAULT_SAFETY_MARGIN_TOKENS,
             estimation_margin_tokens: DEFAULT_ESTIMATION_MARGIN_TOKENS,
+            max_compression_retries: DEFAULT_MAX_COMPRESSION_RETRIES,
             token_budget: None,
             max_turns: DEFAULT_MAX_TURNS,
             compress_at_ratio: DEFAULT_COMPRESS_AT_RATIO,
@@ -124,6 +132,9 @@ impl ContextPolicy {
         let estimation_margin_tokens = overrides
             .estimation_margin_tokens
             .unwrap_or(defaults.estimation_margin_tokens);
+        let max_compression_retries = overrides
+            .max_compression_retries
+            .unwrap_or(defaults.max_compression_retries);
         let max_turns = overrides
             .max_turns
             .unwrap_or(defaults.max_turns)
@@ -141,6 +152,7 @@ impl ContextPolicy {
             max_output_tokens,
             safety_margin_tokens,
             estimation_margin_tokens,
+            max_compression_retries,
             token_budget: overrides.token_budget.or(defaults.token_budget),
             max_turns,
             compress_at_ratio,

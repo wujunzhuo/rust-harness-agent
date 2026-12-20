@@ -46,6 +46,26 @@ pub enum AgentError {
 }
 
 impl AgentError {
+    /// Whether this failure means the assembled prompt exceeded the model's
+    /// context window and a stricter compression pass could help.
+    pub fn is_context_overflow(&self) -> bool {
+        match self {
+            Self::ContextOverflow { .. } => true,
+            Self::LlmProvider { status, message } => {
+                if *status != Some(400) {
+                    return false;
+                }
+                let lower = message.to_ascii_lowercase();
+                lower.contains("context")
+                    || lower.contains("max")
+                    || lower.contains("length")
+                    || lower.contains("too long")
+                    || lower.contains("token")
+            }
+            _ => false,
+        }
+    }
+
     /// Stable machine-readable discriminator.
     pub fn reason(&self) -> &'static str {
         match self {
@@ -77,6 +97,26 @@ impl From<SessionError> for AgentError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn context_overflow_is_detected() {
+        assert!(AgentError::ContextOverflow {
+            needed: 10,
+            available: 5
+        }
+        .is_context_overflow());
+        assert!(AgentError::LlmProvider {
+            message: "HTTP 400: maximum context length exceeded".into(),
+            status: Some(400),
+        }
+        .is_context_overflow());
+        assert!(!AgentError::LlmProvider {
+            message: "HTTP 400: bad request".into(),
+            status: Some(400),
+        }
+        .is_context_overflow());
+        assert!(!AgentError::Timeout.is_context_overflow());
+    }
 
     #[test]
     fn reasons_are_stable() {

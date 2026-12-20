@@ -93,6 +93,7 @@ mod tests {
     #[test]
     fn token_counts_round_trip_and_kind_filter() {
         let counts = TokenCounts {
+            covered_seq: 42,
             prompt_tokens: 1_234,
             completion_tokens: 56,
             last_completion_tokens: 20,

@@ -10,7 +10,7 @@ use crate::context::{
     elide_old_tool_results, retention_start, turn_count,
 };
 use crate::error::AgentError;
-use crate::llm::{LlmClient, LlmRequestContext, LlmTokenCounter};
+use crate::llm::{LlmClient, LlmRequestContext, LlmTokenCounter, REPLY_PRIMING_TOKENS};
 use crate::session::SessionRegistry;
 
 use super::summarize::{SummaryAttempt, summarize_prefix};
@@ -73,7 +73,18 @@ pub async fn build_prompt(
     session_id: &str,
     llm_context: &LlmRequestContext,
     token: &CancellationToken,
+    compression_retry: usize,
 ) -> Result<Prepared, AgentError> {
+    // Each retry compresses more aggressively: lower trigger/target ratios and
+    // fewer retained tool results. The checkpoint from the first pass is kept,
+    // so retries trim the tail instead of re-summarizing the same prefix.
+    let mut effective = cfg.clone();
+    if compression_retry > 0 {
+        let factor = 0.5_f64.powi(compression_retry as i32);
+        effective.compress_at_ratio = (cfg.compress_at_ratio * factor).max(0.01);
+        effective.summary_target_ratio = (cfg.summary_target_ratio * factor).max(0.01);
+    }
+    let cfg = &effective;
     let counter = LlmTokenCounter::new(cfg.tokenizer);
     let system = ChatMessage::system(system_prompt);
     let system_tokens = counter.count_message(&system);
@@ -113,12 +124,42 @@ pub async fn build_prompt(
     let mut summary_tokens = counter.count(&summary);
 
     let threshold = cfg.compress_threshold(budget);
-    let active_tokens = counter
-        .count_messages(active)
-        .saturating_add(summary_tokens);
+    // Prefer the provider's real prompt size from the last call as the
+    // baseline. `prompt_tokens` includes the system prompt and tool specs;
+    // subtract them so it is comparable with the local history budget, then
+    // add the locally estimated tokens of messages appended since that call.
+    let last_counts = sessions
+        .last_token_counts(agent_id, subject_id, session_id)
+        .await;
+    let local_tokens = || counter.count_messages(active).saturating_add(summary_tokens);
+    let active_tokens = match &last_counts {
+        Some(counts)
+            if !counts.estimated
+                && counts.prompt_tokens > 0
+                && counts.prompt_tokens >= (system_tokens + tool_tokens + summary_tokens) as u64 =>
+        {
+            // The real prompt already contains the system prompt, tool specs
+            // and the summary message; subtract all three to get the history
+            // portion comparable with the local budget.
+            let fixed = (system_tokens + tool_tokens + summary_tokens) as u64;
+            let new_tokens: usize = history
+                .iter()
+                .filter(|msg| msg.seq > counts.covered_seq && msg.seq > 0)
+                .map(|msg| counter.count_message(msg))
+                .sum();
+            ((counts.prompt_tokens - fixed) as usize)
+                .saturating_add(new_tokens)
+                .saturating_add(REPLY_PRIMING_TOKENS)
+        }
+        _ => local_tokens(),
+    };
 
-    // Fast path: no policy threshold reached.
-    if active_tokens < threshold && active_tokens <= budget && turn_count(active) <= cfg.max_turns {
+    // Fast path: no policy threshold reached. A retry always forces compaction.
+    if compression_retry == 0
+        && active_tokens < threshold
+        && active_tokens <= budget
+        && turn_count(active) <= cfg.max_turns
+    {
         return Ok(prepared(
             &counter,
             cfg,
@@ -133,7 +174,10 @@ pub async fn build_prompt(
     let elided_tokens = counter
         .count_messages(&elided)
         .saturating_add(summary_tokens);
-    if elided_tokens < threshold && elided_tokens <= budget && turn_count(&elided) <= cfg.max_turns
+    if compression_retry == 0
+        && elided_tokens < threshold
+        && elided_tokens <= budget
+        && turn_count(&elided) <= cfg.max_turns
     {
         return Ok(prepared(
             &counter,
@@ -152,7 +196,9 @@ pub async fn build_prompt(
         // compression was only triggered by the target ratio (or the explicit
         // budget is smaller than the newest turn) and is unnecessary;
         // otherwise the newest turn alone is oversized.
-        if elided_tokens <= hard_budget && turn_count(&elided) <= cfg.max_turns {
+        if compression_retry > 0
+            || (elided_tokens <= hard_budget && turn_count(&elided) <= cfg.max_turns)
+        {
             return Ok(prepared(
                 &counter,
                 cfg,
@@ -233,11 +279,9 @@ pub async fn build_prompt(
         }
     }
 
-    // The soft target may be exceeded by the newest turn; only the hard model
-    // window is a failure.
-    if counter.count_messages(&history_messages) > hard_budget {
-        return Err(overflow_error(&counter, cfg, &history_messages, reserved));
-    }
+    // Post-compaction sizes are intentionally not re-checked against the
+    // window: the provider's response (or a stricter-compression retry) is the
+    // authority now. Only the pre-compaction irreducible case above fails here.
 
     if compressed && new_covered > covered_before && !summary.is_empty() {
         // Record the last covered turn so the checkpoint can be aligned to a

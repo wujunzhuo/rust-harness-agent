@@ -8,6 +8,7 @@ use crate::context::{ChatMessage, ContextPolicy, Role, SummaryCheckpoint};
 use crate::error::AgentError;
 use crate::llm::TokenizerKind;
 use crate::session::SessionRegistry;
+use crate::store::TokenCounts;
 
 fn test_llm() -> crate::llm::ChatClient {
     let cfg = AgentConfig {
@@ -38,6 +39,78 @@ fn test_cfg() -> ContextPolicy {
 }
 
 #[tokio::test]
+async fn real_prompt_baseline_avoids_unnecessary_compression() {
+    let sessions = SessionRegistry::new();
+    let id = sessions.create("agent", "subject").await.unwrap();
+    let long = "word ".repeat(1_000);
+    sessions
+        .append(
+            "agent",
+            "subject",
+            &id,
+            1,
+            ChatMessage::user(long.clone()),
+        )
+        .await
+        .unwrap();
+    let seq = sessions
+        .history("agent", "subject", &id)
+        .await
+        .unwrap()[0]
+        .seq;
+    sessions
+        .record_token_counts(
+            "agent",
+            "subject",
+            &id,
+            &TokenCounts {
+                covered_seq: seq,
+                prompt_tokens: 50,
+                completion_tokens: 10,
+                last_completion_tokens: 10,
+                reasoning_tokens: 0,
+                llm_calls: 1,
+                estimated: false,
+                turn_id: 1,
+                time: 0,
+            },
+        )
+        .await
+        .unwrap();
+
+    let cfg = ContextPolicy {
+        model_window: 8_192,
+        max_output_tokens: 512,
+        safety_margin_tokens: 64,
+        estimation_margin_tokens: 0,
+        token_budget: Some(1_000),
+        ..test_cfg()
+    };
+    let prepared = build_prompt(
+        &cfg,
+        "",
+        0,
+        &test_llm(),
+        Duration::from_secs(5),
+        &sessions,
+        "agent",
+        "subject",
+        &id,
+        &crate::llm::LlmRequestContext::default(),
+        &CancellationToken::new(),
+        0,
+    )
+    .await
+    .unwrap();
+    let Prepared::Prompt { messages, .. } = prepared else {
+        panic!("expected a prompt");
+    };
+    // The real 50-token baseline wins over the locally over-counted ~1000.
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[1].content, long);
+}
+
+#[tokio::test]
 async fn fast_path_returns_system_plus_history() {
     let sessions = SessionRegistry::new();
     let id = sessions.create("agent", "subject").await.unwrap();
@@ -62,6 +135,7 @@ async fn fast_path_returns_system_plus_history() {
         &id,
         &crate::llm::LlmRequestContext::default(),
         &CancellationToken::new(),
+        0,
     )
     .await
     .unwrap();
@@ -124,6 +198,7 @@ async fn checkpoint_summary_is_prepended_without_resending_covered_messages() {
         &id,
         &crate::llm::LlmRequestContext::default(),
         &CancellationToken::new(),
+        0,
     )
     .await
     .unwrap();
@@ -206,6 +281,7 @@ async fn checkpoint_summary_is_followed_by_messages_after_the_checkpoint() {
         &id,
         &crate::llm::LlmRequestContext::default(),
         &CancellationToken::new(),
+        0,
     )
     .await
     .unwrap();
@@ -241,6 +317,7 @@ async fn fixed_parts_that_do_not_fit_are_reported_as_overflow() {
         &id,
         &crate::llm::LlmRequestContext::default(),
         &CancellationToken::new(),
+        0,
     )
     .await
     .unwrap_err();
@@ -280,6 +357,7 @@ async fn oversized_newest_turn_is_reported_instead_of_truncated() {
         &id,
         &crate::llm::LlmRequestContext::default(),
         &CancellationToken::new(),
+        0,
     )
     .await
     .unwrap_err();
@@ -323,6 +401,7 @@ async fn small_explicit_budget_does_not_reject_a_newest_turn_that_fits_the_windo
         &id,
         &crate::llm::LlmRequestContext::default(),
         &CancellationToken::new(),
+        0,
     )
     .await
     .unwrap();

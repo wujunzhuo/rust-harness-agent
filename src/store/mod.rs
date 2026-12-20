@@ -162,6 +162,10 @@ pub struct TokenCounts {
     /// Output/completion tokens summed across the turn's calls, reasoning
     /// included (billed, or estimated when `estimated` is true). Display only.
     pub completion_tokens: u64,
+    /// Highest transcript `seq` included in the last prompt. Messages after it
+    /// are new since that call, so their estimated tokens form the delta added
+    /// to `prompt_tokens` for the next pre-flight decision.
+    pub covered_seq: i64,
     /// Output tokens of the **last** call, and the reasoning portion of them.
     /// Together with `prompt_tokens` these form the next prompt baseline:
     /// the assistant reply is re-sent as history, reasoning is not.

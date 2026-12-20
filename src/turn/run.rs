@@ -79,6 +79,7 @@ fn turn_result(
 /// kept as the last call's prompt size, never a sum (see [`TokenCounts`]).
 #[derive(Debug, Default)]
 struct TurnTokenMetrics {
+    covered_seq: i64,
     last_prompt_tokens: u64,
     completion_tokens: u64,
     last_completion_tokens: u64,
@@ -118,6 +119,7 @@ async fn finish_turn(
 ) -> TurnResult {
     if metrics.llm_calls > 0 {
         let counts = TokenCounts {
+            covered_seq: metrics.covered_seq,
             prompt_tokens: metrics.last_prompt_tokens,
             completion_tokens: metrics.completion_tokens,
             last_completion_tokens: metrics.last_completion_tokens,
@@ -283,7 +285,10 @@ async fn run_turn_inner(
     // Tool definitions count against the model window too.
     let tool_tokens = counter.count(&serde_json::to_string(&tool_specs).unwrap_or_default());
 
-    for iteration in 0..bound.runtime.config.max_tool_iterations {
+    let mut tool_iteration = 0usize;
+    let mut compression_retry = 0usize;
+    while tool_iteration < bound.runtime.config.max_tool_iterations {
+        let iteration = tool_iteration;
         if token.is_cancelled() {
             return Ok(finish!(TurnOutcome::Cancelled, None, None));
         }
@@ -310,6 +315,7 @@ async fn run_turn_inner(
                 &session_id,
                 &llm_context,
                 &token,
+                compression_retry,
             ),
         )
         .await
@@ -338,6 +344,12 @@ async fn run_turn_inner(
             }
             Prepared::Cancelled => return Ok(finish!(TurnOutcome::Cancelled, None, None)),
         };
+        token_metrics.covered_seq = llm_messages
+            .iter()
+            .filter(|msg| msg.seq > 0)
+            .map(|msg| msg.seq)
+            .max()
+            .unwrap_or(0);
 
         tracing::debug!(
             session_id = %session_id,
@@ -358,10 +370,23 @@ async fn run_turn_inner(
             opened = bound.runtime.llm.stream_chat(deadline, llm_messages, &tool_specs, &llm_context) => match opened {
                 Ok(stream) => stream,
                 Err(_) if token.is_cancelled() => return Ok(finish!(TurnOutcome::Cancelled, None, None)),
+                Err(err)
+                    if err.is_context_overflow()
+                        && compression_retry < context_cfg.max_compression_retries =>
+                {
+                    tracing::warn!(
+                        retry = compression_retry + 1,
+                        "provider reported context overflow; retrying with stricter compression"
+                    );
+                    compression_retry = compression_retry.saturating_add(1);
+                    continue;
+                }
                 Err(err) => return Err(err),
             },
             _ = token.cancelled() => return Ok(finish!(TurnOutcome::Cancelled, None, None)),
         };
+        // A successful call resets the retry budget for the next tool step.
+        compression_retry = 0;
 
         let mut content = String::new();
         let mut response_model: Option<String> = None;
@@ -625,6 +650,7 @@ async fn run_turn_inner(
         if token.is_cancelled() {
             return Ok(finish!(TurnOutcome::Cancelled, None, None));
         }
+        tool_iteration = tool_iteration.saturating_add(1);
     }
 
     // Iteration budget exhausted while the model still wanted tools.

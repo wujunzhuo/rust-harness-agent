@@ -32,6 +32,8 @@ pub const DEFAULT_SAFETY_MARGIN_TOKENS: usize = 512;
 /// used locally, and providers may inject system prompts/tools server-side.
 /// Real usage is recorded after each call; this absorbs the gap before then.
 pub const DEFAULT_ESTIMATION_MARGIN_TOKENS: usize = 8_192;
+/// Default number of stricter-compression retries after a context-length 400.
+pub const DEFAULT_MAX_COMPRESSION_RETRIES: usize = 2;
 /// Default maximum retained user turns.
 pub const DEFAULT_MAX_TURNS: usize = 64;
 /// Default fraction of the budget that triggers compression.

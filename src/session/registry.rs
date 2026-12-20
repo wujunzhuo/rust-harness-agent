@@ -703,6 +703,7 @@ mod tests {
             .is_none());
 
         let real = TokenCounts {
+            covered_seq: 2,
             prompt_tokens: 10,
             completion_tokens: 2,
             last_completion_tokens: 2,
@@ -722,6 +723,7 @@ mod tests {
         );
 
         let estimate = TokenCounts {
+            covered_seq: 4,
             prompt_tokens: 20,
             completion_tokens: 3,
             last_completion_tokens: 3,

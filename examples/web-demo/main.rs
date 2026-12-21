@@ -30,6 +30,7 @@ use uuid::Uuid;
 use harness_agent::agent::ServerCtx;
 use harness_agent::agent::profile::{AgentProfile, AgentProfileResolver};
 use harness_agent::auth::AuthContext;
+use harness_agent::docs::router as docs_router;
 use harness_agent::error::{EndpointValidationError, McpError};
 use harness_agent::policy::ServerPolicy;
 use harness_agent::store::{MemorySessionStore, Result as StoreResult, SessionStore};
@@ -491,6 +492,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/health", get(|| async { "ok" }))
         .merge(turn_router(TurnHttpState { ctx }))
         .merge(api::router(api_state))
+        .merge(docs_router())
         .merge(demo_router(state))
         .layer(CorsLayer::permissive());
     let bind = config.bind_addr;

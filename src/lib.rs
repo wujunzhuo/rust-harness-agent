@@ -7,6 +7,7 @@
 pub mod agent;
 pub mod auth;
 pub mod context;
+pub mod docs;
 pub mod error;
 pub mod llm;
 pub mod policy;

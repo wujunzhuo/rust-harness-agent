@@ -4,6 +4,8 @@ You are an agent integrating or operating the `harness-agent` engine. These guid
 
 The top-level [README](../README.md) remains a human design overview. These docs define contracts, state machines, and stop conditions. Generate commands from the API/type definitions; this guide set is not a script library.
 
+Hosts can mount `harness_agent::docs::router()` to serve these guides as `text/markdown` at `/docs`, `/docs/index.md`, and the per-guide paths. The web demo mounts it automatically.
+
 ## Guides
 
 - [Conventions](conventions.md) — read first: terminology, identity, errors, verification, stop conditions, security boundaries.

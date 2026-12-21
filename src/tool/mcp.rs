@@ -290,9 +290,14 @@ impl From<rmcp::model::CallToolResult> for ToolResult {
             .map(|block| block.text.clone())
             .collect();
         if let Some(structured) = result.structured_content {
-            parts.push(
-                serde_json::to_string(&structured).unwrap_or_else(|_| structured.to_string()),
-            );
+            let serialized =
+                serde_json::to_string(&structured).unwrap_or_else(|_| structured.to_string());
+            // Many MCP servers echo the same payload as both a text content
+            // block and `structuredContent`. Keep a single copy so the tool
+            // output is not shown twice.
+            if !parts.iter().any(|part| part.trim() == serialized.trim()) {
+                parts.push(serialized);
+            }
         }
         let mut text = parts.join("\n");
         if result.is_error == Some(true) {
@@ -407,6 +412,17 @@ impl ToolFactory for McpToolFactory {
 mod tests {
     use super::*;
     use axum::Json;
+    use rmcp::model::{CallToolResult, ContentBlock};
+
+    #[test]
+    fn tool_result_deduplicates_text_and_structured_content() {
+        let payload = json!({"skills": [{"skill_id": "demo"}]});
+        let text = payload.to_string();
+        let mut result = CallToolResult::success(vec![ContentBlock::text(text.clone())]);
+        result.structured_content = Some(payload);
+        let converted: ToolResult = result.into();
+        assert_eq!(converted.text, text);
+    }
 
     #[tokio::test]
     async fn invalid_custom_header_fails_before_connecting() {

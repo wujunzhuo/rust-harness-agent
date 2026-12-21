@@ -13,12 +13,17 @@ A server-side agent engine in Rust. HTTP + SSE carries AG-UI 1.0; session histor
 - Observability: each `run_turn` runs inside a `turn` tracing span carrying `agent_id`, `subject_id`, `session_id` and the 1-based `turn_id` stored on its messages; every tool call runs in a child `tool_call{tool, call_id}` span. OpenAI-compatible upstream LLM requests send `X-Session-Id` and `X-Turn-Id` headers (including context-summary calls), and MCP `tools/call` forwards reserved `_meta.session_id`, `_meta.turn_id` and `_meta.subject_id`, so LLM gateways and downstream sandbox/tool services can record the same correlation ids.
 - All library error types live in the `error` module (`AgentError`, `AuthError`, `ProfileError`, `SessionError`, `SessionCloseError`, `StoreError`, `ToolError`, `McpError`, `EndpointValidationError`); HTTP error responses are in `error::http`.
 
+## Agent integration guides
+
+For agent-readable contracts, terminology, state machines, verification, and stop conditions, use [docs/index.md](docs/index.md) before integrating. The guides cover AG-UI streaming, client integration, deployment/config, and the outbound MCP bridge; this README remains a human design overview.
+
 ## Endpoints
 
-- `POST /v1/turn`: Bearer JWT plus an AG-UI `RunAgentInput`; returns a `text/event-stream` of AG-UI events (`RUN_STARTED`, `TEXT_MESSAGE_*`, `REASONING_*`, `TOOL_CALL_*`, `RUN_FINISHED` / `RUN_ERROR`). `threadId` is the session id; `X-Session-Id` is used when `threadId` is absent or empty, and a new session is created and echoed in `RUN_STARTED` only when both are absent or empty.
-- `POST /v1/turn/cancel`: cancels the in-flight turn for the session in `X-Session-Id`.
-- `POST /v1/turn/close`: releases process-local session state. Stored history is kept.
-- The `web-demo` example adds `GET /health`, the page plus `GET /api/agent`, `POST /api/login`, `POST /api/profile` and `GET`/`POST /api/mcp`.
+- Library router (`turn::http::router`): `POST /v1/turn`, `POST /v1/turn/cancel`, `POST /v1/turn/close`.
+- The `web-demo` example adds `GET /health`, the page/static assets, `GET /api/agent`, `POST /api/login`, `POST /api/profile`, and `GET`/`POST /api/mcp`.
+- `src/store/http.rs` describes an external session-store callback contract, not routes served by this crate.
+
+See [docs/index.md](docs/index.md) for the full request/response semantics and scope boundaries.
 
 ## Storage
 

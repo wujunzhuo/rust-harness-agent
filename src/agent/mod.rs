@@ -6,9 +6,9 @@
 pub mod config;
 pub mod profile;
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Map, Value};
@@ -31,9 +31,7 @@ type AgentSemaphoreRegistry = Arc<Mutex<HashMap<String, (usize, Arc<tokio::sync:
 /// Keys must be namespaced (e.g. `acme/context`) because reserved keys such as
 /// `subject_id`, `session_id` and `turn_id` are written by the engine itself.
 pub type ToolMetadataProvider = Arc<
-    dyn Fn(&AuthContext) -> Pin<Box<dyn Future<Output = Map<String, Value>> + Send>>
-        + Send
-        + Sync,
+    dyn Fn(&AuthContext) -> Pin<Box<dyn Future<Output = Map<String, Value>> + Send>> + Send + Sync,
 >;
 
 /// Process-level state shared by every turn.

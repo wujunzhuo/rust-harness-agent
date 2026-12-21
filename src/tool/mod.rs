@@ -199,7 +199,11 @@ impl ToolRegistry {
         } else if base.trim().is_empty() {
             self.prompt_sections.join("\n\n")
         } else {
-            format!("{}\n\n{}", base.trim_end(), self.prompt_sections.join("\n\n"))
+            format!(
+                "{}\n\n{}",
+                base.trim_end(),
+                self.prompt_sections.join("\n\n")
+            )
         }
     }
 

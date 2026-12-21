@@ -128,15 +128,18 @@ pub async fn build_prompt(
     // baseline. `prompt_tokens` includes the system prompt and tool specs;
     // subtract them so it is comparable with the local history budget, then
     // add the locally estimated tokens of messages appended since that call.
-    let last_counts = sessions
-        .last_usage(agent_id, subject_id, session_id)
-        .await;
-    let local_tokens = || counter.count_messages(active).saturating_add(summary_tokens);
+    let last_counts = sessions.last_usage(agent_id, subject_id, session_id).await;
+    let local_tokens = || {
+        counter
+            .count_messages(active)
+            .saturating_add(summary_tokens)
+    };
     let active_tokens = match &last_counts {
         Some(counts)
             if !counts.estimated
                 && counts.prompt_tokens > 0
-                && counts.prompt_tokens >= (system_tokens + tool_tokens + summary_tokens) as u64 =>
+                && counts.prompt_tokens
+                    >= (system_tokens + tool_tokens + summary_tokens) as u64 =>
         {
             // The real prompt already contains the system prompt, tool specs
             // and the summary message; subtract all three to get the history
@@ -315,13 +318,7 @@ pub async fn build_prompt(
     let mut out = Vec::with_capacity(history_messages.len() + 1);
     out.push(system);
     out.extend(history_messages);
-    Ok(prepared(
-        &counter,
-        cfg,
-        out,
-        was_interrupted,
-        tool_tokens,
-    ))
+    Ok(prepared(&counter, cfg, out, was_interrupted, tool_tokens))
 }
 
 fn assemble(system: &ChatMessage, summary: &str, tail: &[ChatMessage]) -> Vec<ChatMessage> {
@@ -340,7 +337,11 @@ fn summary_message(summary: &str) -> ChatMessage {
     ))
 }
 
-pub(super) fn compose_history(summary: &str, fallback: bool, tail: &[ChatMessage]) -> Vec<ChatMessage> {
+pub(super) fn compose_history(
+    summary: &str,
+    fallback: bool,
+    tail: &[ChatMessage],
+) -> Vec<ChatMessage> {
     let mut out = Vec::with_capacity(tail.len() + 2);
     if !summary.is_empty() {
         out.push(summary_message(summary));

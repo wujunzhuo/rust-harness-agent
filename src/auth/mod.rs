@@ -289,12 +289,7 @@ sQIDAQAB
             iss: "other-service",
             ..wrong_audience
         };
-        assert!(
-            verifier
-                .verify(&signed_rs256(&wrong_issuer))
-                .await
-                .is_err()
-        );
+        assert!(verifier.verify(&signed_rs256(&wrong_issuer)).await.is_err());
     }
 
     #[test]

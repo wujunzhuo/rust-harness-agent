@@ -16,9 +16,7 @@ use crate::store::{
     StoreVersion, StoredMessage, Usage, now_millis,
 };
 
-use super::codec::{
-    decode_messages, decode_usage, interrupted_turn, stored_message, usage_event,
-};
+use super::codec::{decode_messages, decode_usage, interrupted_turn, stored_message, usage_event};
 
 /// Identity of a live prompt turn: the persisted per-session turn number plus
 /// its cancellation token. The token is process-local; `turn_id` is shared by
@@ -566,8 +564,8 @@ impl SessionRegistry {
                 // handled after a restart (or after release_session) recover
                 // the last stored turn from the checkpoint summary and the
                 // active events after that checkpoint.
-                let last = latest_turn_id(&*store, agent_id, subject_id, session_id, &version)
-                    .await?;
+                let last =
+                    latest_turn_id(&*store, agent_id, subject_id, session_id, &version).await?;
                 let next = last.saturating_add(1);
                 inner.turn_counters.insert(key.clone(), next);
                 next
@@ -699,10 +697,7 @@ mod tests {
     async fn usage_is_appended_and_read_back() {
         let sessions = SessionRegistry::new();
         let id = sessions.create("agent", "subject").await.unwrap();
-        assert!(sessions
-            .last_usage("agent", "subject", &id)
-            .await
-            .is_none());
+        assert!(sessions.last_usage("agent", "subject", &id).await.is_none());
 
         let real = Usage {
             covered_seq: 2,
@@ -745,10 +740,12 @@ mod tests {
         );
 
         // Metadata events must not leak into the model transcript.
-        assert!(sessions
-            .history("agent", "subject", &id)
-            .await
-            .unwrap()
-            .is_empty());
+        assert!(
+            sessions
+                .history("agent", "subject", &id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 }

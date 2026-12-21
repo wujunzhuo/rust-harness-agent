@@ -30,8 +30,8 @@ use tokio::sync::mpsc;
 use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 
-use crate::agent::{BoundAgent, ServerCtx};
 use crate::agent::config::load_by_id;
+use crate::agent::{BoundAgent, ServerCtx};
 use crate::auth::AuthContext;
 use crate::context::ImageRef;
 use crate::error::http::{agent_error, error, session_error, tools_error};
@@ -232,11 +232,7 @@ async fn close(State(state): State<TurnHttpState>, headers: HeaderMap) -> Respon
     StatusCode::NO_CONTENT.into_response()
 }
 
-async fn turn(
-    State(state): State<TurnHttpState>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
+async fn turn(State(state): State<TurnHttpState>, headers: HeaderMap, body: Bytes) -> Response {
     let scope = TurnScope::new();
     scope.enter(turn_inner(state, headers, body)).await
 }
@@ -503,7 +499,10 @@ mod tests {
         let start = event_line(TurnEvent::MessageStart { id: "m1".into() });
         assert_eq!(start.event_type(), ag_ui::EventType::TextMessageStart);
 
-        let message = event_line(TurnEvent::Message { id: "m1".into(), text: "hi".into() });
+        let message = event_line(TurnEvent::Message {
+            id: "m1".into(),
+            text: "hi".into(),
+        });
         assert!(matches!(message, Event::TextMessageContent(_)));
         assert_eq!(message.event_type(), ag_ui::EventType::TextMessageContent);
 
@@ -513,7 +512,10 @@ mod tests {
             ag_ui::EventType::ReasoningMessageStart
         );
 
-        let thought = event_line(TurnEvent::Thought { id: "r1".into(), text: "why".into() });
+        let thought = event_line(TurnEvent::Thought {
+            id: "r1".into(),
+            text: "why".into(),
+        });
         assert_eq!(
             thought.event_type(),
             ag_ui::EventType::ReasoningMessageContent

@@ -396,10 +396,7 @@ mod tests {
     #[test]
     fn usage_kind_is_metadata() {
         assert_eq!(MessageKind::Usage.as_str(), "usage");
-        assert_eq!(
-            "usage".parse::<MessageKind>().unwrap(),
-            MessageKind::Usage
-        );
+        assert_eq!("usage".parse::<MessageKind>().unwrap(), MessageKind::Usage);
         assert_eq!(
             serde_json::to_string(&MessageKind::Usage).unwrap(),
             "\"usage\""

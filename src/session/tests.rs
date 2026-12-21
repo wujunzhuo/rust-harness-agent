@@ -3,9 +3,7 @@ use std::sync::Arc;
 
 use crate::context::{ChatMessage, INTERRUPTED_TURN_NOTICE, Role, SummaryCheckpoint};
 use crate::error::SessionError;
-use crate::store::{
-    MemorySessionStore, SessionMeta, SessionStore, SqliteStore, StoredMessage,
-};
+use crate::store::{MemorySessionStore, SessionMeta, SessionStore, SqliteStore, StoredMessage};
 
 const AGENT: &str = "agent";
 const SUBJECT: &str = "subject";
@@ -480,7 +478,13 @@ async fn history_survives_a_restart() {
             .await
             .unwrap();
         registry
-            .append(AGENT, SUBJECT, &id, 2, ChatMessage::user("after checkpoint"))
+            .append(
+                AGENT,
+                SUBJECT,
+                &id,
+                2,
+                ChatMessage::user("after checkpoint"),
+            )
             .await
             .unwrap();
         registry.close().await.unwrap();

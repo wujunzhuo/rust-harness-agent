@@ -172,15 +172,12 @@ impl McpClient {
                 let result = self
                     .service
                     .call_tool(
-                        CallToolRequestParams::new(name.clone())
-                            .with_arguments(JsonObject::new()),
+                        CallToolRequestParams::new(name.clone()).with_arguments(JsonObject::new()),
                     )
                     .await
                     .map_err(|err| McpError::CallFailed(err.to_string()))?;
                 if result.is_error == Some(true) {
-                    return Err(McpError::CallFailed(
-                        ToolResult::from(result).text,
-                    ));
+                    return Err(McpError::CallFailed(ToolResult::from(result).text));
                 }
                 Ok(ToolResult::from(result).text)
             }
@@ -392,9 +389,7 @@ impl ToolFactory for McpToolFactory {
         for endpoint in &endpoints {
             let cached = self.cached(endpoint).await?;
             if let Some(guidance) = &cached.guidance {
-                registry.add_prompt_section(format!(
-                    "MCP server context:\n{guidance}"
-                ));
+                registry.add_prompt_section(format!("MCP server context:\n{guidance}"));
             }
             for spec in &cached.specs {
                 registry.register(Arc::new(McpTool {

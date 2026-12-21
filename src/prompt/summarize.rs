@@ -117,7 +117,12 @@ async fn summarize_chunk(
     // The client owns one absolute deadline covering send, headers and the
     // whole body; start it here, not after headers arrive.
     let deadline = Instant::now() + llm_timeout;
-    let request = llm.complete(deadline, messages, cfg.summary_max_tokens as u32, llm_context);
+    let request = llm.complete(
+        deadline,
+        messages,
+        cfg.summary_max_tokens as u32,
+        llm_context,
+    );
     let result = tokio::select! {
         _ = token.cancelled() => return ChunkOutcome::Cancelled,
         result = request => result,

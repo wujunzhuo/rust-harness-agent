@@ -433,5 +433,4 @@ mod tests {
         // Elision is prompt-only: stored messages are untouched.
         assert_eq!(messages[0].content, "result 0");
     }
-
 }

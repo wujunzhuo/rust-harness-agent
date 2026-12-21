@@ -126,7 +126,13 @@ impl ChatClient {
         let mut retried = false;
         loop {
             match self
-                .send_chat(deadline, messages.clone(), tools, max_completion_tokens, context)
+                .send_chat(
+                    deadline,
+                    messages.clone(),
+                    tools,
+                    max_completion_tokens,
+                    context,
+                )
                 .await
             {
                 Ok(response) => {
@@ -267,7 +273,13 @@ impl ChatClient {
         context: &LlmRequestContext,
     ) -> Result<String, AgentError> {
         let mut stream = self
-            .stream_chat_with(deadline, messages, &[], Some(max_completion_tokens), context)
+            .stream_chat_with(
+                deadline,
+                messages,
+                &[],
+                Some(max_completion_tokens),
+                context,
+            )
             .await?;
         let mut text = String::new();
         let mut finish_reason = None;
@@ -830,7 +842,8 @@ mod tests {
         let chunk = json!({"choices": [{"delta": {"reasoning_content": ""}}]});
         assert!(deltas_from_chunk(&chunk).is_empty());
         // An empty field must not shadow the real reasoning in another field.
-        let chunk = json!({"choices": [{"delta": {"reasoning_content": "", "reasoning": "actual"}}]});
+        let chunk =
+            json!({"choices": [{"delta": {"reasoning_content": "", "reasoning": "actual"}}]});
         assert_eq!(
             deltas_from_chunk(&chunk),
             vec![LlmDelta::Reasoning("actual".into())]
@@ -1128,13 +1141,9 @@ mod tests {
 
         let start = Instant::now();
         let err = match client
-            .stream_chat(
-                deadline,
-                user_message(),
-                &[],
-                &LlmRequestContext::default(),
-            )
-            .await {
+            .stream_chat(deadline, user_message(), &[], &LlmRequestContext::default())
+            .await
+        {
             Ok(_) => panic!("expected the deadline to fire"),
             Err(err) => err,
         };
@@ -1163,13 +1172,9 @@ mod tests {
 
         let start = Instant::now();
         let err = match client
-            .stream_chat(
-                deadline,
-                user_message(),
-                &[],
-                &LlmRequestContext::default(),
-            )
-            .await {
+            .stream_chat(deadline, user_message(), &[], &LlmRequestContext::default())
+            .await
+        {
             Ok(_) => panic!("expected the deadline to fire"),
             Err(err) => err,
         };
@@ -1208,12 +1213,7 @@ mod tests {
 
         let start = Instant::now();
         let mut stream = client
-            .stream_chat(
-                deadline,
-                user_message(),
-                &[],
-                &LlmRequestContext::default(),
-            )
+            .stream_chat(deadline, user_message(), &[], &LlmRequestContext::default())
             .await
             .expect("headers should arrive before the deadline");
         let item = stream
@@ -1233,12 +1233,7 @@ mod tests {
 
         let start = Instant::now();
         let err = client
-            .complete(
-                deadline,
-                user_message(),
-                32,
-                &LlmRequestContext::default(),
-            )
+            .complete(deadline, user_message(), 32, &LlmRequestContext::default())
             .await
             .unwrap_err();
         assert_eq!(err, AgentError::Timeout);

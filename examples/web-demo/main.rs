@@ -30,8 +30,8 @@ use uuid::Uuid;
 use harness_agent::agent::ServerCtx;
 use harness_agent::agent::profile::{AgentProfile, AgentProfileResolver};
 use harness_agent::auth::AuthContext;
-use harness_agent::policy::ServerPolicy;
 use harness_agent::error::{EndpointValidationError, McpError};
+use harness_agent::policy::ServerPolicy;
 use harness_agent::store::{MemorySessionStore, Result as StoreResult, SessionStore};
 use harness_agent::tool::mcp::{EndpointResolver, McpEndpoint, McpToolFactory};
 use harness_agent::tool::{AgentBinding, ToolFactory};
@@ -52,10 +52,10 @@ struct DemoProfiles {
 
 impl DemoProfiles {
     async fn insert(&self, agent_id: String, profile: AgentProfile, ttl: Duration) {
-        self.entries.write().await.insert(
-            agent_id,
-            (profile, Vec::new(), Instant::now() + ttl),
-        );
+        self.entries
+            .write()
+            .await
+            .insert(agent_id, (profile, Vec::new(), Instant::now() + ttl));
     }
 
     /// MCP endpoints are looked up per agent on every turn, so changes made
@@ -340,10 +340,7 @@ fn validate_endpoint(raw: &str) -> Result<String, EndpointValidationError> {
     Ok(url.to_string())
 }
 
-async fn get_mcp(
-    State(state): State<DemoState>,
-    headers: axum::http::HeaderMap,
-) -> Response {
+async fn get_mcp(State(state): State<DemoState>, headers: axum::http::HeaderMap) -> Response {
     let agent_id = match authenticated_agent(&state, &headers) {
         Ok(agent_id) => agent_id,
         Err(response) => return response,
@@ -472,11 +469,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // The demo has no built-in tools: every agent gets exactly the MCP
     // servers it configured on the page. Library users can still install any
     // ToolFactory on their own ServerCtx.
-    let tool_factory: Arc<dyn ToolFactory> = Arc::new(McpToolFactory::new(Arc::new(
-        DemoMcpResolver {
+    let tool_factory: Arc<dyn ToolFactory> =
+        Arc::new(McpToolFactory::new(Arc::new(DemoMcpResolver {
             profiles: profiles.clone(),
-        },
-    )));
+        })));
     let ctx = ServerCtx::with_stores(
         profiles.clone(),
         sessions,

@@ -1,5 +1,5 @@
-use super::*;
 use super::build::compose_history;
+use super::*;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
@@ -44,20 +44,10 @@ async fn real_prompt_baseline_avoids_unnecessary_compression() {
     let id = sessions.create("agent", "subject").await.unwrap();
     let long = "word ".repeat(1_000);
     sessions
-        .append(
-            "agent",
-            "subject",
-            &id,
-            1,
-            ChatMessage::user(long.clone()),
-        )
+        .append("agent", "subject", &id, 1, ChatMessage::user(long.clone()))
         .await
         .unwrap();
-    let seq = sessions
-        .history("agent", "subject", &id)
-        .await
-        .unwrap()[0]
-        .seq;
+    let seq = sessions.history("agent", "subject", &id).await.unwrap()[0].seq;
     sessions
         .record_usage(
             "agent",

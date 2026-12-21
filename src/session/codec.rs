@@ -3,7 +3,11 @@
 use crate::context::{ChatMessage, Role};
 use crate::store::{MessageData, MessageKind, StoredMessage, Usage, now_millis};
 
-pub(super) fn stored_message(turn_id: u64, msg: ChatMessage, model: Option<String>) -> StoredMessage {
+pub(super) fn stored_message(
+    turn_id: u64,
+    msg: ChatMessage,
+    model: Option<String>,
+) -> StoredMessage {
     let kind = match msg.role {
         Role::User => MessageKind::User,
         Role::Assistant => MessageKind::Assistant,

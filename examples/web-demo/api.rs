@@ -15,9 +15,9 @@ use harness_agent::agent::ServerCtx;
 use harness_agent::agent::config::load_by_id;
 use harness_agent::agent::profile::AgentProfileResolver;
 use harness_agent::auth::{AuthContext, TokenVerifier};
+use harness_agent::error::http::{agent_error, error};
 use harness_agent::policy::ServerPolicy;
 use harness_agent::policy::model_limits::ModelLimits;
-use harness_agent::error::http::{agent_error, error};
 
 #[derive(Clone)]
 pub struct ApiState {

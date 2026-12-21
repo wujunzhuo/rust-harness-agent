@@ -48,10 +48,7 @@ struct DeleteReply {
 }
 
 impl HttpSessionStore {
-    pub fn new(
-        base_url: impl Into<String>,
-        token_provider: Option<StoreTokenProvider>,
-    ) -> Self {
+    pub fn new(base_url: impl Into<String>, token_provider: Option<StoreTokenProvider>) -> Self {
         Self {
             http: Client::new(),
             base_url: base_url.into().trim_end_matches('/').to_string(),
@@ -61,9 +58,8 @@ impl HttpSessionStore {
 
     /// Fixed bearer, for tests and simple backends that do not use signed tokens.
     pub fn with_bearer(base_url: impl Into<String>, bearer: Option<String>) -> Self {
-        let provider = bearer.map(|bearer| {
-            Arc::new(move || Some(bearer.clone())) as StoreTokenProvider
-        });
+        let provider =
+            bearer.map(|bearer| Arc::new(move || Some(bearer.clone())) as StoreTokenProvider);
         Self::new(base_url, provider)
     }
 

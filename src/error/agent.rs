@@ -100,21 +100,27 @@ mod tests {
 
     #[test]
     fn context_overflow_is_detected() {
-        assert!(AgentError::ContextOverflow {
-            needed: 10,
-            available: 5
-        }
-        .is_context_overflow());
-        assert!(AgentError::LlmProvider {
-            message: "HTTP 400: maximum context length exceeded".into(),
-            status: Some(400),
-        }
-        .is_context_overflow());
-        assert!(!AgentError::LlmProvider {
-            message: "HTTP 400: bad request".into(),
-            status: Some(400),
-        }
-        .is_context_overflow());
+        assert!(
+            AgentError::ContextOverflow {
+                needed: 10,
+                available: 5
+            }
+            .is_context_overflow()
+        );
+        assert!(
+            AgentError::LlmProvider {
+                message: "HTTP 400: maximum context length exceeded".into(),
+                status: Some(400),
+            }
+            .is_context_overflow()
+        );
+        assert!(
+            !AgentError::LlmProvider {
+                message: "HTTP 400: bad request".into(),
+                status: Some(400),
+            }
+            .is_context_overflow()
+        );
         assert!(!AgentError::Timeout.is_context_overflow());
     }
 

@@ -480,6 +480,7 @@ button.chip:hover:not(:disabled) {
   color: var(--accent-strong);
   font-family: var(--mono);
   font-size: .86em;
+  overflow-wrap: anywhere;
 }
 .msg.assistant pre {
   margin: 12px 0;
@@ -488,11 +489,10 @@ button.chip:hover:not(:disabled) {
   border-radius: 13px;
   background: #202b3d;
   color: #e2eaf4;
-  overflow-x: auto;
   font-size: 12.5px;
   line-height: 1.65;
-  white-space: pre;
-  scrollbar-width: thin;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 .msg.assistant pre code { padding: 0; border: 0; background: transparent; color: inherit; font-size: inherit; }
 .msg.assistant blockquote { margin: 12px 0; padding: 4px 0 4px 14px; border-left: 3px solid #b9c6dd; color: var(--muted); }

@@ -51,7 +51,7 @@ pub struct McpEndpoint {
 /// hosts opt in through [`McpEndpoint::context`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum McpContextSource {
-    /// Read a text MCP resource such as `custos://skills/index`.
+    /// Read a text MCP resource such as `skills://index`.
     Resource { uri: String },
     /// Call a no-argument MCP tool and use its text result (migration fallback
     /// for servers without resource support).
@@ -645,7 +645,7 @@ mod tests {
             "resources/read" => json!({
                 "resultType": "complete",
                 "contents": [{
-                    "uri": "custos://skills/index",
+                    "uri": "skills://index",
                     "mimeType": "text/markdown",
                     "text": "# Available Skills\n\n- `demo-skill` — Demo skill"
                 }],
@@ -699,7 +699,7 @@ mod tests {
                     token: "secret".into(),
                     headers: vec![],
                     context: Some(McpContextSource::Resource {
-                        uri: "custos://skills/index".into(),
+                        uri: "skills://index".into(),
                     }),
                 }])
             }),

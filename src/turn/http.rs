@@ -67,6 +67,18 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
         .filter(|t| !t.is_empty())
 }
 
+fn header_metadata(headers: &HeaderMap) -> std::collections::HashMap<String, String> {
+    headers
+        .iter()
+        .filter_map(|(name, value)| {
+            value
+                .to_str()
+                .ok()
+                .map(|value| (name.as_str().to_string(), value.to_string()))
+        })
+        .collect()
+}
+
 /// Extract the last user message: text plus standard image references.
 fn last_user_prompt(messages: &[ag_ui::Message]) -> (String, Vec<ImageRef>) {
     let values: Vec<Value> = messages
@@ -158,7 +170,12 @@ const TOOL_RESULT_MESSAGE_ID: &str = "assistant";
 /// the turn task observes the cancellation, so a later send can start cleanly.
 async fn cancel(State(state): State<TurnHttpState>, headers: HeaderMap) -> Response {
     let claims = match bearer(&headers) {
-        Some(token) => match state.ctx.verifier.verify(token).await {
+        Some(token) => match state
+            .ctx
+            .verifier
+            .verify(token, Some(&header_metadata(&headers)))
+            .await
+        {
             Ok(claims) => claims,
             Err(_) => return error(StatusCode::UNAUTHORIZED, "invalid_access_token"),
         },
@@ -190,7 +207,12 @@ async fn cancel(State(state): State<TurnHttpState>, headers: HeaderMap) -> Respo
 /// Explicitly close a session without deleting its stored history.
 async fn close(State(state): State<TurnHttpState>, headers: HeaderMap) -> Response {
     let claims = match bearer(&headers) {
-        Some(token) => match state.ctx.verifier.verify(token).await {
+        Some(token) => match state
+            .ctx
+            .verifier
+            .verify(token, Some(&header_metadata(&headers)))
+            .await
+        {
             Ok(claims) => claims,
             Err(_) => return error(StatusCode::UNAUTHORIZED, "invalid_access_token"),
         },
@@ -239,7 +261,12 @@ async fn turn(State(state): State<TurnHttpState>, headers: HeaderMap, body: Byte
 
 async fn turn_inner(state: TurnHttpState, headers: HeaderMap, body: Bytes) -> Response {
     let claims = match bearer(&headers) {
-        Some(token) => match state.ctx.verifier.verify(token).await {
+        Some(token) => match state
+            .ctx
+            .verifier
+            .verify(token, Some(&header_metadata(&headers)))
+            .await
+        {
             Ok(claims) => claims,
             Err(_) => return error(StatusCode::UNAUTHORIZED, "invalid_access_token"),
         },

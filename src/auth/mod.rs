@@ -8,6 +8,8 @@
 //! `web-demo` example implements HMAC issuance/verification on top of these
 //! primitives.
 
+use std::collections::HashMap;
+
 use async_trait::async_trait;
 use jsonwebtoken::{Algorithm, DecodingKey, TokenData, Validation, decode};
 use serde::{Deserialize, Serialize};
@@ -87,16 +89,25 @@ fn map_decode_error(err: &jsonwebtoken::errors::Error) -> AuthError {
     }
 }
 
+pub mod static_metadata;
+
+pub use static_metadata::StaticMetadataVerifier;
+
 /// Verifies the `access_token` presented on AG-UI and REST requests.
 ///
 /// The engine never decides who the users are: it only verifies the
-/// token and uses `agent_id` / `sub` as namespace keys. External issuers
-/// use [`AsymmetricVerifier`] with a configured public key; the `web-demo`
-/// example implements an HMAC verifier on top of these types. The verification
-/// is async so callers can resolve per-agent keys from a remote store.
+/// token and uses `agent_id` / `sub` as namespace keys. `metadata` carries
+/// optional string key/value context supplied by the host (for example
+/// trusted headers collected by the HTTP layer); implementations decide
+/// whether and how it contributes to identity. Verification is async so
+/// callers can resolve per-agent keys from a remote store.
 #[async_trait]
 pub trait TokenVerifier: Send + Sync {
-    async fn verify(&self, access_token: &str) -> Result<AccessTokenClaims, AuthError>;
+    async fn verify(
+        &self,
+        access_token: &str,
+        metadata: Option<&HashMap<String, String>>,
+    ) -> Result<AccessTokenClaims, AuthError>;
 }
 
 /// Public-key verifier for tokens issued by a configured issuer.
@@ -150,7 +161,11 @@ impl AsymmetricVerifier {
 
 #[async_trait]
 impl TokenVerifier for AsymmetricVerifier {
-    async fn verify(&self, access_token: &str) -> Result<AccessTokenClaims, AuthError> {
+    async fn verify(
+        &self,
+        access_token: &str,
+        _metadata: Option<&HashMap<String, String>>,
+    ) -> Result<AccessTokenClaims, AuthError> {
         let mut validation = Validation::new(self.algorithm);
         validation.leeway = 0;
         validation.validate_aud = self.audience.is_some();
@@ -261,7 +276,7 @@ sQIDAQAB
             aud: "harness-agent",
         };
         let token = signed_rs256(&claims);
-        let verified = verifier.verify(&token).await.unwrap();
+        let verified = verifier.verify(&token, None).await.unwrap();
         assert_eq!(verified.sub, "subject-1");
         assert_eq!(verified.agent_id, "agent-1");
 
@@ -273,7 +288,7 @@ sQIDAQAB
             &EncodingKey::from_secret(SECRET.as_bytes()).unwrap(),
         )
         .unwrap();
-        assert!(verifier.verify(&hs256).await.is_err());
+        assert!(verifier.verify(&hs256, None).await.is_err());
 
         let wrong_audience = ClaimsWithAudience {
             aud: "other-agent",
@@ -281,7 +296,7 @@ sQIDAQAB
         };
         assert!(
             verifier
-                .verify(&signed_rs256(&wrong_audience))
+                .verify(&signed_rs256(&wrong_audience), None)
                 .await
                 .is_err()
         );
@@ -289,7 +304,12 @@ sQIDAQAB
             iss: "other-service",
             ..wrong_audience
         };
-        assert!(verifier.verify(&signed_rs256(&wrong_issuer)).await.is_err());
+        assert!(
+            verifier
+                .verify(&signed_rs256(&wrong_issuer), None)
+                .await
+                .is_err()
+        );
     }
 
     #[test]

@@ -67,7 +67,7 @@ pub async fn agent_info(State(state): State<ApiState>, headers: HeaderMap) -> Re
         Some(token) => token,
         None => return error(StatusCode::UNAUTHORIZED, "missing_access_token"),
     };
-    let claims = match state.verifier.verify(access_token).await {
+    let claims = match state.verifier.verify(access_token, None).await {
         Ok(claims) => claims,
         Err(_) => return error(StatusCode::UNAUTHORIZED, "invalid_access_token"),
     };

@@ -1,0 +1,27 @@
+# Standalone harness server configuration. Copy to config.server.yaml and edit.
+# Bound to loopback by default; a trusted backend forwards requests here.
+
+bind_addr: 127.0.0.1:8080
+
+# Shared secret for the trusted forwarding service.
+auth_token: replace-with-a-long-random-static-token
+agent_id: example-agent
+
+# Ed25519 private key (PKCS#8 PEM) used to sign domain context tokens.
+# The matching public key is configured on the application backend.
+jwt_private_key_path: /path/to/agent-private.pem
+issuer: vivgrid-harness
+context_token_audience: vivgrid-domain
+context_token_ttl_secs: 43200
+
+# OpenAI-compatible chat completions endpoint.
+llm_base_url: https://llm.example.com/v1
+llm_api_key: replace-with-llm-key
+# llm_model: optional-model-name
+
+# Custos MCP endpoint and its static service token.
+custos_mcp_url: http://127.0.0.1:3000/mcp
+custos_auth_token: replace-with-custos-static-token
+
+# Append-only session history.
+db_path: data/harness_sessions.db

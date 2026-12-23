@@ -107,7 +107,11 @@ impl HmacVerifier {
 
 #[async_trait]
 impl TokenVerifier for HmacVerifier {
-    async fn verify(&self, access_token: &str) -> Result<AccessTokenClaims, AuthError> {
+    async fn verify(
+        &self,
+        access_token: &str,
+        _metadata: Option<&std::collections::HashMap<String, String>>,
+    ) -> Result<AccessTokenClaims, AuthError> {
         verify_access_token(&self.secret, access_token)
     }
 }

@@ -18,6 +18,8 @@ context_token_ttl_secs: 43200
 llm_base_url: https://llm.example.com/v1
 llm_api_key: replace-with-llm-key
 # llm_model: optional-model-name
+# Optional agent system prompt; defaults to the built-in generic prompt.
+# system_prompt: "You are a helpful assistant. Follow the selected Skill and output structured cards."
 
 # Custos MCP endpoint and its static service token.
 custos_mcp_url: http://127.0.0.1:3000/mcp

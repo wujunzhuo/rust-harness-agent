@@ -60,6 +60,8 @@ struct ServerConfig {
     llm_api_key: String,
     #[serde(default)]
     llm_model: Option<String>,
+    #[serde(default)]
+    system_prompt: Option<String>,
     custos_mcp_url: String,
     custos_auth_token: String,
     #[serde(default = "default_db_path")]
@@ -187,7 +189,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         llm_base_url: config.llm_base_url.clone(),
         llm_model: config.llm_model.clone(),
         llm_api_key: config.llm_api_key.clone(),
-        system_prompt: None,
+        system_prompt: config.system_prompt.clone(),
         persistent_session: true,
         context_config_json: None,
     }));
@@ -244,6 +246,7 @@ mod tests {
             llm_base_url: "https://llm.example/v1".into(),
             llm_api_key: "llm-key".into(),
             llm_model: None,
+            system_prompt: None,
             custos_mcp_url: "http://127.0.0.1:3000/mcp".into(),
             custos_auth_token: "static-custos-token".into(),
             db_path: default_db_path(),

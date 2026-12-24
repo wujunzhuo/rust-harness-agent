@@ -10,8 +10,6 @@ agent_id: example-agent
 # Ed25519 private key (PKCS#8 PEM) used to sign domain context tokens.
 # The matching public key is configured on the application backend.
 jwt_private_key_path: /path/to/agent-private.pem
-issuer: vivgrid-harness
-context_token_audience: vivgrid-domain
 context_token_ttl_secs: 43200
 
 # OpenAI-compatible chat completions endpoint.

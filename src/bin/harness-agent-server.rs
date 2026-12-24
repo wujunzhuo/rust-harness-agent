@@ -25,17 +25,12 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 const DEFAULT_CONFIG_PATH: &str = "config.server.yaml";
-const DEFAULT_ISSUER: &str = "vivgrid-harness";
-const DEFAULT_CONTEXT_AUDIENCE: &str = "vivgrid-domain";
+const CONTEXT_TOKEN_ISSUER: &str = "harness-agent";
+const CONTEXT_TOKEN_AUDIENCE: &str = "harness-domain";
+const CONTEXT_METADATA_KEY: &str = "context";
 const DEFAULT_CONTEXT_TTL_SECS: i64 = 12 * 60 * 60;
 const DEFAULT_DB_PATH: &str = "data/harness_sessions.db";
 
-fn default_issuer() -> String {
-    DEFAULT_ISSUER.to_string()
-}
-fn default_context_audience() -> String {
-    DEFAULT_CONTEXT_AUDIENCE.to_string()
-}
 fn default_context_ttl_secs() -> i64 {
     DEFAULT_CONTEXT_TTL_SECS
 }
@@ -50,10 +45,6 @@ struct ServerConfig {
     auth_token: String,
     agent_id: String,
     jwt_private_key_path: PathBuf,
-    #[serde(default = "default_issuer")]
-    issuer: String,
-    #[serde(default = "default_context_audience")]
-    context_token_audience: String,
     #[serde(default = "default_context_ttl_secs")]
     context_token_ttl_secs: i64,
     llm_base_url: String,
@@ -98,8 +89,6 @@ impl ServerConfig {
 struct ContextTokenSigner {
     encoding: EncodingKey,
     agent_id: String,
-    issuer: String,
-    audience: String,
     ttl_secs: i64,
 }
 
@@ -116,8 +105,6 @@ impl ContextTokenSigner {
         Ok(Self {
             encoding,
             agent_id: config.agent_id.clone(),
-            issuer: config.issuer.clone(),
-            audience: config.context_token_audience.clone(),
             ttl_secs: config.context_token_ttl_secs,
         })
     }
@@ -132,8 +119,8 @@ impl ContextTokenSigner {
             "sub": sub,
             "iat": now,
             "exp": now + self.ttl_secs,
-            "iss": self.issuer,
-            "aud": self.audience,
+            "iss": CONTEXT_TOKEN_ISSUER,
+            "aud": CONTEXT_TOKEN_AUDIENCE,
             "jti": uuid::Uuid::now_v7().to_string(),
         });
         encode(&Header::new(Algorithm::EdDSA), &claims, &self.encoding)
@@ -208,7 +195,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let mut meta = Map::new();
                 match signer.issue(&subject) {
                     Ok(token) => {
-                        meta.insert("vivgrid/context".to_string(), json!({ "token": token }));
+                        meta.insert(CONTEXT_METADATA_KEY.to_string(), json!({ "token": token }));
                     }
                     Err(err) => tracing::warn!(%err, "failed to sign context token"),
                 }
@@ -240,8 +227,6 @@ mod tests {
             auth_token: "static-harness-token".into(),
             agent_id: "example-agent".into(),
             jwt_private_key_path: PathBuf::from("private.pem"),
-            issuer: default_issuer(),
-            context_token_audience: default_context_audience(),
             context_token_ttl_secs: default_context_ttl_secs(),
             llm_base_url: "https://llm.example/v1".into(),
             llm_api_key: "llm-key".into(),
@@ -274,15 +259,13 @@ mod tests {
         let signer = ContextTokenSigner {
             encoding: EncodingKey::from_ed_pem(TEST_PRIVATE_PEM.as_bytes()).unwrap(),
             agent_id: config.agent_id.clone(),
-            issuer: config.issuer.clone(),
-            audience: config.context_token_audience.clone(),
             ttl_secs: config.context_token_ttl_secs,
         };
         let token = signer.issue("user-42").unwrap();
         let mut validation = Validation::new(Algorithm::EdDSA);
         validation.leeway = 0;
-        validation.set_issuer(&[DEFAULT_ISSUER]);
-        validation.set_audience(&[DEFAULT_CONTEXT_AUDIENCE]);
+        validation.set_issuer(&[CONTEXT_TOKEN_ISSUER]);
+        validation.set_audience(&[CONTEXT_TOKEN_AUDIENCE]);
         let data = decode::<Value>(
             &token,
             &DecodingKey::from_ed_pem(TEST_PUBLIC_PEM.as_bytes()).unwrap(),

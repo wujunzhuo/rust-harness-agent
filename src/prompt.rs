@@ -28,6 +28,7 @@ use crate::llm::LlmRequestContext;
 use crate::llm::LlmTokenCounter;
 use crate::llm::REPLY_PRIMING_TOKENS;
 use crate::session::SessionRegistry;
+use crate::store::Usage;
 use std::fmt::Write as _;
 use std::time::Duration;
 use tokio::time::Instant;
@@ -97,7 +98,7 @@ pub async fn build_prompt(
     compression_retry: usize,
 ) -> Result<Prepared, AgentError> {
     let snapshot = sessions
-        .snapshot(agent_id, subject_id, session_id)
+        .snapshot_with_usage(agent_id, subject_id, session_id)
         .await
         .ok_or_else(|| AgentError::SessionNotFound(session_id.to_string()))?;
     build_prompt_from_snapshot(
@@ -115,6 +116,7 @@ pub async fn build_prompt(
         compression_retry,
         &snapshot.0,
         snapshot.1.as_ref(),
+        snapshot.2.as_ref(),
         &mut false,
     )
     .await
@@ -141,6 +143,7 @@ pub(crate) async fn build_prompt_from_snapshot(
     compression_retry: usize,
     snapshot_history: &[ChatMessage],
     snapshot_checkpoint: Option<&SummaryCheckpoint>,
+    last_usage: Option<&Usage>,
     checkpoint_updated: &mut bool,
 ) -> Result<Prepared, AgentError> {
     // Each retry compresses more aggressively: lower trigger/target ratios and
@@ -194,7 +197,7 @@ pub(crate) async fn build_prompt_from_snapshot(
     // baseline. `prompt_tokens` includes the system prompt and tool specs;
     // subtract them so it is comparable with the local history budget, then
     // add the locally estimated tokens of messages appended since that call.
-    let last_counts = sessions.last_usage(agent_id, subject_id, session_id).await;
+    let last_counts = last_usage;
     let local_tokens = || {
         counter
             .count_messages(active)
@@ -1017,7 +1020,10 @@ mod tests {
             .append("agent", "subject", &id, 1, ChatMessage::user("hello"))
             .await
             .unwrap();
-        let snapshot = sessions.snapshot("agent", "subject", &id).await.unwrap();
+        let snapshot = sessions
+            .snapshot_with_usage("agent", "subject", &id)
+            .await
+            .unwrap();
         let llm = test_llm();
         let ctx = LlmRequestContext {
             session_id: id.clone(),
@@ -1056,6 +1062,7 @@ mod tests {
             0,
             &snapshot.0,
             snapshot.1.as_ref(),
+            snapshot.2.as_ref(),
             &mut updated,
         )
         .await

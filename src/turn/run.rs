@@ -21,6 +21,14 @@ use crate::tool::ToolContext;
 use super::event::TurnEvent;
 use super::tools::run_tool_calls;
 
+/// Active history snapshot kept for the duration of one turn so prompt
+/// assembly does not re-read the session store before every LLM call.
+struct TurnCache {
+    history: Vec<ChatMessage>,
+    checkpoint: Option<SummaryCheckpoint>,
+    last_usage: Option<Usage>,
+}
+
 /// Why a turn ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TurnOutcome {
@@ -237,7 +245,7 @@ async fn run_turn_inner(
     // iterations; local appends update it, and a new compression checkpoint
     // invalidates it for one reload. This avoids re-reading the full event log
     // before every LLM call (especially expensive for HTTP session stores).
-    let mut cached_history: Option<(Vec<ChatMessage>, Option<SummaryCheckpoint>)> = None;
+    let mut cached_history: Option<TurnCache> = None;
     let user_message = sessions
         .append_with_model(
             agent_id,
@@ -249,7 +257,7 @@ async fn run_turn_inner(
         )
         .await?;
     if let Some(cache) = &mut cached_history {
-        cache.0.push(user_message);
+        cache.history.push(user_message);
     }
     // Per-turn tool context: the agent's tool registry and concurrency limit.
     let mut ctx = ToolContext::new(bound.tools.clone(), bound.tool_semaphore.clone());
@@ -307,12 +315,16 @@ async fn run_turn_inner(
         // Exact budget, tool-result elision, summary checkpoint, hard trim.
         if cached_history.is_none() {
             let snapshot = sessions
-                .snapshot(agent_id, subject_id, &session_id)
+                .snapshot_with_usage(agent_id, subject_id, &session_id)
                 .await
                 .ok_or_else(|| AgentError::SessionNotFound(session_id.clone()))?;
-            cached_history = Some(snapshot);
+            cached_history = Some(TurnCache {
+                history: snapshot.0,
+                checkpoint: snapshot.1,
+                last_usage: snapshot.2,
+            });
         }
-        let (history, checkpoint) = cached_history.as_ref().expect("history snapshot");
+        let cache = cached_history.as_ref().expect("history snapshot");
         let mut checkpoint_updated = false;
         let prepared = tokio::time::timeout_at(
             turn_deadline,
@@ -333,8 +345,9 @@ async fn run_turn_inner(
                 &llm_context,
                 &token,
                 compression_retry,
-                history,
-                checkpoint.as_ref(),
+                &cache.history,
+                cache.checkpoint.as_ref(),
+                cache.last_usage.as_ref(),
                 &mut checkpoint_updated,
             ),
         )
@@ -607,7 +620,7 @@ async fn run_turn_inner(
                 )
                 .await?;
             if let Some(cache) = &mut cached_history {
-                cache.0.push(assistant_message);
+                cache.history.push(assistant_message);
             }
             if token.is_cancelled() {
                 return Ok(finish!(TurnOutcome::Cancelled, None, None));
@@ -674,7 +687,7 @@ async fn run_turn_inner(
             .append_tool_batch(agent_id, subject_id, &session_id, turn_id, batch)
             .await?;
         if let Some(cache) = &mut cached_history {
-            cache.0.extend(appended);
+            cache.history.extend(appended);
         }
         if token.is_cancelled() {
             return Ok(finish!(TurnOutcome::Cancelled, None, None));

@@ -300,15 +300,20 @@ impl SessionRegistry {
         subject_id: &str,
         session_id: &str,
     ) -> Option<(Vec<ChatMessage>, Option<SummaryCheckpoint>)> {
-        self.snapshot_inner(agent_id, subject_id, session_id).await
+        self.snapshot_with_usage(agent_id, subject_id, session_id)
+            .await
+            .map(|(messages, checkpoint, _)| (messages, checkpoint))
     }
 
-    async fn snapshot_inner(
+    /// Snapshot plus the latest `usage` record, read in one store pass so a
+    /// turn can keep its prompt baseline in memory instead of re-reading the
+    /// whole event log before every LLM call.
+    pub async fn snapshot_with_usage(
         &self,
         agent_id: &str,
         subject_id: &str,
         session_id: &str,
-    ) -> Option<(Vec<ChatMessage>, Option<SummaryCheckpoint>)> {
+    ) -> Option<(Vec<ChatMessage>, Option<SummaryCheckpoint>, Option<Usage>)> {
         let store = self.store_for(agent_id);
         let versions = store.version(agent_id, subject_id, session_id).await.ok()?;
         // Stores clamp the cursor to the newest checkpoint, so only the active
@@ -327,6 +332,7 @@ impl SessionRegistry {
             .checkpoint_summary
             .as_deref()
             .and_then(|summary| serde_json::from_str::<SummaryCheckpoint>(summary).ok());
+        let last_usage = history.iter().rev().find_map(decode_usage);
         let mut messages = decode_messages(history);
 
         let key = key(agent_id, subject_id, session_id);
@@ -343,7 +349,7 @@ impl SessionRegistry {
             messages.push(ChatMessage::assistant(INTERRUPTED_TURN_NOTICE));
         }
         drop(inner);
-        Some((messages, checkpoint))
+        Some((messages, checkpoint, last_usage))
     }
 
     /// Replace a session's compression checkpoint.

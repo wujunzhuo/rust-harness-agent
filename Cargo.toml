@@ -4,6 +4,12 @@ version = "0.5.1"
 edition = "2024"
 description = "A minimal server-side agent speaking AG-UI over HTTP + SSE"
 license = "Apache-2.0"
+repository = "https://github.com/wujunzhuo/rust-harness-agent"
+homepage = "https://github.com/wujunzhuo/rust-harness-agent"
+documentation = "https://docs.rs/harness-agent"
+keywords = ["agent", "ag-ui", "llm", "mcp"]
+categories = ["development-tools"]
+readme = "README.md"
 
 [[bin]]
 name = "harness-agent-server"

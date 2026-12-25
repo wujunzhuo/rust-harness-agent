@@ -40,8 +40,6 @@ impl TurnHandle {
 
 #[derive(Debug, Default)]
 struct RegistryInner {
-    /// Live turns. A cancelled turn keeps its slot until its task ends.
-    turns: HashMap<Key, TurnHandle>,
     /// Owner id that currently owns each session. Process-local: released by
     /// the close endpoint or when the owning client terminates.
     owners: HashMap<Key, String>,
@@ -55,6 +53,11 @@ struct RegistryInner {
     /// so persistent sessions continue numbering instead of starting at 1.
     turn_counters: HashMap<Key, u64>,
 }
+
+/// Live turns, kept under a std mutex so a `Drop` guard in the HTTP handler
+/// can synchronously release a slot when a client aborts mid-request. A
+/// cancelled turn keeps its slot until its task ends.
+type TurnSlots = Arc<std::sync::Mutex<HashMap<Key, TurnHandle>>>;
 
 /// Hook invoked when a client closes a session. It releases external
 /// resources and does not delete the stored message log.
@@ -81,6 +84,7 @@ pub struct SessionRegistry {
     /// store in `store_for`; separate from `inner` so routing needs no await.
     persistent_agents: Arc<std::sync::RwLock<HashSet<String>>>,
     inner: Arc<Mutex<RegistryInner>>,
+    turns: TurnSlots,
 }
 
 impl Default for SessionRegistry {
@@ -114,6 +118,7 @@ impl SessionRegistry {
             memory_store,
             persistent_agents: Arc::new(std::sync::RwLock::new(HashSet::new())),
             inner: Arc::new(Mutex::new(RegistryInner::default())),
+            turns: Arc::new(std::sync::Mutex::new(HashMap::new())),
         }
     }
 
@@ -324,7 +329,7 @@ impl SessionRegistry {
         let key = key(agent_id, subject_id, session_id);
         let mut inner = self.inner.lock().await;
         // A live turn means this is a healthy in-progress turn, not a crash.
-        let live = inner.turns.contains_key(&key);
+        let live = self.turns.lock().unwrap().contains_key(&key);
         // An ephemeral store is not restarted history: no crash repair needed.
         if !self.is_ephemeral(agent_id)
             && !inner.created.contains(&key)
@@ -442,7 +447,7 @@ impl SessionRegistry {
         let key = key(agent_id, subject_id, session_id);
         // Serialize the busy check and the soft delete with begin_turn.
         let mut inner = self.inner.lock().await;
-        if inner.turns.contains_key(&key) {
+        if self.turns.lock().unwrap().contains_key(&key) {
             return Err(SessionError::TurnInProgress);
         }
         let deleted = self
@@ -550,7 +555,7 @@ impl SessionRegistry {
             .map_err(SessionError::from)?;
         let key = key(agent_id, subject_id, session_id);
         let mut inner = self.inner.lock().await;
-        if inner.turns.contains_key(&key) {
+        if self.turns.lock().unwrap().contains_key(&key) {
             return Err(SessionError::TurnInProgress);
         }
         let turn_id = match inner.turn_counters.get(&key) {
@@ -575,7 +580,7 @@ impl SessionRegistry {
             turn_id,
             token: CancellationToken::new(),
         };
-        inner.turns.insert(key, turn.clone());
+        self.turns.lock().unwrap().insert(key, turn.clone());
         Ok(turn)
     }
 
@@ -598,7 +603,7 @@ impl SessionRegistry {
         }
         let key = key(agent_id, subject_id, session_id);
         let mut inner = self.inner.lock().await;
-        if inner.turns.contains_key(&key) {
+        if self.turns.lock().unwrap().contains_key(&key) {
             return Err(SessionError::TurnInProgress);
         }
         inner.owners.remove(&key);
@@ -616,22 +621,37 @@ impl SessionRegistry {
         session_id: &str,
         turn: &TurnHandle,
     ) {
-        let mut inner = self.inner.lock().await;
+        self.force_end_turn(agent_id, subject_id, session_id, turn);
+    }
+
+    /// Synchronous variant of [`Self::end_turn`] for `Drop` guards in the
+    /// HTTP handler, where an aborted client future cannot `.await`.
+    pub fn force_end_turn(
+        &self,
+        agent_id: &str,
+        subject_id: &str,
+        session_id: &str,
+        turn: &TurnHandle,
+    ) {
+        let mut turns = self.turns.lock().unwrap();
         let key = key(agent_id, subject_id, session_id);
-        if inner
-            .turns
+        if turns
             .get(&key)
             .is_some_and(|current| current.turn_id == turn.turn_id)
         {
-            inner.turns.remove(&key);
+            turns.remove(&key);
         }
     }
 
     /// Fire the in-flight turn's cancellation token. The slot stays occupied
     /// until the turn task calls `end_turn`.
     pub async fn cancel(&self, agent_id: &str, subject_id: &str, session_id: &str) -> bool {
-        let inner = self.inner.lock().await;
-        match inner.turns.get(&key(agent_id, subject_id, session_id)) {
+        match self
+            .turns
+            .lock()
+            .unwrap()
+            .get(&key(agent_id, subject_id, session_id))
+        {
             Some(turn) => {
                 turn.token.cancel();
                 true

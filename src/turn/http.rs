@@ -35,6 +35,7 @@ use crate::agent::{BoundAgent, ServerCtx};
 use crate::auth::AuthContext;
 use crate::context::ImageRef;
 use crate::error::http::{agent_error, error, session_error, tools_error};
+use crate::session::{SessionRegistry, TurnHandle};
 
 use super::event::TurnEvent;
 use super::run::{TurnNotifier, run_turn};
@@ -44,6 +45,39 @@ pub const SESSION_HEADER: &str = "x-session-id";
 
 const HEARTBEAT: &[u8] = b": ping\n\n";
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
+
+/// Holds the turn slot between `begin_turn` and the spawned turn task.
+///
+/// If the HTTP handler future is dropped before the task takes ownership
+/// (client abort, timeout, cancelled setup), `Drop` synchronously releases the
+/// slot so the session is not permanently stuck with `409 turn_in_progress`.
+struct TurnGuard {
+    sessions: SessionRegistry,
+    agent_id: String,
+    subject: String,
+    session_id: String,
+    turn: TurnHandle,
+    armed: bool,
+}
+
+impl TurnGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TurnGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.sessions.force_end_turn(
+                &self.agent_id,
+                &self.subject,
+                &self.session_id,
+                &self.turn,
+            );
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct TurnHttpState {
@@ -347,25 +381,37 @@ async fn turn_inner(state: TurnHttpState, headers: HeaderMap, body: Bytes) -> Re
         Err(err) => return session_error(&err),
     };
     let turn_id = turn_handle.turn_id();
-    let metadata = (state.ctx.tool_metadata)(&auth).await;
-    let bound = match BoundAgent::from_loaded(
-        &loaded,
-        &auth,
-        state.ctx.tools.clone(),
-        state.ctx.semaphore_for(&loaded),
-        metadata,
-    )
-    .await
-    {
-        Ok(bound) => bound,
-        Err(err) => {
-            state
-                .ctx
-                .sessions
-                .end_turn(&agent_id, &subject, &session_id, &turn_handle)
-                .await;
-            return tools_error(&err);
+    let guard = TurnGuard {
+        sessions: state.ctx.sessions.clone(),
+        agent_id: agent_id.clone(),
+        subject: subject.clone(),
+        session_id: session_id.clone(),
+        turn: turn_handle.clone(),
+        armed: true,
+    };
+    // Setup work (tool metadata and tool factory) can await DB/MCP calls;
+    // make it cancelable so `/v1/turn/cancel` releases the slot even before
+    // the turn task starts, and `TurnGuard` covers client-aborted futures.
+    let metadata = tokio::select! {
+        _ = turn_handle.token().cancelled() => {
+            return error(StatusCode::CONFLICT, "turn_in_progress");
         }
+        metadata = (state.ctx.tool_metadata)(&auth) => metadata,
+    };
+    let bound = tokio::select! {
+        _ = turn_handle.token().cancelled() => {
+            return error(StatusCode::CONFLICT, "turn_in_progress");
+        }
+        bound = BoundAgent::from_loaded(
+            &loaded,
+            &auth,
+            state.ctx.tools.clone(),
+            state.ctx.semaphore_for(&loaded),
+            metadata,
+        ) => match bound {
+            Ok(bound) => bound,
+            Err(err) => return tools_error(&err),
+        },
     };
     tracing::info!(
         agent_id = %agent_id,
@@ -433,6 +479,7 @@ async fn turn_inner(state: TurnHttpState, headers: HeaderMap, body: Bytes) -> Re
     let run_rid = run_id.clone();
     let turn_scope = current_scope().unwrap_or_default();
     tokio::spawn(turn_scope.enter(async move {
+        let mut guard = guard;
         let result = run_turn(
             &notify,
             &run_ctx.sessions,
@@ -449,6 +496,7 @@ async fn turn_inner(state: TurnHttpState, headers: HeaderMap, body: Bytes) -> Re
             .sessions
             .end_turn(&run_agent, &run_sub, &run_sid, &turn_handle)
             .await;
+        guard.disarm();
         let fallback_model = bound.runtime.llm.model().map(str::to_string);
         let finished = match result {
             Ok(turn) => {
@@ -520,6 +568,37 @@ async fn turn_inner(state: TurnHttpState, headers: HeaderMap, body: Bytes) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn dropped_turn_guard_releases_the_slot() {
+        let sessions = SessionRegistry::new();
+        let session_id = sessions.create("agent", "subject").await.unwrap();
+        let turn = sessions
+            .begin_turn("agent", "subject", &session_id)
+            .await
+            .unwrap();
+        let guard = TurnGuard {
+            sessions: sessions.clone(),
+            agent_id: "agent".into(),
+            subject: "subject".into(),
+            session_id: session_id.clone(),
+            turn: turn.clone(),
+            armed: true,
+        };
+        assert!(
+            sessions
+                .begin_turn("agent", "subject", &session_id)
+                .await
+                .is_err()
+        );
+        drop(guard);
+        assert!(
+            sessions
+                .begin_turn("agent", "subject", &session_id)
+                .await
+                .is_ok()
+        );
+    }
 
     #[test]
     fn turn_events_map_to_ag_ui_events() {

@@ -618,3 +618,22 @@ async fn interrupted_turn_is_aligned_in_memory_only() {
     let (again, _) = registry.snapshot(AGENT, SUBJECT, &id).await.unwrap();
     assert_eq!(again.len(), 1);
 }
+
+#[tokio::test]
+async fn force_end_turn_releases_a_dropped_handlers_slot() {
+    let registry = SessionRegistry::new();
+    let id = registry.create(AGENT, SUBJECT).await.unwrap();
+    let first = registry.begin_turn(AGENT, SUBJECT, &id).await.unwrap();
+    assert!(registry.begin_turn(AGENT, SUBJECT, &id).await.is_err());
+
+    // Simulates a Drop guard firing when the HTTP future is aborted before
+    // the spawned turn task takes ownership.
+    registry.force_end_turn(AGENT, SUBJECT, &id, &first);
+    let second = registry.begin_turn(AGENT, SUBJECT, &id).await.unwrap();
+    assert_eq!(second.turn_id(), first.turn_id() + 1);
+
+    // A stale guard must not clear the newer turn's slot.
+    registry.force_end_turn(AGENT, SUBJECT, &id, &first);
+    assert!(registry.begin_turn(AGENT, SUBJECT, &id).await.is_err());
+    registry.end_turn(AGENT, SUBJECT, &id, &second).await;
+}

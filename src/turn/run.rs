@@ -10,10 +10,10 @@ use tracing::{Instrument, warn};
 use uuid::Uuid;
 
 use crate::agent::BoundAgent;
-use crate::context::{ChatMessage, ImageRef, ToolCallRequest};
+use crate::context::{ChatMessage, ImageRef, SummaryCheckpoint, ToolCallRequest};
 use crate::error::AgentError;
 use crate::llm::{LlmDelta, LlmRequestContext, LlmTokenCounter, validate_completion};
-use crate::prompt::{Prepared, build_prompt};
+use crate::prompt::{Prepared, build_prompt_from_snapshot};
 use crate::session::SessionRegistry;
 use crate::store::{Usage, now_millis};
 use crate::tool::ToolContext;
@@ -233,7 +233,12 @@ async fn run_turn_inner(
     let mut reported_model: Option<String> = None;
     let context_cfg = &bound.runtime.config.context;
     let counter = LlmTokenCounter::new(context_cfg.tokenizer);
-    sessions
+    // Active history is loaded once per turn and kept in memory across tool
+    // iterations; local appends update it, and a new compression checkpoint
+    // invalidates it for one reload. This avoids re-reading the full event log
+    // before every LLM call (especially expensive for HTTP session stores).
+    let mut cached_history: Option<(Vec<ChatMessage>, Option<SummaryCheckpoint>)> = None;
+    let user_message = sessions
         .append_with_model(
             agent_id,
             subject_id,
@@ -243,6 +248,9 @@ async fn run_turn_inner(
             request_model.clone(),
         )
         .await?;
+    if let Some(cache) = &mut cached_history {
+        cache.0.push(user_message);
+    }
     // Per-turn tool context: the agent's tool registry and concurrency limit.
     let mut ctx = ToolContext::new(bound.tools.clone(), bound.tool_semaphore.clone());
     // Remote tools (e.g. MCP) scope per-session state with `_meta.session_id`
@@ -297,9 +305,18 @@ async fn run_turn_inner(
         }
 
         // Exact budget, tool-result elision, summary checkpoint, hard trim.
+        if cached_history.is_none() {
+            let snapshot = sessions
+                .snapshot(agent_id, subject_id, &session_id)
+                .await
+                .ok_or_else(|| AgentError::SessionNotFound(session_id.clone()))?;
+            cached_history = Some(snapshot);
+        }
+        let (history, checkpoint) = cached_history.as_ref().expect("history snapshot");
+        let mut checkpoint_updated = false;
         let prepared = tokio::time::timeout_at(
             turn_deadline,
-            build_prompt(
+            build_prompt_from_snapshot(
                 context_cfg,
                 &system_prompt,
                 tool_tokens,
@@ -316,10 +333,16 @@ async fn run_turn_inner(
                 &llm_context,
                 &token,
                 compression_retry,
+                history,
+                checkpoint.as_ref(),
+                &mut checkpoint_updated,
             ),
         )
         .await
         .map_err(|_| AgentError::Timeout)??;
+        if checkpoint_updated {
+            cached_history = None;
+        }
         let estimated_tokens;
         let llm_messages = match prepared {
             Prepared::Prompt {
@@ -573,7 +596,7 @@ async fn run_turn_inner(
         );
         validate_completion(finish_reason.as_ref(), !tool_calls.is_empty())?;
         if tool_calls.is_empty() {
-            sessions
+            let assistant_message = sessions
                 .append_with_model(
                     agent_id,
                     subject_id,
@@ -583,6 +606,9 @@ async fn run_turn_inner(
                     response_model,
                 )
                 .await?;
+            if let Some(cache) = &mut cached_history {
+                cache.0.push(assistant_message);
+            }
             if token.is_cancelled() {
                 return Ok(finish!(TurnOutcome::Cancelled, None, None));
             }
@@ -644,9 +670,12 @@ async fn run_turn_inner(
             };
             batch.push((message, request_model.clone()));
         }
-        sessions
+        let appended = sessions
             .append_tool_batch(agent_id, subject_id, &session_id, turn_id, batch)
             .await?;
+        if let Some(cache) = &mut cached_history {
+            cache.0.extend(appended);
+        }
         if token.is_cancelled() {
             return Ok(finish!(TurnOutcome::Cancelled, None, None));
         }

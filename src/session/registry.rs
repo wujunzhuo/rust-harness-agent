@@ -205,6 +205,7 @@ impl SessionRegistry {
     ) -> Result<(), SessionError> {
         self.append_with_model(agent_id, subject_id, session_id, turn_id, msg, None)
             .await
+            .map(|_| ())
     }
 
     /// Append a message with the model name for its side of the conversation:
@@ -218,13 +219,13 @@ impl SessionRegistry {
         turn_id: u64,
         msg: ChatMessage,
         model: Option<String>,
-    ) -> Result<(), SessionError> {
+    ) -> Result<ChatMessage, SessionError> {
         let store = self.store_for(agent_id);
         let version = store
             .version(agent_id, subject_id, session_id)
             .await
             .map_err(SessionError::from)?;
-        let stored = stored_message(turn_id, msg, model);
+        let stored = stored_message(turn_id, msg.clone(), model);
         store
             .append_message(
                 agent_id,
@@ -235,7 +236,7 @@ impl SessionRegistry {
             )
             .await
             .map_err(SessionError::from)?;
-        Ok(())
+        Ok(msg)
     }
 
     /// Commit a tool request and every matching result together.
@@ -246,13 +247,14 @@ impl SessionRegistry {
         session_id: &str,
         turn_id: u64,
         messages: Vec<(ChatMessage, Option<String>)>,
-    ) -> Result<(), SessionError> {
+    ) -> Result<Vec<ChatMessage>, SessionError> {
         let store = self.store_for(agent_id);
         let mut version = store
             .version(agent_id, subject_id, session_id)
             .await
             .map_err(SessionError::from)?
             .version;
+        let mut appended = Vec::with_capacity(messages.len());
         for (msg, model) in messages {
             version = store
                 .append_message(
@@ -260,12 +262,13 @@ impl SessionRegistry {
                     subject_id,
                     session_id,
                     Some(version),
-                    &stored_message(turn_id, msg, model),
+                    &stored_message(turn_id, msg.clone(), model),
                 )
                 .await
                 .map_err(SessionError::from)?;
+            appended.push(msg);
         }
-        Ok(())
+        Ok(appended)
     }
 
     /// Clone of a session's active history (events after the newest

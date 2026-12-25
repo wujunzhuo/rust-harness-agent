@@ -79,7 +79,8 @@ fn prepared(
     }
 }
 
-/// Build the message list for the next LLM call.
+/// Build the message list for the next LLM call, reading the session snapshot
+/// from the store.
 #[allow(clippy::too_many_arguments)]
 pub async fn build_prompt(
     cfg: &ContextPolicy,
@@ -94,6 +95,53 @@ pub async fn build_prompt(
     llm_context: &LlmRequestContext,
     token: &CancellationToken,
     compression_retry: usize,
+) -> Result<Prepared, AgentError> {
+    let snapshot = sessions
+        .snapshot(agent_id, subject_id, session_id)
+        .await
+        .ok_or_else(|| AgentError::SessionNotFound(session_id.to_string()))?;
+    build_prompt_from_snapshot(
+        cfg,
+        system_prompt,
+        tool_tokens,
+        llm,
+        llm_timeout,
+        sessions,
+        agent_id,
+        subject_id,
+        session_id,
+        llm_context,
+        token,
+        compression_retry,
+        &snapshot.0,
+        snapshot.1.as_ref(),
+        &mut false,
+    )
+    .await
+}
+
+/// Like [`build_prompt`] but uses a caller-supplied snapshot, letting a turn
+/// reuse its in-memory history across tool iterations instead of re-reading
+/// the whole event log before every LLM call. Sets `checkpoint_updated` when a
+/// new compression checkpoint was persisted, so the caller can invalidate its
+/// cached snapshot and reload after the checkpoint.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn build_prompt_from_snapshot(
+    cfg: &ContextPolicy,
+    system_prompt: &str,
+    tool_tokens: usize,
+    llm: &dyn LlmClient,
+    llm_timeout: Duration,
+    sessions: &SessionRegistry,
+    agent_id: &str,
+    subject_id: &str,
+    session_id: &str,
+    llm_context: &LlmRequestContext,
+    token: &CancellationToken,
+    compression_retry: usize,
+    snapshot_history: &[ChatMessage],
+    snapshot_checkpoint: Option<&SummaryCheckpoint>,
+    checkpoint_updated: &mut bool,
 ) -> Result<Prepared, AgentError> {
     // Each retry compresses more aggressively: lower trigger/target ratios and
     // fewer retained tool results. The checkpoint from the first pass is kept,
@@ -124,13 +172,11 @@ pub async fn build_prompt(
     };
     let budget = cfg.token_budget.unwrap_or(hard_budget).min(hard_budget);
 
-    // `snapshot()` returns only events after the newest checkpoint; the
+    // The snapshot contains only events after the newest checkpoint; the
     // checkpoint summary covers the omitted prefix of the full log, so every
     // returned message is active.
-    let (history, checkpoint) = sessions
-        .snapshot(agent_id, subject_id, session_id)
-        .await
-        .ok_or_else(|| AgentError::SessionNotFound(session_id.to_string()))?;
+    let history = snapshot_history.to_vec();
+    let checkpoint = snapshot_checkpoint.cloned();
     let covered_before = checkpoint
         .as_ref()
         .map(|checkpoint| checkpoint.covered_messages)
@@ -326,6 +372,7 @@ pub async fn build_prompt(
         {
             warn!(err = %err, "failed to store summary checkpoint");
         } else {
+            *checkpoint_updated = true;
             debug!(
                 covered = new_covered,
                 summary_tokens,
@@ -960,6 +1007,68 @@ mod tests {
         };
         assert_eq!(messages.len(), 2);
         assert!(messages[1].content.starts_with("word word"));
+    }
+
+    #[tokio::test]
+    async fn prompt_from_caller_snapshot_matches_store_read() {
+        let sessions = SessionRegistry::new();
+        let id = sessions.create("agent", "subject").await.unwrap();
+        sessions
+            .append("agent", "subject", &id, 1, ChatMessage::user("hello"))
+            .await
+            .unwrap();
+        let snapshot = sessions.snapshot("agent", "subject", &id).await.unwrap();
+        let llm = test_llm();
+        let ctx = LlmRequestContext {
+            session_id: id.clone(),
+            turn_id: 1,
+        };
+        let cfg = test_cfg();
+        let from_store = build_prompt(
+            &cfg,
+            "system",
+            0,
+            &llm,
+            Duration::from_secs(5),
+            &sessions,
+            "agent",
+            "subject",
+            &id,
+            &ctx,
+            &CancellationToken::new(),
+            0,
+        )
+        .await
+        .unwrap();
+        let mut updated = false;
+        let from_snapshot = build_prompt_from_snapshot(
+            &cfg,
+            "system",
+            0,
+            &llm,
+            Duration::from_secs(5),
+            &sessions,
+            "agent",
+            "subject",
+            &id,
+            &ctx,
+            &CancellationToken::new(),
+            0,
+            &snapshot.0,
+            snapshot.1.as_ref(),
+            &mut updated,
+        )
+        .await
+        .unwrap();
+        let Prepared::Prompt { messages: a, .. } = from_store else {
+            panic!("expected prompt");
+        };
+        let Prepared::Prompt { messages: b, .. } = from_snapshot else {
+            panic!("expected prompt");
+        };
+        assert_eq!(a.len(), b.len());
+        assert_eq!(a[1].content, b[1].content);
+        assert!(!updated);
     }
 
     #[test]

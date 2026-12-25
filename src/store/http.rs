@@ -14,6 +14,7 @@ use reqwest::{Client, Method, Url};
 use serde::Deserialize;
 use std::sync::Arc;
 
+use crate::context::KEEP_RECENT_TOOL_RESULTS;
 use crate::error::StoreError;
 
 use super::{Result, SessionMeta, SessionStore, StoreVersion, StoredMessage};
@@ -234,6 +235,13 @@ impl SessionStore for HttpSessionStore {
         let mut query = Self::ids(agent, subject, session).to_vec();
         query.push(("limit".into(), limit.to_string()));
         query.push(("after_seq".into(), after.to_string()));
+        // Optional hint for HTTP backends that can project old tool results
+        // without transferring full outputs; unknown params are ignored by
+        // other backends, and the engine still elides locally as a fallback.
+        query.push((
+            "keep_recent_tool_results".into(),
+            KEEP_RECENT_TOOL_RESULTS.to_string(),
+        ));
         let response = self
             .request(Method::GET, "/messages", &query)
             .send()
@@ -329,9 +337,11 @@ mod tests {
         session: String,
         after_seq: Option<u64>,
         limit: usize,
+        keep_recent_tool_results: Option<usize>,
     }
 
     async fn history(Query(q): Query<HistoryQuery>, State(db): State<Db>) -> impl IntoResponse {
+        assert_eq!(q.keep_recent_tool_results, Some(KEEP_RECENT_TOOL_RESULTS));
         let messages = db
             .read()
             .await

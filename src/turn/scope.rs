@@ -11,7 +11,7 @@ tokio::task_local! {
 
 /// Shared, request-scoped state for one turn.
 ///
-/// Callbacks such as [`crate::agent::profile::AgentProfileResolver`], tool
+/// Callbacks such as [`crate::agent::AgentProfileResolver`], tool
 /// metadata providers and storage adapters can place a value here once and
 /// reuse it for the rest of the same turn without a process-global cache.
 #[derive(Default)]

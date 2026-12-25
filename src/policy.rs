@@ -1,10 +1,9 @@
 //! Server-wide policy: runtime limits, context defaults and model limits.
 
-use std::time::Duration;
-
 use crate::context::ContextDefaults;
-
-pub mod model_limits;
+use crate::context::DEFAULT_MAX_OUTPUT_TOKENS;
+use crate::context::DEFAULT_MODEL_WINDOW;
+use std::time::Duration;
 
 /// Server-enforced LLM deadline for one streaming request.
 pub const LLM_TIMEOUT_SECS: u64 = 120;
@@ -45,4 +44,32 @@ impl Default for RuntimeLimits {
 pub struct ServerPolicy {
     pub runtime: RuntimeLimits,
     pub context: ContextDefaults,
+}
+
+/// Look up `(context_window, max_output_tokens)` for a model id.
+pub trait ModelLimits: Send + Sync {
+    /// `None` means the provider selects the model.
+    fn limits(&self, model: Option<&str>) -> (usize, usize);
+}
+
+/// Conservative fallback: 128K context, 4K output for every model.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct DefaultModelLimits;
+
+impl ModelLimits for DefaultModelLimits {
+    fn limits(&self, _model: Option<&str>) -> (usize, usize) {
+        (DEFAULT_MODEL_WINDOW, DEFAULT_MAX_OUTPUT_TOKENS)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_limits_are_conservative() {
+        let limits = DefaultModelLimits;
+        assert_eq!(limits.limits(None), (131_072, 4_096));
+        assert_eq!(limits.limits(Some("default-model")), (131_072, 4_096));
+    }
 }

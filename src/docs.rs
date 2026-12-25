@@ -18,7 +18,7 @@ use axum::http::header;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 
-use crate::auth::static_metadata::SUBJECT_METADATA_KEY;
+use crate::auth::SUBJECT_METADATA_KEY;
 use crate::context::{
     DEFAULT_ESTIMATION_MARGIN_TOKENS, DEFAULT_MAX_COMPRESSION_RETRIES, DEFAULT_MAX_OUTPUT_TOKENS,
     DEFAULT_MAX_TURNS, DEFAULT_MODEL_WINDOW,

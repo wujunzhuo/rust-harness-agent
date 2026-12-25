@@ -12,7 +12,7 @@ use async_trait::async_trait;
 use axum::Router;
 use axum::routing::get;
 use harness_agent::agent::ServerCtx;
-use harness_agent::agent::profile::{AgentProfile, ConfiguredProfile};
+use harness_agent::agent::{AgentProfile, ConfiguredProfile};
 use harness_agent::auth::{AuthContext, StaticMetadataVerifier, TokenVerifier};
 use harness_agent::policy::ServerPolicy;
 use harness_agent::store::SqliteStore;
@@ -219,7 +219,7 @@ Trust boundaries from the active configuration: the `{}` trusted metadata key ca
         config.agent_id,
         config.context_token_ttl_secs,
         config.db_path.display(),
-        harness_agent::auth::static_metadata::SUBJECT_METADATA_KEY,
+        harness_agent::auth::SUBJECT_METADATA_KEY,
         CONTEXT_METADATA_KEY,
         CONTEXT_TOKEN_ISSUER,
         CONTEXT_TOKEN_AUDIENCE,

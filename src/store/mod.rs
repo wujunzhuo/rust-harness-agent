@@ -1,4 +1,4 @@
-//! Session storage interfaces. Agent profiles live in [`crate::agent::profile`].
+//! Session storage interfaces. Agent profiles live in [`crate::agent::AgentProfile`].
 //!
 //! The message log is append-only and uses a DSH-style envelope subset:
 //! `{ "seq": n, "time": ms, "type": "...", "data": {}, "surfaceOp"?, "ignorable"? }`.

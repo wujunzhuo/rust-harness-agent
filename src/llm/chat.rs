@@ -25,7 +25,7 @@ use reqwest::StatusCode;
 use serde_json::{Value, json};
 use tokio::time::Instant;
 
-use crate::agent::config::AgentConfig;
+use crate::agent::AgentConfig;
 use crate::context::{ChatMessage, Role};
 use crate::error::AgentError;
 

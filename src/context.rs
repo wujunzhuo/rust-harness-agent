@@ -262,8 +262,29 @@ pub fn retention_start(
     start
 }
 
+/// Maximum characters of one tool result kept in the assembled prompt.
+/// Oversized results (e.g. raw web pages) are excerpted head + tail with an
+/// explicit truncation marker, so the model never mistakes them for complete.
+pub const MAX_TOOL_RESULT_CHARS: usize = 8_192;
+const TOOL_RESULT_HEAD_CHARS: usize = 2_048;
+const TOOL_RESULT_TAIL_CHARS: usize = 1_024;
+
+fn excerpt_tool_result(content: &str) -> String {
+    let len = content.chars().count();
+    if len <= MAX_TOOL_RESULT_CHARS {
+        return content.to_string();
+    }
+    let head: String = content.chars().take(TOOL_RESULT_HEAD_CHARS).collect();
+    let tail: String = content.chars().skip(len - TOOL_RESULT_TAIL_CHARS).collect();
+    format!(
+        "{head}\n...[truncated {} chars from {len}-char tool result; full text in session store]...\n{tail}",
+        len - TOOL_RESULT_HEAD_CHARS - TOOL_RESULT_TAIL_CHARS
+    )
+}
+
 /// Replace the content of all but the newest `keep_recent` tool results with a
-/// short stub. This only changes the assembled prompt; stored history is intact.
+/// short stub, and excerpt any remaining oversized result. This only changes
+/// the assembled prompt; stored history is intact.
 pub fn elide_old_tool_results(messages: &[ChatMessage], keep_recent: usize) -> Vec<ChatMessage> {
     let tool_indices: Vec<usize> = messages
         .iter()
@@ -271,21 +292,27 @@ pub fn elide_old_tool_results(messages: &[ChatMessage], keep_recent: usize) -> V
         .filter(|(_, msg)| msg.role == Role::Tool)
         .map(|(i, _)| i)
         .collect();
-    if tool_indices.len() <= keep_recent {
-        return messages.to_vec();
-    }
-    let cutoff = tool_indices[tool_indices.len() - keep_recent];
+    let cutoff = if tool_indices.len() <= keep_recent {
+        0
+    } else if keep_recent == 0 {
+        usize::MAX
+    } else {
+        tool_indices[tool_indices.len() - keep_recent]
+    };
     messages
         .iter()
         .enumerate()
         .map(|(i, msg)| {
-            if i < cutoff && msg.role == Role::Tool && !msg.content.is_empty() {
-                let mut elided = msg.clone();
-                elided.content = "[tool result elided to save context]".to_string();
-                elided
-            } else {
-                msg.clone()
+            if msg.role != Role::Tool {
+                return msg.clone();
             }
+            let mut out = msg.clone();
+            if i < cutoff && !out.content.is_empty() {
+                out.content = "[tool result elided to save context]".to_string();
+            } else if out.content.chars().count() > MAX_TOOL_RESULT_CHARS {
+                out.content = excerpt_tool_result(&out.content);
+            }
+            out
         })
         .collect()
 }
@@ -633,5 +660,30 @@ mod tests {
         assert_eq!(elided[5].content, "result 5");
         // Elision is prompt-only: stored messages are untouched.
         assert_eq!(messages[0].content, "result 0");
+    }
+
+    #[test]
+    fn oversized_tool_result_is_excerpted_with_head_and_tail() {
+        let big = format!("HEAD-{} -TAIL", "x".repeat(MAX_TOOL_RESULT_CHARS + 2_000));
+        let messages = vec![ChatMessage::tool("call-1", "run_code", big.clone())];
+        let elided = elide_old_tool_results(&messages, 4);
+        let content = &elided[0].content;
+        assert!(content.starts_with("HEAD-"));
+        assert!(content.ends_with("-TAIL"));
+        assert!(content.contains("[truncated"));
+        assert!(content.chars().count() < 4_000);
+        // Stored message is intact.
+        assert_eq!(messages[0].content, big);
+    }
+
+    #[test]
+    fn keep_zero_stubs_all_non_empty_tool_results() {
+        let messages = vec![
+            ChatMessage::tool("call-1", "run_code", "first"),
+            ChatMessage::tool("call-2", "run_code", ""),
+        ];
+        let elided = elide_old_tool_results(&messages, 0);
+        assert_eq!(elided[0].content, "[tool result elided to save context]");
+        assert_eq!(elided[1].content, "");
     }
 }

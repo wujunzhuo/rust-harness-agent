@@ -30,7 +30,7 @@ use uuid::Uuid;
 use harness_agent::agent::ServerCtx;
 use harness_agent::agent::profile::{AgentProfile, AgentProfileResolver};
 use harness_agent::auth::AuthContext;
-use harness_agent::docs::router as docs_router;
+use harness_agent::docs::{GuideVars, router_with as docs_router};
 use harness_agent::error::{EndpointValidationError, McpError};
 use harness_agent::policy::ServerPolicy;
 use harness_agent::store::{MemorySessionStore, Result as StoreResult, SessionStore};
@@ -488,11 +488,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ttl,
         http: reqwest::Client::new(),
     };
+    let mut docs_vars = GuideVars::from_policy(&ServerPolicy::default());
+    docs_vars.set("demo_bind_addr", config.bind_addr.clone());
+    docs_vars.set("demo_db_path", config.db_path.to_string_lossy());
+    docs_vars.set("demo_jwt_ttl_secs", config.jwt_ttl.as_secs());
+    docs_vars.set("demo_session_ttl_secs", config.session_ttl_secs);
+    docs_vars.set_rendered("config_section", harness_agent::docs::SECTION_DEMO_CONFIG);
     let app = Router::new()
         .route("/health", get(|| async { "ok" }))
         .merge(turn_router(TurnHttpState { ctx }))
         .merge(api::router(api_state))
-        .merge(docs_router())
+        .merge(docs_router(docs_vars, GuideVars::new()))
         .merge(demo_router(state))
         .layer(CorsLayer::permissive());
     let bind = config.bind_addr;

@@ -15,7 +15,7 @@ A server-side agent engine in Rust. HTTP + SSE carries AG-UI 1.0; session histor
 
 ## Agent integration guides
 
-For agent-readable contracts, terminology, state machines, verification, and stop conditions, use [docs/index.md](docs/index.md) before integrating. The guides cover AG-UI streaming, client integration, deployment/config, and the outbound MCP bridge; this README remains a human design overview.
+For agent-readable contracts, terminology, state machines, verification, and stop conditions, read the guides served at `/docs` (templates in [`src/docs.rs`](src/docs.rs)). They cover AG-UI streaming, client integration, deployment/config, and the outbound MCP bridge, and are rendered from the active runtime policy/configuration; this README remains a human design overview.
 
 ## Endpoints
 
@@ -23,7 +23,7 @@ For agent-readable contracts, terminology, state machines, verification, and sto
 - The `web-demo` example adds `GET /health`, the page/static assets, `GET /api/agent`, `POST /api/login`, `POST /api/profile`, and `GET`/`POST /api/mcp`.
 - `src/store/http.rs` describes an external session-store callback contract, not routes served by this crate.
 
-See [docs/index.md](docs/index.md) for the full request/response semantics and scope boundaries.
+See the rendered guides at `/docs` for the full request/response semantics and scope boundaries.
 
 ## Storage
 

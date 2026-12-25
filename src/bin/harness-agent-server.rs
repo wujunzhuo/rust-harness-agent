@@ -4,7 +4,6 @@
 //! metadata key, resolves a configured LLM endpoint and Custos MCP endpoint,
 //! and signs an Ed25519 context token for downstream domain APIs.
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -20,9 +19,9 @@ use harness_agent::store::SqliteStore;
 use harness_agent::tool::mcp::{EndpointResolver, McpEndpoint, McpToolFactory};
 use harness_agent::tool::{AgentBinding, ToolFactory};
 use harness_agent::turn::http::{TurnHttpState, router as turn_router};
-use jsonwebtoken::{Algorithm, EncodingKey, Header, Validation, decode, encode};
+use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use serde::Deserialize;
-use serde_json::{Map, Value, json};
+use serde_json::{Map, json};
 
 const DEFAULT_CONFIG_PATH: &str = "config.server.yaml";
 const CONTEXT_TOKEN_ISSUER: &str = "harness-agent";
@@ -202,9 +201,35 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 meta
             })
         }));
+    let docs_vars = harness_agent::docs::GuideVars::from_policy(&ServerPolicy::default());
+    let standalone_config = format!(
+        r#"The standalone server reads `config.server.yaml` (or the path from
+`HARNESS_SERVER_CONFIG`). Unknown fields are rejected. Effective non-secret values:
+
+| Field | Effective value | Semantics |
+|---|---|---|
+| `bind_addr` | `{}` | HTTP listen address |
+| `agent_id` | `{}` | host-defined agent id resolved from the static token |
+| `context_token_ttl_secs` | {} | Ed25519 context token lifetime |
+| `db_path` | `{}` | SQLite session store path |
+| `auth_token`, `custos_auth_token`, `llm_api_key`, `jwt_private_key_path` | required | static shared secret, Custos MCP token, LLM key and Ed25519 signing key; never printed here |
+
+Trust boundaries from the active configuration: the `{}` trusted metadata key carries the end-user subject; `_meta.{}` carries the signed context token (`iss={}`, `aud={}`) for downstream domain APIs. There are no environment-variable overrides for service settings; `RUST_LOG` controls tracing."#,
+        config.bind_addr,
+        config.agent_id,
+        config.context_token_ttl_secs,
+        config.db_path.display(),
+        harness_agent::auth::static_metadata::SUBJECT_METADATA_KEY,
+        CONTEXT_METADATA_KEY,
+        CONTEXT_TOKEN_ISSUER,
+        CONTEXT_TOKEN_AUDIENCE,
+    );
+    let mut docs_overrides = harness_agent::docs::GuideVars::new();
+    docs_overrides.set("config_section", standalone_config);
     let app = Router::new()
         .route("/health", get(|| async { "ok" }))
-        .merge(turn_router(TurnHttpState { ctx }));
+        .merge(turn_router(TurnHttpState { ctx }))
+        .merge(harness_agent::docs::router_with(docs_vars, docs_overrides));
     let bind = config.bind_addr.clone();
     tracing::info!(bind = %bind, agent_id = %config.agent_id, "harness server started");
     let listener = tokio::net::TcpListener::bind(&bind).await?;
@@ -214,8 +239,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use super::*;
-    use jsonwebtoken::DecodingKey;
+    use jsonwebtoken::{DecodingKey, Validation, decode};
+    use serde_json::Value;
 
     // Ephemeral test-only Ed25519 keypair (PKCS#8 private / SPKI public PEM).
     const TEST_PRIVATE_PEM: &str = "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEICyEdkIVZU6XKLGcfdIRQDaWiZBjJTFmdNziyj+Fd41D\n-----END PRIVATE KEY-----\n";

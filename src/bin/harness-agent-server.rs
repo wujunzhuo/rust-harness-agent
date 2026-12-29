@@ -1,7 +1,7 @@
 //! Config-driven standalone harness server for internal deployments.
 //!
 //! Authenticates requests with a static shared token plus a trusted on-behalf-of
-//! metadata key, resolves a configured LLM endpoint and Custos MCP endpoint,
+//! metadata key, resolves a configured LLM endpoint and MCP endpoint,
 //! and signs an Ed25519 context token for downstream domain APIs.
 
 use std::path::{Path, PathBuf};
@@ -52,8 +52,8 @@ struct ServerConfig {
     llm_model: Option<String>,
     #[serde(default)]
     system_prompt: Option<String>,
-    custos_mcp_url: String,
-    custos_auth_token: String,
+    mcp_url: String,
+    mcp_auth_token: String,
     #[serde(default = "default_db_path")]
     db_path: PathBuf,
 }
@@ -69,8 +69,8 @@ impl ServerConfig {
     }
 
     fn validate(&self) -> Result<(), String> {
-        if self.auth_token.trim().is_empty() || self.custos_auth_token.trim().is_empty() {
-            return Err("auth_token and custos_auth_token must not be empty".into());
+        if self.auth_token.trim().is_empty() || self.mcp_auth_token.trim().is_empty() {
+            return Err("auth_token and mcp_auth_token must not be empty".into());
         }
         if self.agent_id.trim().is_empty() {
             return Err("agent_id must not be empty".into());
@@ -127,13 +127,13 @@ impl ContextTokenSigner {
     }
 }
 
-struct StaticCustosResolver {
+struct StaticMcpResolver {
     url: String,
     token: String,
 }
 
 #[async_trait]
-impl EndpointResolver for StaticCustosResolver {
+impl EndpointResolver for StaticMcpResolver {
     async fn resolve(
         &self,
         _agent: &AgentBinding,
@@ -181,9 +181,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }));
     let sessions = SqliteStore::open(&config.db_path)?;
     let tool_factory: Arc<dyn ToolFactory> =
-        Arc::new(McpToolFactory::new(Arc::new(StaticCustosResolver {
-            url: config.custos_mcp_url.clone(),
-            token: config.custos_auth_token.clone(),
+        Arc::new(McpToolFactory::new(Arc::new(StaticMcpResolver {
+            url: config.mcp_url.clone(),
+            token: config.mcp_auth_token.clone(),
         })));
     let ctx = ServerCtx::with_stores(profiles, sessions, ServerPolicy::default(), verifier)
         .with_tool_factory(tool_factory)
@@ -212,7 +212,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `agent_id` | `{}` | host-defined agent id resolved from the static token |
 | `context_token_ttl_secs` | {} | Ed25519 context token lifetime |
 | `db_path` | `{}` | SQLite session store path |
-| `auth_token`, `custos_auth_token`, `llm_api_key`, `jwt_private_key_path` | required | static shared secret, Custos MCP token, LLM key and Ed25519 signing key; never printed here |
+| `auth_token`, `mcp_auth_token`, `llm_api_key`, `jwt_private_key_path` | required | static shared secret, MCP bearer token, LLM key and Ed25519 signing key; never printed here |
 
 Trust boundaries from the active configuration: the `{}` trusted metadata key carries the end-user subject; `_meta.{}` carries the signed context token (`iss={}`, `aud={}`) for downstream domain APIs. There are no environment-variable overrides for service settings; `RUST_LOG` controls tracing."#,
         config.bind_addr,
@@ -260,8 +260,8 @@ mod tests {
             llm_api_key: "llm-key".into(),
             llm_model: None,
             system_prompt: None,
-            custos_mcp_url: "http://127.0.0.1:3000/mcp".into(),
-            custos_auth_token: "static-custos-token".into(),
+            mcp_url: "http://127.0.0.1:3000/mcp".into(),
+            mcp_auth_token: "static-mcp-token".into(),
             db_path: default_db_path(),
         }
     }

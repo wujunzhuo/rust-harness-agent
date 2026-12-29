@@ -19,9 +19,9 @@ llm_api_key: replace-with-llm-key
 # Optional agent system prompt; defaults to the built-in generic prompt.
 # system_prompt: "You are a helpful assistant. Follow the selected Skill and output structured cards."
 
-# Custos MCP endpoint and its static service token.
-custos_mcp_url: http://127.0.0.1:3000/mcp
-custos_auth_token: replace-with-custos-static-token
+# MCP endpoint and its static bearer token.
+mcp_url: http://127.0.0.1:3000/mcp
+mcp_auth_token: replace-with-mcp-static-token
 
 # Append-only session history.
 db_path: data/harness_sessions.db

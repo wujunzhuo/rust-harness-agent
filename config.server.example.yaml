@@ -19,9 +19,20 @@ llm_api_key: replace-with-llm-key
 # Optional agent system prompt; defaults to the built-in generic prompt.
 # system_prompt: "You are a helpful assistant. Follow the selected Skill and output structured cards."
 
-# MCP endpoint and its static bearer token.
-mcp_url: http://127.0.0.1:3000/mcp
-mcp_auth_token: replace-with-mcp-static-token
+# Downstream MCP transport, extra headers and _meta.context templates.
+# Templates: $subject, $agent_id (headers and context),
+#            $credentials, $context_token (context only).
+# The signed context token (context.token) is always injected and cannot be overridden.
+mcp:
+  url: http://127.0.0.1:3000/mcp
+  auth_token: replace-with-mcp-static-token
+  headers:
+    - name: X-On-Behalf-Of
+      value: $subject
+  meta:
+    context:
+      # From X-Harness-Credentials (base64url JSON name -> secret) when present.
+      credentials: $credentials
 
 # Append-only session history.
 db_path: data/harness_sessions.db

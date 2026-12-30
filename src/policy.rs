@@ -13,7 +13,7 @@ pub const TOOL_TIMEOUT_SECS: u64 = 120;
 /// assembly, queued tools and every LLM round-trip.
 pub const TURN_TIMEOUT_SECS: u64 = 600;
 /// Upper bound on LLM round-trips inside one user turn.
-pub const DEFAULT_MAX_TOOL_ITERATIONS: usize = 32;
+pub const DEFAULT_MAX_TOOL_ITERATIONS: usize = 16;
 /// Maximum concurrent tool executions per agent.
 pub const DEFAULT_MAX_CONCURRENT_TOOL_CALLS: usize = 4;
 

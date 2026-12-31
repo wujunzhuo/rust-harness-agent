@@ -565,6 +565,10 @@ mod tests {
                 system_prompt: String::new(),
                 max_tool_iterations: 4,
                 max_concurrent_tool_calls: 2,
+                max_rate_limit_retries: crate::policy::DEFAULT_MAX_RATE_LIMIT_RETRIES,
+                rate_limit_backoff_ms: crate::policy::DEFAULT_RATE_LIMIT_BACKOFF_MS,
+                rate_limit_max_backoff_ms: crate::policy::DEFAULT_RATE_LIMIT_MAX_BACKOFF_MS,
+                degrade_on_rate_limit: false,
             }),
             auth: crate::auth::AuthContext {
                 agent_id: "agent".into(),

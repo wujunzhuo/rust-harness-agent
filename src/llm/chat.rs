@@ -37,8 +37,11 @@ use super::{
 /// Correlation headers attached to upstream chat-completion requests.
 const SESSION_ID_HEADER: &str = "X-Session-Id";
 const TURN_ID_HEADER: &str = "X-Turn-Id";
+const FORWARDED_FOR_HEADER: &str = "X-Forwarded-For";
+const REAL_IP_HEADER: &str = "X-Real-IP";
 
-/// Fallback backoff when a retryable failure has no usable `Retry-After`.
+/// Fallback backoff for transient connect / 5xx failures (HTTP 429 uses the
+/// configured `rate_limit_backoff_ms` / `rate_limit_max_backoff_ms` policy).
 const RETRY_BACKOFF: Duration = Duration::from_millis(500);
 
 /// Client for one OpenAI-compatible provider.
@@ -123,7 +126,8 @@ impl ChatClient {
         let messages = Arc::new(messages);
         // Only failures before the body starts streaming are safe to retry:
         // once deltas reach the client, replaying them would duplicate output.
-        let mut retried = false;
+        let mut rate_limit_retries = 0usize;
+        let mut other_retried = false;
         loop {
             match self
                 .send_chat(
@@ -142,14 +146,32 @@ impl ChatClient {
                     )));
                 }
                 Err((err, backoff)) => {
-                    if !retried && let Some(delay) = backoff {
+                    let delay = match &err {
+                        AgentError::RateLimited { retry_after_ms } => {
+                            (rate_limit_retries < self.config.max_rate_limit_retries).then(|| {
+                                let ms = retry_after_ms
+                                    .unwrap_or(self.config.rate_limit_backoff_ms)
+                                    .min(self.config.rate_limit_max_backoff_ms);
+                                Duration::from_millis(ms)
+                            })
+                        }
+                        // Transient connect/5xx failures keep one fallback retry.
+                        _ if !other_retried => backoff,
+                        _ => None,
+                    };
+                    if let Some(delay) = delay {
                         // The backoff must fit inside the absolute deadline
                         // and leave time for the retried request itself.
                         if Instant::now()
                             .checked_add(delay)
                             .is_some_and(|wake| wake < deadline)
                         {
-                            retried = true;
+                            match err {
+                                AgentError::RateLimited { .. } => {
+                                    rate_limit_retries = rate_limit_retries.saturating_add(1);
+                                }
+                                _ => other_retried = true,
+                            }
                             tokio::time::sleep(delay).await;
                             continue;
                         }
@@ -196,6 +218,15 @@ impl ChatClient {
         if context.turn_id != 0 {
             request = request.header(TURN_ID_HEADER, context.turn_id.to_string());
         }
+        if let Some(forwarded_for) = &context.forwarded_for {
+            request = request.header(FORWARDED_FOR_HEADER, forwarded_for);
+        }
+        if let Some(real_ip) = &context.real_ip {
+            request = request.header(REAL_IP_HEADER, real_ip);
+        }
+        if let Some(user_agent) = &context.user_agent {
+            request = request.header(reqwest::header::USER_AGENT, user_agent);
+        }
 
         // One deadline governs every await below. In particular, a provider
         // that accepts the TCP connection but never sends response headers is
@@ -224,11 +255,8 @@ impl ChatClient {
                 .and_then(|v| v.to_str().ok())
                 .and_then(|v| v.trim().parse::<u64>().ok())
                 .map(|secs| secs.saturating_mul(1_000));
-            let delay = retry_after_ms
-                .filter(|ms| *ms > 0)
-                .map(Duration::from_millis)
-                .unwrap_or(RETRY_BACKOFF);
-            return Err((AgentError::RateLimited { retry_after_ms }, Some(delay)));
+            // The retry budget and backoff cap live in `stream_chat_with`.
+            return Err((AgentError::RateLimited { retry_after_ms }, None));
         }
 
         if !status.is_success() {
@@ -1096,6 +1124,10 @@ mod tests {
             system_prompt: String::new(),
             max_tool_iterations: 1,
             max_concurrent_tool_calls: crate::policy::DEFAULT_MAX_CONCURRENT_TOOL_CALLS,
+            max_rate_limit_retries: crate::policy::DEFAULT_MAX_RATE_LIMIT_RETRIES,
+            rate_limit_backoff_ms: crate::policy::DEFAULT_RATE_LIMIT_BACKOFF_MS,
+            rate_limit_max_backoff_ms: crate::policy::DEFAULT_RATE_LIMIT_MAX_BACKOFF_MS,
+            degrade_on_rate_limit: false,
         };
         ChatClient::new(&config)
     }
@@ -1278,6 +1310,7 @@ mod tests {
         let context = LlmRequestContext {
             session_id: "session-42".into(),
             turn_id: 7,
+            ..LlmRequestContext::default()
         };
         let deadline = Instant::now() + Duration::from_secs(5);
         let _ = client
@@ -1294,5 +1327,203 @@ mod tests {
     async fn delayed_ok(delay: Duration) -> Response {
         tokio::time::sleep(delay).await;
         Response::builder().body(Body::from("ok")).unwrap()
+    }
+
+    #[tokio::test]
+    async fn sends_client_correlation_headers() {
+        use axum::http::HeaderMap;
+
+        let recorded = Arc::new(std::sync::Mutex::new(None::<HeaderMap>));
+        let captured = recorded.clone();
+        let agent = Router::new().route(
+            "/chat/completions",
+            post(move |headers: HeaderMap| {
+                let captured = captured.clone();
+                async move {
+                    *captured.lock().unwrap() = Some(headers);
+                    Response::builder()
+                        .header(reqwest::header::CONTENT_TYPE, "text/event-stream")
+                        .body(Body::from("data: [DONE]\n\n"))
+                        .unwrap()
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, agent).await.unwrap();
+        });
+        let client = test_client(&format!("http://{addr}"));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let context = LlmRequestContext {
+            session_id: "session-1".into(),
+            turn_id: 3,
+            forwarded_for: Some("203.0.113.9".into()),
+            real_ip: Some("203.0.113.9".into()),
+            user_agent: Some("client/1.0".into()),
+        };
+        let _ = client
+            .stream_chat(deadline, user_message(), &[], &context)
+            .await
+            .expect("headers path should open a stream");
+        let headers = recorded.lock().unwrap().clone().unwrap();
+        assert_eq!(headers.get("x-forwarded-for").unwrap(), "203.0.113.9");
+        assert_eq!(headers.get("x-real-ip").unwrap(), "203.0.113.9");
+        assert_eq!(
+            headers.get(reqwest::header::USER_AGENT).unwrap(),
+            "client/1.0"
+        );
+        assert!(headers.get("x-trace-id").is_none());
+
+        let _ = client
+            .stream_chat(deadline, user_message(), &[], &LlmRequestContext::default())
+            .await
+            .expect("headers path should open a stream");
+        let headers = recorded.lock().unwrap().clone().unwrap();
+        assert!(headers.get("x-forwarded-for").is_none());
+        assert!(headers.get("x-trace-id").is_none());
+        assert_ne!(
+            headers
+                .get(reqwest::header::USER_AGENT)
+                .and_then(|value| value.to_str().ok()),
+            Some("client/1.0")
+        );
+    }
+
+    #[tokio::test]
+    async fn rate_limit_retries_are_bounded_by_config() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        for max_retries in [0usize, 2] {
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let counted = attempts.clone();
+            let url = start_server(move || {
+                let counted = counted.clone();
+                async move {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    Response::builder()
+                        .status(StatusCode::TOO_MANY_REQUESTS)
+                        .body(Body::empty())
+                        .unwrap()
+                }
+            })
+            .await;
+            let mut client = test_client(&url);
+            client.config.max_rate_limit_retries = max_retries;
+            client.config.rate_limit_backoff_ms = 1;
+            client.config.rate_limit_max_backoff_ms = 5;
+            let deadline = Instant::now() + Duration::from_secs(5);
+
+            let err = match client
+                .stream_chat(deadline, user_message(), &[], &LlmRequestContext::default())
+                .await
+            {
+                Ok(_) => panic!("expected a rate limit error"),
+                Err(err) => err,
+            };
+            assert!(matches!(err, AgentError::RateLimited { .. }), "{err}");
+            assert_eq!(attempts.load(Ordering::SeqCst), max_retries + 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn rate_limit_retry_recovers_and_complete_shares_the_policy() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let counted = attempts.clone();
+        let url = start_server(move || {
+            let counted = counted.clone();
+            async move {
+                if counted.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return Response::builder()
+                        .status(StatusCode::TOO_MANY_REQUESTS)
+                        .body(Body::empty())
+                        .unwrap();
+                }
+                Response::builder()
+                    .header(reqwest::header::CONTENT_TYPE, "text/event-stream")
+                    .body(Body::from(concat!(
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n",
+                        "data: [DONE]\n\n",
+                    )))
+                    .unwrap()
+            }
+        })
+        .await;
+        let mut client = test_client(&url);
+        client.config.max_rate_limit_retries = 1;
+        client.config.rate_limit_backoff_ms = 1;
+        client.config.rate_limit_max_backoff_ms = 5;
+        let deadline = Instant::now() + Duration::from_secs(5);
+
+        let text = client
+            .complete(deadline, user_message(), 32, &LlmRequestContext::default())
+            .await
+            .expect("retry should recover");
+        assert_eq!(text, "ok");
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn rate_limit_backoff_is_capped_and_never_exceeds_deadline() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Retry-After: 60 is capped to 10ms so the retry stays inside the
+        // deadline (and the test does not wait a minute).
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let counted = attempts.clone();
+        let url = start_server(move || {
+            let counted = counted.clone();
+            async move {
+                if counted.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return Response::builder()
+                        .status(StatusCode::TOO_MANY_REQUESTS)
+                        .header(reqwest::header::RETRY_AFTER, "60")
+                        .body(Body::empty())
+                        .unwrap();
+                }
+                Response::builder()
+                    .header(reqwest::header::CONTENT_TYPE, "text/event-stream")
+                    .body(Body::from("data: [DONE]\n\n"))
+                    .unwrap()
+            }
+        })
+        .await;
+        let mut client = test_client(&url);
+        client.config.max_rate_limit_retries = 1;
+        client.config.rate_limit_max_backoff_ms = 10;
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let start = Instant::now();
+        let _ = client
+            .stream_chat(deadline, user_message(), &[], &LlmRequestContext::default())
+            .await
+            .expect("capped backoff should fit the deadline");
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert!(start.elapsed() < Duration::from_secs(2));
+
+        // When the backoff cannot fit the deadline, return the 429 immediately.
+        let url = start_server(|| async {
+            Response::builder()
+                .status(StatusCode::TOO_MANY_REQUESTS)
+                .body(Body::empty())
+                .unwrap()
+        })
+        .await;
+        let mut client = test_client(&url);
+        client.config.max_rate_limit_retries = 3;
+        client.config.rate_limit_backoff_ms = 500;
+        client.config.rate_limit_max_backoff_ms = 2_000;
+        let deadline = Instant::now() + Duration::from_millis(100);
+        let start = Instant::now();
+        let err = match client
+            .stream_chat(deadline, user_message(), &[], &LlmRequestContext::default())
+            .await
+        {
+            Ok(_) => panic!("expected a rate limit error"),
+            Err(err) => err,
+        };
+        assert!(matches!(err, AgentError::RateLimited { .. }), "{err}");
+        assert!(start.elapsed() < Duration::from_millis(500));
     }
 }

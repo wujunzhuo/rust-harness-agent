@@ -150,6 +150,10 @@ async fn finish_turn(
 /// Maximum tool calls accepted from one assistant response.
 const MAX_TOOL_CALLS_PER_RESPONSE: usize = 64;
 
+/// In-band notice emitted when `degrade_on_rate_limit` turns a persistent
+/// upstream 429 into a graceful end-of-turn instead of `RUN_ERROR`.
+pub const RATE_LIMIT_DEGRADE_NOTICE: &str = "The service is temporarily at capacity, so I'm answering with the results gathered so far. Please try again shortly.";
+
 /// A tool call being accumulated across stream deltas.
 #[derive(Debug, Default)]
 struct PartialToolCall {
@@ -201,6 +205,9 @@ pub async fn run_turn(
     bound: &BoundAgent,
     turn_id: u64,
     token: CancellationToken,
+    forwarded_for: Option<String>,
+    real_ip: Option<String>,
+    user_agent: Option<String>,
 ) -> Result<TurnResult, AgentError> {
     // Every event emitted while this turn runs (prompt assembly, LLM client,
     // tool execution, store I/O) inherits these correlation ids.
@@ -212,7 +219,18 @@ pub async fn run_turn(
         turn_id = turn_id,
     );
     run_turn_inner(
-        notify, sessions, subject_id, session_id, user_text, images, bound, turn_id, token,
+        notify,
+        sessions,
+        subject_id,
+        session_id,
+        user_text,
+        images,
+        bound,
+        turn_id,
+        token,
+        forwarded_for,
+        real_ip,
+        user_agent,
     )
     .instrument(turn_span)
     .await
@@ -229,6 +247,9 @@ async fn run_turn_inner(
     bound: &BoundAgent,
     turn_id: u64,
     token: CancellationToken,
+    forwarded_for: Option<String>,
+    real_ip: Option<String>,
+    user_agent: Option<String>,
 ) -> Result<TurnResult, AgentError> {
     let agent_id = bound.agent_id.as_str();
     // One absolute budget for the whole turn. Each phase (prompt assembly,
@@ -293,6 +314,9 @@ async fn run_turn_inner(
     let llm_context = LlmRequestContext {
         session_id: session_id.clone(),
         turn_id,
+        forwarded_for,
+        real_ip,
+        user_agent,
     };
     let tool_specs = ctx.tools.openai_specs();
     let system_prompt = bound
@@ -416,6 +440,55 @@ async fn run_turn_inner(
                     );
                     compression_retry = compression_retry.saturating_add(1);
                     continue;
+                }
+                Err(AgentError::RateLimited { .. })
+                    if bound.runtime.config.degrade_on_rate_limit =>
+                {
+                    // All bounded 429 retries were exhausted. Instead of
+                    // failing the run, tell the client in-band and finish
+                    // cleanly with whatever was gathered so far.
+                    tracing::warn!(
+                        session_id = %session_id,
+                        turn_id = turn_id,
+                        iteration,
+                        "LLM rate limit exhausted; degrading gracefully"
+                    );
+                    // Persist the notice as the final assistant message so the
+                    // history stays balanced: otherwise the last stored user/tool
+                    // message makes the next turn look interrupted.
+                    let notice_model = reported_model.clone().or_else(|| request_model.clone());
+                    match sessions
+                        .append_with_model(
+                            agent_id,
+                            subject_id,
+                            &session_id,
+                            turn_id,
+                            ChatMessage::assistant(RATE_LIMIT_DEGRADE_NOTICE.to_string()),
+                            notice_model.clone(),
+                        )
+                        .await
+                    {
+                        Ok(msg) => {
+                            if let Some(cache) = &mut cached_history {
+                                cache.history.push(msg);
+                            }
+                        }
+                        Err(err) => {
+                            warn!(%session_id, turn_id, %err, "failed to persist rate-limit degrade notice");
+                        }
+                    }
+                    let id = format!("rate-limit-notice-{iteration}");
+                    notify(TurnEvent::MessageStart { id: id.clone() });
+                    notify(TurnEvent::Message {
+                        id: id.clone(),
+                        text: RATE_LIMIT_DEGRADE_NOTICE.to_string(),
+                    });
+                    notify(TurnEvent::MessageEnd { id });
+                    return Ok(finish!(
+                        TurnOutcome::EndTurn,
+                        usage_totals,
+                        notice_model
+                    ));
                 }
                 Err(err) => return Err(err),
             },
@@ -706,6 +779,13 @@ async fn run_turn_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent::{AgentConfig, AgentRuntime, BoundAgent};
+    use crate::auth::AuthContext;
+    use crate::llm::{Deadline, DeltaStream, LlmClient};
+    use crate::tool::ToolRegistry;
+    use async_trait::async_trait;
+    use serde_json::Value;
+    use std::sync::Mutex;
 
     #[test]
     fn reasoning_split_uses_character_ratio() {
@@ -724,5 +804,162 @@ mod tests {
         };
         merge_tool_call_start(&mut call, "call-1".into(), String::new());
         assert_eq!(call.name, "bash");
+    }
+
+    struct RateLimitedLlm {
+        seen_context: Mutex<Option<LlmRequestContext>>,
+    }
+
+    #[async_trait]
+    impl LlmClient for RateLimitedLlm {
+        fn model(&self) -> Option<&str> {
+            Some("mock-model")
+        }
+
+        async fn stream_chat(
+            &self,
+            _deadline: Deadline,
+            _messages: Vec<ChatMessage>,
+            _tools: &[Value],
+            context: &LlmRequestContext,
+        ) -> Result<DeltaStream, AgentError> {
+            *self.seen_context.lock().unwrap() = Some(context.clone());
+            Err(AgentError::RateLimited {
+                retry_after_ms: None,
+            })
+        }
+
+        async fn complete(
+            &self,
+            _deadline: Deadline,
+            _messages: Vec<ChatMessage>,
+            _max_completion_tokens: u32,
+            _context: &LlmRequestContext,
+        ) -> Result<String, AgentError> {
+            Err(AgentError::RateLimited {
+                retry_after_ms: None,
+            })
+        }
+    }
+
+    fn rate_limited_binding(degrade: bool) -> (BoundAgent, Arc<RateLimitedLlm>) {
+        let llm = Arc::new(RateLimitedLlm {
+            seen_context: Mutex::new(None),
+        });
+        let shared = llm.clone();
+        let config = Arc::new(AgentConfig {
+            llm_base_url: "http://127.0.0.1:9/v1".into(),
+            llm_api_key: String::new(),
+            llm_model: Some("mock-model".into()),
+            llm_timeout: std::time::Duration::from_secs(5),
+            tool_timeout: std::time::Duration::from_secs(5),
+            turn_timeout: std::time::Duration::from_secs(10),
+            context: crate::context::ContextPolicy::default(),
+            system_prompt: String::new(),
+            max_tool_iterations: 1,
+            max_concurrent_tool_calls: 2,
+            max_rate_limit_retries: 0,
+            rate_limit_backoff_ms: 0,
+            rate_limit_max_backoff_ms: 0,
+            degrade_on_rate_limit: degrade,
+        });
+        let bound = BoundAgent {
+            metadata: serde_json::Map::new(),
+            agent_id: "agent".into(),
+            subject_id: "subject".into(),
+            auth: AuthContext {
+                agent_id: "agent".into(),
+                subject_id: "subject".into(),
+                model: None,
+                llm_base_url: None,
+            },
+            runtime: AgentRuntime { llm, config },
+            tools: Arc::new(ToolRegistry::new()),
+            tool_semaphore: Arc::new(tokio::sync::Semaphore::new(2)),
+        };
+        (bound, shared)
+    }
+
+    #[tokio::test]
+    async fn rate_limit_degrade_emits_notice_and_finishes_turn() {
+        let (bound, llm) = rate_limited_binding(true);
+        let sessions = SessionRegistry::new();
+        let session_id = sessions.create("agent", "subject").await.unwrap();
+        let events = Arc::new(Mutex::new(Vec::<TurnEvent>::new()));
+        let sink = events.clone();
+        let notify: TurnNotifier = Arc::new(move |event| sink.lock().unwrap().push(event));
+
+        let result = run_turn(
+            &notify,
+            &sessions,
+            "subject",
+            &session_id,
+            "hello",
+            Vec::new(),
+            &bound,
+            1,
+            CancellationToken::new(),
+            Some("203.0.113.7".into()),
+            Some("203.0.113.7".into()),
+            Some("test-client".into()),
+        )
+        .await
+        .expect("degraded rate limit should not fail the turn");
+        assert_eq!(result.outcome, TurnOutcome::EndTurn);
+
+        {
+            let events = events.lock().unwrap();
+            let notice_id = events.iter().find_map(|event| match event {
+                TurnEvent::Message { id, text } if text == RATE_LIMIT_DEGRADE_NOTICE => {
+                    Some(id.clone())
+                }
+                _ => None,
+            });
+            let notice_id = notice_id.expect("in-band rate limit notice");
+            assert!(events.contains(&TurnEvent::MessageStart {
+                id: notice_id.clone()
+            }));
+            assert!(events.contains(&TurnEvent::MessageEnd { id: notice_id }));
+        }
+
+        let context = llm.seen_context.lock().unwrap().clone().unwrap();
+        assert_eq!(context.forwarded_for.as_deref(), Some("203.0.113.7"));
+        assert_eq!(context.real_ip.as_deref(), Some("203.0.113.7"));
+        assert_eq!(context.user_agent.as_deref(), Some("test-client"));
+
+        // The degrade notice is persisted as the final assistant message so the
+        // stored history is balanced and the next turn is not flagged interrupted.
+        let (history, _, _) = sessions
+            .snapshot_with_usage("agent", "subject", &session_id)
+            .await
+            .unwrap();
+        let last = history.last().expect("persisted assistant notice");
+        assert_eq!(last.role, crate::context::Role::Assistant);
+        assert_eq!(last.content, RATE_LIMIT_DEGRADE_NOTICE);
+        assert!(last.tool_calls.is_empty());
+    }
+
+    #[tokio::test]
+    async fn rate_limit_still_errors_when_degrade_is_disabled() {
+        let (bound, _) = rate_limited_binding(false);
+        let sessions = SessionRegistry::new();
+        let session_id = sessions.create("agent", "subject").await.unwrap();
+        let notify: TurnNotifier = Arc::new(|_| {});
+        let result = run_turn(
+            &notify,
+            &sessions,
+            "subject",
+            &session_id,
+            "hello",
+            Vec::new(),
+            &bound,
+            1,
+            CancellationToken::new(),
+            None,
+            None,
+            None,
+        )
+        .await;
+        assert!(matches!(result, Err(AgentError::RateLimited { .. })));
     }
 }

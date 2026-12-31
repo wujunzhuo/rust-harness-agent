@@ -310,6 +310,14 @@ pub struct AgentConfig {
     pub max_tool_iterations: usize,
     /// Maximum number of tool calls executing concurrently for this agent.
     pub max_concurrent_tool_calls: usize,
+    /// Maximum number of retries after an HTTP 429 before surfacing the error.
+    pub max_rate_limit_retries: usize,
+    /// Fallback backoff in ms when the provider sends no usable `Retry-After`.
+    pub rate_limit_backoff_ms: u64,
+    /// Upper bound in ms on any 429 backoff (including `Retry-After`).
+    pub rate_limit_max_backoff_ms: u64,
+    /// End the turn with an in-band notice instead of `RUN_ERROR` when 429s persist.
+    pub degrade_on_rate_limit: bool,
 }
 
 /// A validated agent, ready to serve.
@@ -406,6 +414,10 @@ fn from_row(
             .unwrap_or_else(|| DEFAULT_SYSTEM_PROMPT.to_string()),
         max_tool_iterations: policy.runtime.max_tool_iterations,
         max_concurrent_tool_calls: policy.runtime.max_concurrent_tool_calls,
+        max_rate_limit_retries: policy.runtime.max_rate_limit_retries,
+        rate_limit_backoff_ms: policy.runtime.rate_limit_backoff_ms,
+        rate_limit_max_backoff_ms: policy.runtime.rate_limit_max_backoff_ms,
+        degrade_on_rate_limit: policy.runtime.degrade_on_rate_limit,
     };
     Ok(LoadedAgent {
         agent_id: agent,
@@ -495,6 +507,10 @@ mod tests {
         let policy = ServerPolicy {
             runtime: crate::policy::RuntimeLimits {
                 max_tool_iterations: 7,
+                max_rate_limit_retries: 3,
+                rate_limit_backoff_ms: 250,
+                rate_limit_max_backoff_ms: 4_000,
+                degrade_on_rate_limit: true,
                 ..crate::policy::RuntimeLimits::default()
             },
             ..ServerPolicy::default()
@@ -507,6 +523,10 @@ mod tests {
         assert_eq!(loaded.config.context.model_window, 1_000_000);
         assert_eq!(loaded.config.context.max_output_tokens, 64_000);
         assert_eq!(loaded.config.max_tool_iterations, 7);
+        assert_eq!(loaded.config.max_rate_limit_retries, 3);
+        assert_eq!(loaded.config.rate_limit_backoff_ms, 250);
+        assert_eq!(loaded.config.rate_limit_max_backoff_ms, 4_000);
+        assert!(loaded.config.degrade_on_rate_limit);
     }
 
     #[tokio::test]

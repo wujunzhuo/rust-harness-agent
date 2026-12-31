@@ -113,6 +113,41 @@ fn header_metadata(headers: &HeaderMap) -> std::collections::HashMap<String, Str
         .collect()
 }
 
+/// Bound and sanitize one client correlation header before forwarding it to
+/// the upstream LLM. Control characters are stripped so the value always
+/// produces a valid HTTP header; overly long values are truncated.
+fn clean_correlation_header(value: &str, max_chars: usize) -> Option<String> {
+    let cleaned: String = value
+        .trim()
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .take(max_chars)
+        .collect();
+    let cleaned = cleaned.trim();
+    (!cleaned.is_empty()).then(|| cleaned.to_string())
+}
+
+/// Extract the bounded client correlation headers forwarded with LLM requests:
+/// `(x-forwarded-for, x-real-ip, user-agent)`.
+fn upstream_correlation_headers(
+    headers: &HeaderMap,
+) -> (Option<String>, Option<String>, Option<String>) {
+    let forwarded_for = headers
+        .get("x-forwarded-for")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(',').next())
+        .and_then(|first| clean_correlation_header(first, 512));
+    let real_ip = headers
+        .get("x-real-ip")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| clean_correlation_header(value, 45));
+    let user_agent = headers
+        .get(header::USER_AGENT)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| clean_correlation_header(value, 255));
+    (forwarded_for, real_ip, user_agent)
+}
+
 /// Extract the last user message: text plus standard image references.
 fn last_user_prompt(messages: &[ag_ui::Message]) -> (String, Vec<ImageRef>) {
     let values: Vec<Value> = messages
@@ -472,6 +507,7 @@ async fn turn_inner(state: TurnHttpState, headers: HeaderMap, body: Bytes) -> Re
         }
     });
 
+    let (forwarded_for, real_ip, user_agent) = upstream_correlation_headers(&headers);
     let run_ctx = state.ctx.clone();
     let run_agent = agent_id.clone();
     let run_sub = subject.clone();
@@ -490,6 +526,9 @@ async fn turn_inner(state: TurnHttpState, headers: HeaderMap, body: Bytes) -> Re
             &bound,
             turn_id,
             turn_handle.token().clone(),
+            forwarded_for,
+            real_ip,
+            user_agent,
         )
         .await;
         let _ = run_ctx
@@ -691,5 +730,36 @@ mod tests {
             .unwrap();
         assert!(encoded.starts_with("data: {\"type\":\"RUN_STARTED\""));
         assert!(encoded.ends_with("\n\n"));
+    }
+
+    #[test]
+    fn upstream_correlation_headers_are_bounded_and_sanitized() {
+        let long = "x".repeat(600);
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-forwarded-for",
+            format!("  198.51.100.1 , {long}").parse().unwrap(),
+        );
+        headers.insert("x-real-ip", "  203.0.113.9  ".parse().unwrap());
+        headers.insert(header::USER_AGENT, format!("  {long}  ").parse().unwrap());
+        headers.insert("x-trace-id", "  trace-42  ".parse().unwrap());
+
+        let (xff, real_ip, ua) = upstream_correlation_headers(&headers);
+        assert_eq!(xff.as_deref(), Some("198.51.100.1"));
+        assert_eq!(real_ip.as_deref(), Some("203.0.113.9"));
+        assert_eq!(ua.as_deref().map(str::len), Some(255));
+        assert_eq!(
+            clean_correlation_header("  trace-\u{0007}42  ", 64).as_deref(),
+            Some("trace-42")
+        );
+
+        let empty = HeaderMap::new();
+        assert_eq!(upstream_correlation_headers(&empty), (None, None, None));
+
+        headers.insert("x-forwarded-for", "  , 10.0.0.1".parse().unwrap());
+        headers.insert("x-real-ip", format!("  {long}  ").parse().unwrap());
+        let (xff, real_ip, _) = upstream_correlation_headers(&headers);
+        assert_eq!(real_ip.as_deref().map(str::len), Some(45));
+        assert_eq!(xff, None);
     }
 }

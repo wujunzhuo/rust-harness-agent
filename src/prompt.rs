@@ -632,6 +632,10 @@ mod tests {
             system_prompt: String::new(),
             max_tool_iterations: 1,
             max_concurrent_tool_calls: DEFAULT_MAX_CONCURRENT_TOOL_CALLS,
+            max_rate_limit_retries: crate::policy::DEFAULT_MAX_RATE_LIMIT_RETRIES,
+            rate_limit_backoff_ms: crate::policy::DEFAULT_RATE_LIMIT_BACKOFF_MS,
+            rate_limit_max_backoff_ms: crate::policy::DEFAULT_RATE_LIMIT_MAX_BACKOFF_MS,
+            degrade_on_rate_limit: false,
         };
         crate::llm::ChatClient::new(&cfg)
     }
@@ -1028,6 +1032,7 @@ mod tests {
         let ctx = LlmRequestContext {
             session_id: id.clone(),
             turn_id: 1,
+            ..LlmRequestContext::default()
         };
         let cfg = test_cfg();
         let from_store = build_prompt(

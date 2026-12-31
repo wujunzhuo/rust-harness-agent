@@ -316,6 +316,20 @@ fn init_tracing() {
         .init();
 }
 
+/// Build the HTTP app with the credentials middleware wrapping every route.
+/// Layer after merging: in axum, `layer` only wraps routes already registered.
+fn build_app(
+    ctx: ServerCtx,
+    docs_vars: harness_agent::docs::GuideVars,
+    docs_overrides: harness_agent::docs::GuideVars,
+) -> Router {
+    Router::new()
+        .route("/health", get(|| async { "ok" }))
+        .merge(turn_router(TurnHttpState { ctx }))
+        .merge(harness_agent::docs::router_with(docs_vars, docs_overrides))
+        .layer(axum::middleware::from_fn(credentials_middleware))
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     init_tracing();
@@ -414,11 +428,7 @@ Trust boundaries from the active configuration: the `{}` trusted metadata key ca
     );
     let mut docs_overrides = harness_agent::docs::GuideVars::new();
     docs_overrides.set("config_section", standalone_config);
-    let app = Router::new()
-        .route("/health", get(|| async { "ok" }))
-        .layer(axum::middleware::from_fn(credentials_middleware))
-        .merge(turn_router(TurnHttpState { ctx }))
-        .merge(harness_agent::docs::router_with(docs_vars, docs_overrides));
+    let app = build_app(ctx, docs_vars, docs_overrides);
     let bind = config.bind_addr.clone();
     tracing::info!(bind = %bind, agent_id = %config.agent_id, "harness server started");
     let listener = tokio::net::TcpListener::bind(&bind).await?;
@@ -431,8 +441,11 @@ mod tests {
     use std::collections::HashMap;
 
     use super::*;
+    use axum::body::to_bytes;
+    use axum::http::Request;
     use jsonwebtoken::{DecodingKey, Validation, decode};
     use serde_json::Value;
+    use tower::ServiceExt;
 
     // Ephemeral test-only Ed25519 keypair (PKCS#8 private / SPKI public PEM).
     const TEST_PRIVATE_PEM: &str = "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEICyEdkIVZU6XKLGcfdIRQDaWiZBjJTFmdNziyj+Fd41D\n-----END PRIVATE KEY-----\n";
@@ -562,6 +575,10 @@ mod tests {
             system_prompt: String::new(),
             max_tool_iterations: 4,
             max_concurrent_tool_calls: 2,
+            max_rate_limit_retries: harness_agent::policy::DEFAULT_MAX_RATE_LIMIT_RETRIES,
+            rate_limit_backoff_ms: harness_agent::policy::DEFAULT_RATE_LIMIT_BACKOFF_MS,
+            rate_limit_max_backoff_ms: harness_agent::policy::DEFAULT_RATE_LIMIT_MAX_BACKOFF_MS,
+            degrade_on_rate_limit: false,
         });
         let mut auth = AuthContext {
             agent_id: "example-agent".into(),
@@ -589,5 +606,50 @@ mod tests {
         };
         let endpoints = resolver.resolve(&binding).await.unwrap();
         assert!(endpoints[0].headers.is_empty());
+    }
+
+    #[tokio::test]
+    async fn credentials_middleware_wraps_turn_routes() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = base_config();
+        let verifier: Arc<dyn TokenVerifier> = Arc::new(StaticMetadataVerifier::new(
+            config.auth_token.clone(),
+            config.agent_id.clone(),
+        ));
+        let profiles = Arc::new(ConfiguredProfile::new(AgentProfile {
+            agent_id: config.agent_id.clone(),
+            llm_base_url: config.llm_base_url.clone(),
+            llm_model: None,
+            llm_api_key: config.llm_api_key.clone(),
+            system_prompt: None,
+            persistent_session: false,
+            context_config_json: None,
+        }));
+        let sessions = SqliteStore::open(&dir.path().join("sessions.db")).unwrap();
+        let ctx = ServerCtx::with_stores(profiles, sessions, ServerPolicy::default(), verifier);
+        let app = build_app(
+            ctx,
+            harness_agent::docs::GuideVars::from_policy(&ServerPolicy::default()),
+            harness_agent::docs::GuideVars::new(),
+        );
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/turn")
+                    .header(CREDENTIALS_HEADER, "!!!not-base64!!!")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        let body = to_bytes(resp.into_body(), 1024).await.unwrap();
+        assert!(
+            String::from_utf8_lossy(&body).contains("invalid_credentials"),
+            "unexpected body: {}",
+            String::from_utf8_lossy(&body)
+        );
     }
 }
